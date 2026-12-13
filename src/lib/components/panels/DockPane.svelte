@@ -483,6 +483,8 @@
         onSave={() => ctx.saveTab(activeDocument.relPath)}
         onOpenWikilink={(target) => ctx.openWikilink(target, pane.id)}
         onRename={(nextTitle) => ctx.renameNoteTitle(activeDocument.relPath, nextTitle)}
+        onToggleViewMode={() =>
+          ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
       />
     </div>
   {:else if activeTab?.kind === "view" && activeTab.view}

@@ -18,11 +18,13 @@
   import {
     collabStore,
     deleteCollabShare,
+    getPeerDisplayName,
     openShareDialog,
     respondCollabJoin,
     shareLocalRoot,
     syncCollabShare,
   } from "$lib/collab/collab.svelte";
+  import CollabAvatarStack from "$lib/components/CollabAvatarStack.svelte";
   import { getDockContext } from "$lib/panels/context";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
   import type { ShareEntry } from "$lib/types";
@@ -177,16 +179,12 @@
               {/if}
             </span>
             <span class="rn-tree-label">{localRoot || share.name}</span>
-            <span class="rn-prop-chip">{share.peers.length}</span>
+            <CollabAvatarStack {share} vaultPath={ctx.vaultPath} compact />
           </div>
 
           {#if isOpen}
             <div class="rn-collab-folder-files">
           {#each files as f (f.relPath)}
-                {@const relInShare = f.relPath.slice(localRoot ? localRoot.length + 1 : 0)}
-                {@const editors = collabStore.peerStatuses.filter(
-                  (p) => p.online && p.openFiles?.[share.id] === relInShare
-                )}
                 <button
                   type="button"
                   class="rn-tree-item"
@@ -197,9 +195,7 @@
                     <FileText size={14} />
                   </span>
                   <span class="rn-tree-label">{f.name}</span>
-                  {#if editors.length > 0}
-                    <span class="rn-online-dot" title={`Open on ${editors.map((e) => e.name).join(", ")}`}></span>
-                  {/if}
+                  <CollabAvatarStack {share} vaultPath={ctx.vaultPath} relPath={f.relPath} compact />
                 </button>
               {/each}
             </div>
@@ -215,7 +211,7 @@
       <div class="rn-collab-request">
         <span class="rn-live-dot"></span>
         <div class="rn-collab-request-info">
-          <strong>{peer.senderName || peer.senderId.slice(0, 8)}</strong>
+          <strong>{getPeerDisplayName(peer.senderId, peer.senderName)}</strong>
           <span class="rn-note-path">{peer.relPath || "browsing"}</span>
         </div>
       </div>

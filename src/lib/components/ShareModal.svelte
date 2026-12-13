@@ -8,16 +8,17 @@
   import { Check, Copy, X } from "phosphor-svelte";
   import { collabStore } from "$lib/collab/collab.svelte";
   import SharePanel from "./SharePanel.svelte";
-  import type { VaultEntry } from "$lib/types";
+  import type { AppConfig, VaultEntry } from "$lib/types";
 
   interface Props {
     vaultPath: string;
     entries: VaultEntry[];
     deviceName?: string;
     onClose: () => void;
+    onSwitchVault?: (next: AppConfig) => void;
   }
 
-  let { vaultPath, entries, deviceName = "Peer", onClose }: Props = $props();
+  let { vaultPath, entries, deviceName = "Peer", onClose, onSwitchVault }: Props = $props();
 
   let open = $derived(collabStore.dialogRequest !== null);
   let req = $derived(collabStore.dialogRequest);
@@ -97,7 +98,7 @@
 
     {#if req}
       <div class="rn-share-modal-scroll">
-        <SharePanel bind:this={panelRef} {vaultPath} {entries} {deviceName} {req} />
+        <SharePanel bind:this={panelRef} {vaultPath} {entries} {deviceName} {req} {onSwitchVault} />
       </div>
     {/if}
   </DialogContent>

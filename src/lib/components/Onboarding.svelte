@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { getCurrent as getDeepLinkUrls, onOpenUrl } from "@tauri-apps/plugin-deep-link";
   import QRCode from "qrcode";
   import { Button } from "@ui-sdk/svelte/button";
   import { Field, FieldDescription, FieldLabel } from "@ui-sdk/svelte/field";
@@ -14,6 +15,7 @@
     FolderOpen,
     FolderPlus,
   } from "phosphor-svelte";
+  import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
   import {
     configureSyncOnboarding,
     createVault,
@@ -40,7 +42,14 @@
 
   let syncMode = $state<"skip" | "pair">("skip");
   let deviceName = $state(untrack(() => config.sync.deviceName || "My Device"));
-  let inviteTicket = $state("");
+  let avatarId = $state(
+    untrack(
+      () =>
+        config.sync.avatarId ||
+        resolveAvatar(undefined, config.sync.localNodeId).id
+    )
+  );
+  let inviteTicket = $state(untrack(() => config.sync.pendingInvite || ""));
   let qrDataUrl = $state("");
 
   // On Android we use the native folder picker (pick_android_directory) with
@@ -54,6 +63,21 @@
   let workingConfig = $state<AppConfig>(untrack(() => config));
 
   onMount(async () => {
+    const captureInvite = (urls: string[]) => {
+      for (const url of urls) {
+        if (url.startsWith("riddlenote://invite")) {
+          inviteTicket = url;
+          syncMode = "pair";
+        }
+      }
+    };
+    try {
+      const initial = await getDeepLinkUrls();
+      if (initial?.length) captureInvite(initial);
+      await onOpenUrl(captureInvite);
+    } catch {
+      // Deep-link plugin unavailable in plain browser dev mode.
+    }
     try {
       defaultParent = await getDefaultVaultParent();
     } catch {
@@ -93,8 +117,13 @@
     busy = true;
     try {
       workingConfig = await createVault(vaultName.trim(), parentDir || null);
-      if (workingConfig.sync.onboardingCompleted) {
-        onComplete(workingConfig);
+      if (workingConfig.sync.onboardingCompleted && !inviteTicket) {
+        const saved = await configureSyncOnboarding({
+          enabled: workingConfig.sync.enabled,
+          deviceName,
+          avatarId,
+        });
+        onComplete(saved);
       } else {
         step = 2;
       }
@@ -121,8 +150,13 @@
     busy = true;
     try {
       workingConfig = await openVault(path);
-      if (workingConfig.sync.onboardingCompleted) {
-        onComplete(workingConfig);
+      if (workingConfig.sync.onboardingCompleted && !inviteTicket) {
+        const saved = await configureSyncOnboarding({
+          enabled: workingConfig.sync.enabled,
+          deviceName,
+          avatarId,
+        });
+        onComplete(saved);
       } else {
         step = 2;
       }
@@ -138,9 +172,13 @@
     busy = true;
     try {
       const next = await configureSyncOnboarding({
-        enabled: syncMode === "pair",
+        enabled: syncMode === "pair" || Boolean(inviteTicket.trim()),
         deviceName,
-        inviteTicket: syncMode === "pair" ? inviteTicket : undefined,
+        avatarId,
+        inviteTicket:
+          syncMode === "pair" || inviteTicket.trim()
+            ? inviteTicket
+            : undefined,
       });
       onComplete(next);
     } catch (e) {
@@ -165,7 +203,46 @@
       <div class="rn-error-banner" role="alert">{error}</div>
     {/if}
 
+    {#if inviteTicket.trim().startsWith("riddlenote://invite")}
+      <div class="rn-collab-alert">
+        Share invite link detected — choose your name, avatar, and vault to join.
+      </div>
+    {/if}
+
     {#if step === 1}
+      <Field>
+        <FieldLabel>Your Name</FieldLabel>
+        <Input bind:value={deviceName} placeholder="e.g. Alice / ThinkPad" />
+      </Field>
+
+      <div class="rn-avatar-picker-block">
+        <div class="rn-row-between">
+          <span class="rn-note-path">Choose Avatar</span>
+          <img
+            class="rn-avatar-preview"
+            src={avatarDataUrl(avatarId, workingConfig.sync.localNodeId)}
+            alt="Selected avatar"
+          />
+        </div>
+        <div class="rn-avatar-grid" role="radiogroup" aria-label="Choose avatar">
+          {#each AVATARS as av (av.id)}
+            <button
+              type="button"
+              class="rn-avatar-choice"
+              class:is-selected={avatarId === av.id}
+              title={av.label}
+              aria-label={av.label}
+              aria-checked={avatarId === av.id}
+              role="radio"
+              onclick={() => (avatarId = av.id)}
+            >
+              <img src={avatarDataUrl(av.id)} alt={av.label} />
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <Separator />
       <SegmentedControl
         class="rn-onboarding-tabs"
         aria-label="Vault setup mode"

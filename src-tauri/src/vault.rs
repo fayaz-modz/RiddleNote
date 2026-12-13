@@ -30,6 +30,8 @@ pub struct SyncConfig {
     pub enabled: bool,
     pub onboarding_completed: bool,
     pub device_name: String,
+    #[serde(default)]
+    pub avatar_id: String,
     pub local_node_id: String,
     pub paired_devices: Vec<SyncDevice>,
     pub pending_invite: Option<String>,
@@ -41,6 +43,7 @@ impl Default for SyncConfig {
             enabled: false,
             onboarding_completed: false,
             device_name: "My Device".to_string(),
+            avatar_id: String::new(),
             local_node_id: generate_pseudo_node_id(),
             paired_devices: Vec::new(),
             pending_invite: None,
@@ -62,6 +65,15 @@ pub struct VaultEntry {
     pub name: String,
     pub rel_path: String,
     pub is_dir: bool,
+    pub ext: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFontEntry {
+    pub name: String,
+    pub rel_path: String,
     pub ext: String,
     pub size: u64,
 }
@@ -416,6 +428,96 @@ body: Custom elements render inline while collapsed and reveal editable source o
         fs::write(attachments_dir.join("diagram.svg"), demo_svg).map_err(|e| e.to_string())?;
     }
 
+    ensure_default_fonts(&meta_dir.join("fonts"))?;
+
+    Ok(())
+}
+
+const BUNDLED_FONT_FILES: &[(&str, &[u8])] = &[
+    (
+        "JetBrainsMono-Regular.ttf",
+        include_bytes!("../../static/fonts/JetBrainsMono-Regular.ttf"),
+    ),
+    (
+        "JetBrainsMono-Italic.ttf",
+        include_bytes!("../../static/fonts/JetBrainsMono-Italic.ttf"),
+    ),
+    (
+        "JetBrainsMono-Medium.ttf",
+        include_bytes!("../../static/fonts/JetBrainsMono-Medium.ttf"),
+    ),
+    (
+        "JetBrainsMono-SemiBold.ttf",
+        include_bytes!("../../static/fonts/JetBrainsMono-SemiBold.ttf"),
+    ),
+    (
+        "JetBrainsMono-Bold.ttf",
+        include_bytes!("../../static/fonts/JetBrainsMono-Bold.ttf"),
+    ),
+    (
+        "JetBrainsMono-BoldItalic.ttf",
+        include_bytes!("../../static/fonts/JetBrainsMono-BoldItalic.ttf"),
+    ),
+];
+
+const BUNDLED_FONTS_CSS: &str = r#"@font-face {
+  font-family: "JetBrains Mono";
+  src: url("JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("JetBrainsMono-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("JetBrainsMono-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("JetBrainsMono-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("JetBrainsMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("JetBrainsMono-BoldItalic.ttf") format("truetype");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+"#;
+
+fn ensure_default_fonts(fonts_dir: &Path) -> Result<(), String> {
+    if fonts_dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(fonts_dir).map_err(|e| e.to_string())?;
+    for (name, bytes) in BUNDLED_FONT_FILES {
+        fs::write(fonts_dir.join(name), bytes).map_err(|e| e.to_string())?;
+    }
+    fs::write(fonts_dir.join("jetbrains-mono.css"), BUNDLED_FONTS_CSS).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -538,6 +640,7 @@ pub fn configure_sync_onboarding(
     app: AppHandle,
     enabled: bool,
     device_name: Option<String>,
+    avatar_id: Option<String>,
     invite_ticket: Option<String>,
 ) -> Result<AppConfig, String> {
     let mut cfg = load_config(&app)?;
@@ -547,6 +650,12 @@ pub fn configure_sync_onboarding(
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             cfg.sync.device_name = trimmed.to_string();
+        }
+    }
+    if let Some(avatar) = avatar_id {
+        let trimmed = avatar.trim();
+        if !trimmed.is_empty() {
+            cfg.sync.avatar_id = trimmed.to_string();
         }
     }
     if let Some(ticket) = invite_ticket {
@@ -655,9 +764,50 @@ pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Resul
         "ogg" => "audio/ogg",
         "pdf" => "application/pdf",
         "html" | "htm" => "text/html",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "css" => "text/css",
         _ => "application/octet-stream",
     };
     Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+}
+
+#[tauri::command]
+pub fn list_vault_fonts(vault_path: String) -> Result<Vec<VaultFontEntry>, String> {
+    let root = PathBuf::from(&vault_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault path: {e}"))?;
+    let fonts_dir = root.join(".riddlenote").join("fonts");
+    ensure_default_fonts(&fonts_dir)?;
+
+    let mut out = Vec::new();
+    let entries = fs::read_dir(&fonts_dir).map_err(|e| e.to_string())?;
+    for item in entries {
+        let entry = item.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "ttf" | "otf" | "woff" | "woff2" | "css") {
+            continue;
+        }
+        out.push(VaultFontEntry {
+            rel_path: format!(".riddlenote/fonts/{name}"),
+            name,
+            ext,
+            size: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
 }
 
 #[tauri::command]

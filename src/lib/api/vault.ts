@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { AppConfig, MovedEntry, VaultEntry } from "$lib/types";
+import type { AppConfig, MovedEntry, VaultEntry, VaultFontEntry } from "$lib/types";
 
 export async function getAppConfig(): Promise<AppConfig> {
   return invoke<AppConfig>("get_app_config");
@@ -44,17 +44,23 @@ export async function forgetVault(path: string): Promise<AppConfig> {
 export async function configureSyncOnboarding(params: {
   enabled: boolean;
   deviceName?: string;
+  avatarId?: string;
   inviteTicket?: string;
 }): Promise<AppConfig> {
   return invoke<AppConfig>("configure_sync_onboarding", {
     enabled: params.enabled,
     deviceName: params.deviceName ?? null,
+    avatarId: params.avatarId ?? null,
     inviteTicket: params.inviteTicket ?? null,
   });
 }
 
 export async function listVaultTree(vaultPath: string): Promise<VaultEntry[]> {
   return invoke<VaultEntry[]>("list_vault_tree", { vaultPath });
+}
+
+export async function listVaultFonts(vaultPath: string): Promise<VaultFontEntry[]> {
+  return invoke<VaultFontEntry[]>("list_vault_fonts", { vaultPath });
 }
 
 export async function readVaultFile(vaultPath: string, relPath: string): Promise<string> {

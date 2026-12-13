@@ -108,7 +108,29 @@ pub struct OutgoingJoin {
 pub struct TrustedDevice {
     pub node_id: String,
     pub name: String,
+    #[serde(default)]
+    pub avatar_id: String,
     pub trusted_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectShareOffer {
+    pub id: String,
+    pub share_id: String,
+    pub share_name: String,
+    pub scope: ShareScope,
+    pub target_path: String,
+    pub topic_id: String,
+    pub owner_node_id: String,
+    pub owner_name: String,
+    #[serde(default)]
+    pub owner_avatar_id: String,
+    pub share_media: bool,
+    /// pending | accepted | dismissed
+    #[serde(default)]
+    pub status: String,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,6 +138,8 @@ pub struct TrustedDevice {
 pub struct PeerStatus {
     pub node_id: String,
     pub name: String,
+    #[serde(default)]
+    pub avatar_id: String,
     pub online: bool,
     pub last_seen: u64,
     /// Scoped open files: share_id -> share-relative file path.
@@ -134,6 +158,8 @@ pub struct CollabFileState {
     pub outgoing_joins: Vec<OutgoingJoin>,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
+    #[serde(default)]
+    pub incoming_offers: Vec<DirectShareOffer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +170,7 @@ pub struct CollabStateResponse {
     pub pending_requests: Vec<PairingRequest>,
     pub outgoing_joins: Vec<OutgoingJoin>,
     pub trusted_devices: Vec<TrustedDevice>,
+    pub incoming_offers: Vec<DirectShareOffer>,
     pub peer_statuses: Vec<PeerStatus>,
 }
 
@@ -247,9 +274,18 @@ enum SyncWireRequest {
         owner_node_id: String,
         owner_name: String,
     },
+    ShareOffer {
+        offer: DirectShareOffer,
+    },
+    ShareRevoked {
+        share_id: String,
+        owner_node_id: String,
+    },
     Ping {
         requester_node_id: String,
         requester_name: String,
+        #[serde(default)]
+        requester_avatar_id: String,
         scoped_open_files: HashMap<String, String>,
     },
 }
@@ -321,6 +357,8 @@ enum SyncWireResponse {
     JoinRejected,
     Pong {
         node_name: String,
+        #[serde(default)]
+        node_avatar_id: String,
         scoped_open_files: HashMap<String, String>,
     },
     Error {
@@ -356,6 +394,7 @@ struct CollabEngineInner {
     peer_statuses: Mutex<HashMap<String, PeerStatus>>,
     active_vault: RwLock<Option<String>>,
     local_device_name: RwLock<String>,
+    local_avatar_id: RwLock<String>,
     presence: Mutex<HashMap<String, String>>,
     loop_started: AtomicBool,
 }
@@ -525,6 +564,72 @@ fn local_root_for_share(share: &ShareEntry, local_node_id: &str) -> String {
     }
 }
 
+fn effective_vault_scope_path(share: &ShareEntry, local_node_id: &str) -> String {
+    let root = local_root_for_share(share, local_node_id);
+    if share.scope == ShareScope::File {
+        let target = clean_rel(&share.target_path);
+        if root.is_empty() {
+            target
+        } else if target.is_empty() {
+            root
+        } else {
+            format!("{root}/{target}")
+        }
+    } else {
+        root
+    }
+}
+
+fn share_peer_set(share: &ShareEntry, local_node_id: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    if share.owner_node_id != local_node_id && !share.owner_node_id.is_empty() {
+        ids.push(share.owner_node_id.clone());
+    }
+    for p in &share.peers {
+        if p.node_id != local_node_id && !p.node_id.is_empty() && !ids.contains(&p.node_id) {
+            ids.push(p.node_id.clone());
+        }
+    }
+    ids
+}
+
+fn excluded_nested_prefixes(
+    vault_path: &str,
+    share: &ShareEntry,
+    local_node_id: &str,
+) -> Vec<String> {
+    if share.scope == ShareScope::File {
+        return Vec::new();
+    }
+    let Ok(state) = load_collab_file(vault_path) else {
+        return Vec::new();
+    };
+    let my_root = local_root_for_share(share, local_node_id);
+    let my_peers = share_peer_set(share, local_node_id);
+    let mut excluded = Vec::new();
+    for other in &state.shares {
+        if other.id == share.id {
+            continue;
+        }
+        let other_peers = share_peer_set(other, local_node_id);
+        if !my_peers.iter().any(|p| other_peers.contains(p)) {
+            continue;
+        }
+        let other_path = effective_vault_scope_path(other, local_node_id);
+        if other_path.is_empty() {
+            continue;
+        }
+        if my_root.is_empty() {
+            excluded.push(other_path);
+        } else if let Some(rel) = other_path.strip_prefix(&format!("{my_root}/")) {
+            if !rel.is_empty() {
+                excluded.push(rel.to_string());
+            }
+        }
+    }
+    excluded
+}
+
 fn collect_share_files(
     vault_path: &str,
     share: &ShareEntry,
@@ -617,6 +722,15 @@ fn collect_share_files(
                 })
             });
         }
+    }
+
+    let excluded = excluded_nested_prefixes(vault_path, share, local_node_id);
+    if !excluded.is_empty() {
+        out.retain(|p| {
+            !excluded
+                .iter()
+                .any(|ex| p == ex || p.starts_with(&format!("{ex}/")))
+        });
     }
 
     out.sort();
@@ -1096,8 +1210,15 @@ impl CollabEngine {
         local_node_id: &str,
     ) -> Result<CollabStateResponse, String> {
         let state = load_collab_file(vault_path)?;
+        let now = now_unix_secs();
         let peer_statuses: Vec<PeerStatus> = {
-            let map = self.inner.peer_statuses.lock().await;
+            let mut map = self.inner.peer_statuses.lock().await;
+            for p in map.values_mut() {
+                if p.online && p.last_seen > 0 && now.saturating_sub(p.last_seen) > 12 {
+                    p.online = false;
+                    p.open_files.clear();
+                }
+            }
             map.values().cloned().collect()
         };
         Ok(CollabStateResponse {
@@ -1106,6 +1227,7 @@ impl CollabEngine {
             pending_requests: state.pending_requests,
             outgoing_joins: state.outgoing_joins,
             trusted_devices: state.trusted_devices,
+            incoming_offers: state.incoming_offers,
             peer_statuses,
         })
     }
@@ -1265,6 +1387,50 @@ impl CollabEngine {
         Ok(txt.get_string(&txn))
     }
 
+    async fn mark_peer_online(
+        &self,
+        app: &AppHandle,
+        vault_path: Option<&str>,
+        peer_id: &str,
+        open_file: Option<(&str, &str)>,
+    ) {
+        if peer_id.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let changed = {
+            let mut statuses = self.inner.peer_statuses.lock().await;
+            let entry = statuses.entry(peer_id.to_string()).or_insert_with(|| PeerStatus {
+                node_id: peer_id.to_string(),
+                name: peer_id[..6.min(peer_id.len())].to_string(),
+                avatar_id: String::new(),
+                online: false,
+                last_seen: now,
+                open_files: HashMap::new(),
+            });
+            let was_online = entry.online;
+            entry.online = true;
+            entry.last_seen = now;
+            let mut file_changed = false;
+            if let Some((sid, rp)) = open_file {
+                if !sid.is_empty() && !rp.is_empty() {
+                    if entry.open_files.get(sid).map(|v| v.as_str()) != Some(rp) {
+                        entry.open_files.insert(sid.to_string(), rp.to_string());
+                        file_changed = true;
+                    }
+                }
+            }
+            !was_online || file_changed
+        };
+        if changed {
+            if let Some(vp) = vault_path {
+                self.emit_state(app, vp).await;
+            } else if let Some(vp) = self.inner.active_vault.read().await.clone() {
+                self.emit_state(app, &vp).await;
+            }
+        }
+    }
+
     async fn handle_live_message(
         &self,
         app: &AppHandle,
@@ -1281,7 +1447,29 @@ impl CollabEngine {
                 if sender_id == local_id {
                     return;
                 }
+                self.mark_peer_online(app, None, &sender_id, Some((&share_id, &rel_path)))
+                    .await;
                 if let Some(vp) = self.inner.active_vault.read().await.clone() {
+                    if let Ok(state) = load_collab_file(&vp) {
+                        if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
+                            let allowed = if share.owner_node_id == sender_id {
+                                true
+                            } else if let Some(p) = share.peers.iter().find(|p| p.node_id == sender_id) {
+                                p.role != "viewer"
+                                    && (p.allowed_paths.is_empty()
+                                        || p.allowed_paths.iter().any(|r| {
+                                            let c = clean_rel(r);
+                                            let rp = clean_rel(&rel_path);
+                                            rp == c || rp.starts_with(&format!("{c}/"))
+                                        }))
+                            } else {
+                                false
+                            };
+                            if !allowed {
+                                return;
+                            }
+                        }
+                    }
                     if let Ok(bytes) = BASE64.decode(&update_b64) {
                         if let Ok(merged_text) = self
                             .apply_yrs_update_to_doc(&vp, &share_id, &rel_path, &bytes)
@@ -1291,7 +1479,10 @@ impl CollabEngine {
                             if let Ok(state) = load_collab_file(&vp) {
                                 if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
                                     let root = local_root_for_share(share, local_id);
-                                    if share.owner_node_id == local_id || !root.is_empty() {
+                                    if share.owner_node_id == local_id
+                                        || share.scope != ShareScope::Folder
+                                        || !root.is_empty()
+                                    {
                                         let abs = PathBuf::from(&vp).join(&root).join(&rel_path);
                                         if let Some(parent) = abs.parent() {
                                             let _ = fs::create_dir_all(parent);
@@ -1334,6 +1525,8 @@ impl CollabEngine {
                 if sender_id == local_id {
                     return;
                 }
+                self.mark_peer_online(app, None, &sender_id, Some((&share_id, &rel_path)))
+                    .await;
                 let _ = app.emit(
                     "collab-awareness",
                     serde_json::json!({
@@ -1352,6 +1545,7 @@ impl CollabEngine {
                 if sender_id == local_id {
                     return;
                 }
+                self.mark_peer_online(app, None, &sender_id, None).await;
                 let _ = app.emit(
                     "collab-peer-sync-hint",
                     serde_json::json!({
@@ -1374,6 +1568,7 @@ impl CollabEngine {
                     let entry = statuses.entry(sender_id.clone()).or_insert_with(|| PeerStatus {
                         node_id: sender_id.clone(),
                         name: sender_name.clone(),
+                        avatar_id: String::new(),
                         online: true,
                         last_seen: now_unix_secs(),
                         open_files: HashMap::new(),
@@ -1455,6 +1650,10 @@ impl CollabEngine {
             Ok(id) => id,
             Err(e) => return SyncWireResponse::Error { message: e },
         };
+        if remote_id != local_id {
+            self.mark_peer_online(app, Some(vault_path), remote_id, None)
+                .await;
+        }
         let Ok(mut state) = load_collab_file(vault_path) else {
             return SyncWireResponse::Error {
                 message: "Could not load collab state".to_string(),
@@ -1465,18 +1664,20 @@ impl CollabEngine {
             SyncWireRequest::Ping {
                 requester_node_id,
                 requester_name,
+                requester_avatar_id,
                 scoped_open_files,
             } => {
                 let changed = {
                     let mut statuses = self.inner.peer_statuses.lock().await;
                     let prev_sig = statuses.get(requester_node_id.as_str()).map(|p| {
-                        (p.online, p.name.clone(), p.open_files.clone())
+                        (p.online, p.name.clone(), p.avatar_id.clone(), p.open_files.clone())
                     });
                     let entry = statuses
                         .entry(requester_node_id.clone())
                         .or_insert_with(|| PeerStatus {
                             node_id: requester_node_id.clone(),
                             name: requester_name.clone(),
+                            avatar_id: requester_avatar_id.clone(),
                             online: true,
                             last_seen: now_unix_secs(),
                             open_files: HashMap::new(),
@@ -1486,10 +1687,30 @@ impl CollabEngine {
                     if !requester_name.is_empty() {
                         entry.name = requester_name.clone();
                     }
+                    if !requester_avatar_id.is_empty() {
+                        entry.avatar_id = requester_avatar_id.clone();
+                    }
                     entry.open_files = scoped_open_files.clone();
-                    let next_sig = (entry.online, entry.name.clone(), entry.open_files.clone());
+                    let next_sig = (
+                        entry.online,
+                        entry.name.clone(),
+                        entry.avatar_id.clone(),
+                        entry.open_files.clone(),
+                    );
                     prev_sig.as_ref() != Some(&next_sig)
                 };
+                if !requester_avatar_id.is_empty() {
+                    if let Some(td) = state
+                        .trusted_devices
+                        .iter_mut()
+                        .find(|d| d.node_id == *requester_node_id)
+                    {
+                        if td.avatar_id != *requester_avatar_id {
+                            td.avatar_id = requester_avatar_id.clone();
+                            let _ = save_collab_file(vault_path, &state);
+                        }
+                    }
+                }
                 if changed {
                     self.emit_state(app, vault_path).await;
                 }
@@ -1501,12 +1722,14 @@ impl CollabEngine {
                     &open_map,
                 );
                 let my_name = self.inner.local_device_name.read().await.clone();
+                let my_avatar = self.inner.local_avatar_id.read().await.clone();
                 return SyncWireResponse::Pong {
                     node_name: if my_name.is_empty() {
                         local_id[..6.min(local_id.len())].to_string()
                     } else {
                         my_name
                     },
+                    node_avatar_id: my_avatar,
                     scoped_open_files: my_scoped,
                 };
             }
@@ -1646,6 +1869,82 @@ impl CollabEngine {
                 }
                 return SyncWireResponse::Pong {
                     node_name: String::new(),
+                    node_avatar_id: String::new(),
+                    scoped_open_files: HashMap::new(),
+                };
+            }
+            SyncWireRequest::ShareRevoked {
+                share_id,
+                owner_node_id,
+            } => {
+                let mut removed_topic: Option<String> = None;
+                let mut removed_name = String::new();
+                let mut owner_name = String::new();
+                state.shares.retain(|s| {
+                    if s.id == *share_id && s.owner_node_id == *owner_node_id {
+                        removed_topic = Some(s.topic_id.clone());
+                        removed_name = s.name.clone();
+                        owner_name = s.owner_name.clone();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                state.incoming_offers.retain(|o| o.share_id != *share_id);
+                if let Some(topic_id) = removed_topic {
+                    self.inner.topics.lock().await.remove(&topic_id);
+                    self.inner.joined_topic_peers.lock().await.remove(&topic_id);
+                    self.inner.gossip_neighbors.lock().await.remove(&topic_id);
+                    self.inner
+                        .docs
+                        .lock()
+                        .await
+                        .retain(|(sid, _, _), _| sid != share_id);
+                    let _ = save_collab_file(vault_path, &state);
+                    let _ = app.emit(
+                        "collab-share-revoked",
+                        serde_json::json!({
+                            "shareId": share_id,
+                            "shareName": removed_name,
+                            "ownerName": owner_name,
+                        }),
+                    );
+                    self.emit_state(app, vault_path).await;
+                }
+                return SyncWireResponse::Pong {
+                    node_name: String::new(),
+                    node_avatar_id: String::new(),
+                    scoped_open_files: HashMap::new(),
+                };
+            }
+            SyncWireRequest::ShareOffer { offer } => {
+                let trusted = state
+                    .trusted_devices
+                    .iter()
+                    .any(|d| d.node_id == offer.owner_node_id);
+                if trusted {
+                    let already_mounted =
+                        state.shares.iter().any(|s| s.id == offer.share_id);
+                    if !already_mounted {
+                        if let Some(existing) = state
+                            .incoming_offers
+                            .iter_mut()
+                            .find(|o| o.share_id == offer.share_id)
+                        {
+                            *existing = offer.clone();
+                            existing.status = "pending".to_string();
+                        } else {
+                            let mut next = offer.clone();
+                            next.status = "pending".to_string();
+                            state.incoming_offers.push(next);
+                        }
+                        let _ = save_collab_file(vault_path, &state);
+                        self.emit_state(app, vault_path).await;
+                    }
+                }
+                return SyncWireResponse::Pong {
+                    node_name: String::new(),
+                    node_avatar_id: String::new(),
                     scoped_open_files: HashMap::new(),
                 };
             }
@@ -1661,7 +1960,7 @@ impl CollabEngine {
         };
         let Some(share) = state.shares.iter().find(|s| &s.id == share_id).cloned() else {
             return SyncWireResponse::Error {
-                message: "Share not found".to_string(),
+                message: "Share or file was removed by the owner".to_string(),
             };
         };
         if share.owner_node_id != local_id && share.local_root.trim().is_empty() {
@@ -1846,7 +2145,7 @@ impl CollabEngine {
                             .map(|s| format!(".{}", s.to_string_lossy()))
                             .unwrap_or_default();
                         let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                        let conflict = parent.join(format!("{stem} (conflict {peer_short}){ext}"));
+                        let conflict = parent.join(format!("conflict-{peer_short}-{stem}{ext}"));
                         if fs::write(base.join(&conflict), raw).is_ok() {
                             conflicts.push(conflict.to_string_lossy().replace('\\', "/"));
                         }
@@ -1977,6 +2276,7 @@ impl CollabEngine {
             return;
         }
 
+        let my_avatar = self.inner.local_avatar_id.read().await.clone();
         let mut handles = Vec::new();
         for (peer_id_str, fallback_name) in peer_names {
             let Ok(ep) = peer_id_str.parse::<EndpointId>() else {
@@ -1988,6 +2288,7 @@ impl CollabEngine {
             let req = SyncWireRequest::Ping {
                 requester_node_id: local_id.clone(),
                 requester_name: my_name.clone(),
+                requester_avatar_id: my_avatar.clone(),
                 scoped_open_files: scoped,
             };
             handles.push(tokio::spawn(async move {
@@ -2007,6 +2308,7 @@ impl CollabEngine {
             match res {
                 Ok(SyncWireResponse::Pong {
                     node_name,
+                    node_avatar_id,
                     scoped_open_files,
                 }) => {
                     let next = PeerStatus {
@@ -2016,14 +2318,19 @@ impl CollabEngine {
                         } else {
                             node_name
                         },
+                        avatar_id: if node_avatar_id.is_empty() {
+                            prev.as_ref().map(|p| p.avatar_id.clone()).unwrap_or_default()
+                        } else {
+                            node_avatar_id
+                        },
                         online: true,
                         last_seen: now,
                         open_files: scoped_open_files,
                     };
                     if prev
                         .as_ref()
-                        .map(|p| (&p.online, &p.name, &p.open_files))
-                        != Some((&next.online, &next.name, &next.open_files))
+                        .map(|p| (&p.online, &p.name, &p.avatar_id, &p.open_files))
+                        != Some((&next.online, &next.name, &next.avatar_id, &next.open_files))
                     {
                         changed = true;
                     }
@@ -2040,6 +2347,7 @@ impl CollabEngine {
                     let next = PeerStatus {
                         node_id: peer_id_str.clone(),
                         name: prev.as_ref().map(|p| p.name.clone()).unwrap_or(fallback_name),
+                        avatar_id: prev.as_ref().map(|p| p.avatar_id.clone()).unwrap_or_default(),
                         online: next_online,
                         last_seen: last,
                         open_files: if next_online {
@@ -2081,7 +2389,10 @@ impl CollabEngine {
 
         let peer_ids = Self::peer_ids_for_share(&share, &local_id);
         let local_root = local_root_for_share(&share, &local_id);
-        if share.owner_node_id != local_id && local_root.is_empty() {
+        if share.owner_node_id != local_id
+            && share.scope == ShareScope::Folder
+            && local_root.is_empty()
+        {
             return Ok(CollabSyncResult {
                 updated_files: Vec::new(),
                 merged_files: Vec::new(),
@@ -2406,7 +2717,7 @@ impl CollabEngine {
                     .map(|s| format!(".{}", s.to_string_lossy()))
                     .unwrap_or_default();
                 let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                let conflict = parent.join(format!("{stem} (conflict {peer_short}){ext}"));
+                let conflict = parent.join(format!("conflict-{peer_short}-{stem}{ext}"));
                 if fs::write(base.join(&conflict), raw).is_ok() {
                     conflict_files.push(conflict.to_string_lossy().replace('\\', "/"));
                 }
@@ -2520,6 +2831,7 @@ impl CollabEngine {
                 } else {
                     owner_name
                 },
+                avatar_id: String::new(),
                 trusted_at: now_unix_secs(),
             });
         }
@@ -2768,11 +3080,17 @@ pub async fn collab_get_state(
     engine: State<'_, CollabEngine>,
     vault_path: String,
     device_name: Option<String>,
+    avatar_id: Option<String>,
 ) -> Result<CollabStateResponse, String> {
     *engine.inner.active_vault.write().await = Some(vault_path.clone());
     if let Some(name) = device_name {
         if !name.trim().is_empty() {
             *engine.inner.local_device_name.write().await = name.trim().to_string();
+        }
+    }
+    if let Some(avatar) = avatar_id {
+        if !avatar.trim().is_empty() {
+            *engine.inner.local_avatar_id.write().await = avatar.trim().to_string();
         }
     }
     let node = engine.ensure_node(&app).await?;
@@ -2816,12 +3134,55 @@ pub async fn collab_save_share(
     }
 
     let mut file_state = load_collab_file(&vault_path)?;
+    let mut removed_peers: Vec<String> = Vec::new();
     if let Some(existing) = file_state.shares.iter_mut().find(|s| s.id == share.id) {
+        if existing.owner_node_id != node.node_id_str {
+            return Err("Only the share owner can edit permissions".to_string());
+        }
+        for old_p in &existing.peers {
+            if !share.peers.iter().any(|p| p.node_id == old_p.node_id) {
+                removed_peers.push(old_p.node_id.clone());
+            }
+        }
         *existing = share.clone();
     } else {
         file_state.shares.push(share.clone());
     }
     save_collab_file(&vault_path, &file_state)?;
+    if !removed_peers.is_empty() {
+        {
+            let mut joined = engine.inner.joined_topic_peers.lock().await;
+            if let Some(set) = joined.get_mut(&share.topic_id) {
+                for pid in &removed_peers {
+                    if let Ok(ep) = pid.parse::<EndpointId>() {
+                        set.remove(&ep);
+                    }
+                }
+            }
+        }
+        {
+            let mut neighbors = engine.inner.gossip_neighbors.lock().await;
+            if let Some(set) = neighbors.get_mut(&share.topic_id) {
+                for pid in &removed_peers {
+                    if let Ok(ep) = pid.parse::<EndpointId>() {
+                        set.remove(&ep);
+                    }
+                }
+            }
+        }
+        for pid in removed_peers {
+            if let Ok(ep) = pid.parse::<EndpointId>() {
+                let n = node.clone();
+                let req = SyncWireRequest::ShareRevoked {
+                    share_id: share.id.clone(),
+                    owner_node_id: node.node_id_str.clone(),
+                };
+                tokio::spawn(async move {
+                    let _ = CollabEngine::send_request(&n, ep, &req).await;
+                });
+            }
+        }
+    }
     let _ = engine.ensure_topic_sender(&app, &share).await;
     let resp = engine.state_response_full(&vault_path, &node.node_id_str).await?;
     let _ = app.emit("collab-state-changed", &resp);
@@ -2991,6 +3352,7 @@ pub async fn collab_respond_join(
             state.trusted_devices.push(TrustedDevice {
                 node_id: requester.clone(),
                 name: requester_name,
+                avatar_id: String::new(),
                 trusted_at: now_unix_secs(),
             });
         }
@@ -3037,18 +3399,30 @@ pub async fn collab_mount_share(
     vault_path: String,
     share_id: String,
     local_path: String,
+    supersede_share_ids: Option<Vec<String>>,
 ) -> Result<CollabStateResponse, String> {
     *engine.inner.active_vault.write().await = Some(vault_path.clone());
     let node = engine.ensure_node(&app).await?;
     let clean = clean_rel(&local_path);
-    if clean.is_empty() {
-        return Err("Choose a folder inside the vault".to_string());
-    }
-    let abs = PathBuf::from(&vault_path).join(&clean);
-    fs::create_dir_all(&abs).map_err(|e| e.to_string())?;
-
     let mut state = load_collab_file(&vault_path)?;
+    if let Some(sup_ids) = supersede_share_ids.as_ref() {
+        if !sup_ids.is_empty() {
+            state
+                .shares
+                .retain(|s| s.id == share_id || !sup_ids.iter().any(|id| id == &s.id));
+            state
+                .outgoing_joins
+                .retain(|j| j.share_id == share_id || !sup_ids.iter().any(|id| id == &j.share_id));
+        }
+    }
     let share_copy = if let Some(share) = state.shares.iter_mut().find(|s| s.id == share_id) {
+        if share.scope == ShareScope::Folder && clean.is_empty() {
+            return Err("Choose a folder inside the vault".to_string());
+        }
+        if !clean.is_empty() {
+            let abs = PathBuf::from(&vault_path).join(&clean);
+            fs::create_dir_all(&abs).map_err(|e| e.to_string())?;
+        }
         share.local_root = clean.clone();
         share.clone()
     } else {
@@ -3122,10 +3496,16 @@ pub async fn collab_set_open_file(
                     ShareScope::Folder => {
                         rel_path == root || rel_path.starts_with(&format!("{root}/"))
                     }
-                    ShareScope::File => rel_path == clean_rel(&share.target_path),
+                    ShareScope::File => {
+                        let target = clean_rel(&share.target_path);
+                        rel_path == target
+                            || (!root.is_empty() && rel_path == format!("{root}/{target}"))
+                    }
                 };
                 if inside {
-                    let share_rel = if root.is_empty() {
+                    let share_rel = if share.scope == ShareScope::File {
+                        clean_rel(&share.target_path)
+                    } else if root.is_empty() {
                         rel_path.clone()
                     } else {
                         rel_path
@@ -3303,6 +3683,210 @@ pub async fn collab_sync_now(
 ) -> Result<CollabSyncResult, String> {
     engine.ping_all_peers(&app, &vault_path).await;
     engine.sync_share_internal(&app, &vault_path, &share_id).await
+}
+
+#[tauri::command]
+pub async fn collab_push_share_to_peer(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    peer_node_id: String,
+    device_name: Option<String>,
+    avatar_id: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    *engine.inner.active_vault.write().await = Some(vault_path.clone());
+    if let Some(ref name) = device_name {
+        if !name.trim().is_empty() {
+            *engine.inner.local_device_name.write().await = name.trim().to_string();
+        }
+    }
+    if let Some(ref avatar) = avatar_id {
+        if !avatar.trim().is_empty() {
+            *engine.inner.local_avatar_id.write().await = avatar.trim().to_string();
+        }
+    }
+    let node = engine.ensure_node(&app).await?;
+    let mut state = load_collab_file(&vault_path)?;
+    let Some(trusted_dev) = state
+        .trusted_devices
+        .iter()
+        .find(|d| d.node_id == peer_node_id)
+        .cloned()
+    else {
+        return Err("Device is not in trusted devices".to_string());
+    };
+    let share_copy = {
+        let Some(share) = state.shares.iter_mut().find(|s| s.id == share_id) else {
+            return Err("Share not found".to_string());
+        };
+        if !share.peers.iter().any(|p| p.node_id == peer_node_id) {
+            share.peers.push(SharePeerPermission {
+                node_id: peer_node_id.clone(),
+                name: trusted_dev.name.clone(),
+                role: "editor".to_string(),
+                allowed_paths: Vec::new(),
+            });
+        }
+        share.clone()
+    };
+    save_collab_file(&vault_path, &state)?;
+    let _ = engine.ensure_topic_sender(&app, &share_copy).await;
+
+    let my_name = engine.inner.local_device_name.read().await.clone();
+    let my_avatar = engine.inner.local_avatar_id.read().await.clone();
+    if let Ok(ep) = peer_node_id.parse::<EndpointId>() {
+        let offer = DirectShareOffer {
+            id: format!("offer-{}-{}", share_copy.id, now_unix_secs()),
+            share_id: share_copy.id.clone(),
+            share_name: share_copy.name.clone(),
+            scope: share_copy.scope.clone(),
+            target_path: share_copy.target_path.clone(),
+            topic_id: share_copy.topic_id.clone(),
+            owner_node_id: node.node_id_str.clone(),
+            owner_name: if my_name.is_empty() {
+                share_copy.owner_name.clone()
+            } else {
+                my_name
+            },
+            owner_avatar_id: my_avatar,
+            share_media: share_copy.share_media,
+            status: "pending".to_string(),
+            created_at: now_unix_secs(),
+        };
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _ = CollabEngine::send_request(
+                &n,
+                ep,
+                &SyncWireRequest::ShareOffer { offer },
+            )
+            .await;
+        });
+    }
+
+    let resp = engine.state_response_full(&vault_path, &node.node_id_str).await?;
+    let _ = app.emit("collab-state-changed", &resp);
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_respond_share_offer(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    offer_id: String,
+    accept: bool,
+    local_path: Option<String>,
+    supersede_share_ids: Option<Vec<String>>,
+) -> Result<CollabStateResponse, String> {
+    *engine.inner.active_vault.write().await = Some(vault_path.clone());
+    let node = engine.ensure_node(&app).await?;
+    let mut state = load_collab_file(&vault_path)?;
+    let Some(idx) = state.incoming_offers.iter().position(|o| o.id == offer_id) else {
+        return Err("Share offer not found".to_string());
+    };
+    let offer = state.incoming_offers[idx].clone();
+    if accept {
+        let mount_rel = match offer.scope {
+            ShareScope::Vault => local_path.map(|p| clean_rel(&p)).unwrap_or_default(),
+            ShareScope::Folder | ShareScope::File => local_path
+                .map(|p| clean_rel(&p))
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| clean_rel(&offer.target_path)),
+        };
+        if !mount_rel.is_empty() && offer.scope != ShareScope::File {
+            let abs = PathBuf::from(&vault_path).join(&mount_rel);
+            let _ = fs::create_dir_all(&abs);
+        }
+        if let Some(sup_ids) = supersede_share_ids.as_ref() {
+            if !sup_ids.is_empty() {
+                state
+                    .shares
+                    .retain(|s| s.id == offer.share_id || !sup_ids.iter().any(|id| id == &s.id));
+                state.outgoing_joins.retain(|j| {
+                    j.share_id == offer.share_id || !sup_ids.iter().any(|id| id == &j.share_id)
+                });
+            }
+        }
+        if !state.shares.iter().any(|s| s.id == offer.share_id) {
+            state.shares.push(ShareEntry {
+                id: offer.share_id.clone(),
+                name: offer.share_name.clone(),
+                scope: offer.scope.clone(),
+                target_path: offer.target_path.clone(),
+                topic_id: offer.topic_id.clone(),
+                owner_node_id: offer.owner_node_id.clone(),
+                owner_name: offer.owner_name.clone(),
+                share_media: offer.share_media,
+                peers: vec![SharePeerPermission {
+                    node_id: offer.owner_node_id.clone(),
+                    name: if offer.owner_name.is_empty() {
+                        "Owner".to_string()
+                    } else {
+                        offer.owner_name.clone()
+                    },
+                    role: "editor".to_string(),
+                    allowed_paths: Vec::new(),
+                }],
+                local_root: mount_rel,
+                created_at: now_unix_secs(),
+            });
+        }
+        state.incoming_offers[idx].status = "accepted".to_string();
+    } else {
+        state.incoming_offers[idx].status = "dismissed".to_string();
+    }
+    save_collab_file(&vault_path, &state)?;
+
+    if accept {
+        if let Some(share) = state.shares.iter().find(|s| s.id == offer.share_id).cloned() {
+            let _ = engine.ensure_topic_sender(&app, &share).await;
+            let eng = (*engine).clone();
+            let a = app.clone();
+            let vp = vault_path.clone();
+            let sid = share.id.clone();
+            let sname = share.name.clone();
+            tokio::spawn(async move {
+                eng.ping_all_peers(&a, &vp).await;
+                if let Ok(result) = eng.sync_share_internal(&a, &vp, &sid).await {
+                    let _ = a.emit(
+                        "collab-sync-result",
+                        serde_json::json!({
+                            "shareId": sid,
+                            "shareName": sname,
+                            "updatedFiles": result.updated_files,
+                            "mergedFiles": result.merged_files,
+                            "pushedFiles": result.pushed_files,
+                            "conflictFiles": result.conflict_files,
+                            "peersContacted": result.peers_contacted,
+                            "errors": result.errors,
+                        }),
+                    );
+                }
+            });
+        }
+    }
+
+    let resp = engine.state_response_full(&vault_path, &node.node_id_str).await?;
+    let _ = app.emit("collab-state-changed", &resp);
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_remove_trusted_device(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    peer_node_id: String,
+) -> Result<CollabStateResponse, String> {
+    let node = engine.ensure_node(&app).await?;
+    let mut state = load_collab_file(&vault_path)?;
+    state.trusted_devices.retain(|d| d.node_id != peer_node_id);
+    save_collab_file(&vault_path, &state)?;
+    let resp = engine.state_response_full(&vault_path, &node.node_id_str).await?;
+    let _ = app.emit("collab-state-changed", &resp);
+    Ok(resp)
 }
 
 #[cfg(test)]

@@ -3,8 +3,11 @@ import {
   collabGetState,
   collabJoinStatus,
   collabMountShare,
+  collabPushShareToPeer,
+  collabRemoveTrustedDevice,
   collabRequestJoin,
   collabRespondJoin,
+  collabRespondShareOffer,
   collabSaveShare,
   collabSetOpenFile,
   collabSyncNow,
@@ -13,6 +16,7 @@ import { resolveVaultRelPath } from "$lib/markdown/htmlUtils";
 import type {
   CollabPresence,
   CollabStateResponse,
+  DirectShareOffer,
   OutgoingJoin,
   PairingRequest,
   PeerStatus,
@@ -29,14 +33,28 @@ export interface ShareDialogRequest {
   invite?: string;
 }
 
+const ALIAS_STORAGE_KEY = "rn:peer-aliases";
+
+function loadPeerAliases(): Record<string, string> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(ALIAS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export const collabStore = $state<{
   localNodeId: string;
   shares: ShareEntry[];
   pendingRequests: PairingRequest[];
   outgoingJoins: OutgoingJoin[];
   trustedDevices: TrustedDevice[];
+  incomingOffers: DirectShareOffer[];
   peerStatuses: PeerStatus[];
   presence: CollabPresence[];
+  peerAliases: Record<string, string>;
   syncing: boolean;
   status: string;
   dialogRequest: ShareDialogRequest | null;
@@ -46,8 +64,10 @@ export const collabStore = $state<{
   pendingRequests: [],
   outgoingJoins: [],
   trustedDevices: [],
+  incomingOffers: [],
   peerStatuses: [],
   presence: [],
+  peerAliases: loadPeerAliases(),
   syncing: false,
   status: "",
   dialogRequest: null,
@@ -59,7 +79,45 @@ function applyState(res: CollabStateResponse) {
   collabStore.pendingRequests = res.pendingRequests ?? [];
   collabStore.outgoingJoins = res.outgoingJoins ?? [];
   collabStore.trustedDevices = res.trustedDevices ?? [];
+  collabStore.incomingOffers = res.incomingOffers ?? [];
   collabStore.peerStatuses = res.peerStatuses ?? [];
+}
+
+export function getPeerDisplayName(nodeId: string, fallbackName = ""): string {
+  const alias = collabStore.peerAliases[nodeId]?.trim();
+  if (alias) return alias;
+  if (fallbackName.trim()) return fallbackName.trim();
+  const status = collabStore.peerStatuses.find((p) => p.nodeId === nodeId);
+  if (status?.name) return status.name;
+  const trusted = collabStore.trustedDevices.find((d) => d.nodeId === nodeId);
+  if (trusted?.name) return trusted.name;
+  return nodeId ? nodeId.slice(0, 8) : "Peer";
+}
+
+export function setPeerDisplayName(nodeId: string, alias: string) {
+  const next = { ...collabStore.peerAliases };
+  const trimmed = alias.trim();
+  if (trimmed) {
+    next[nodeId] = trimmed;
+  } else {
+    delete next[nodeId];
+  }
+  collabStore.peerAliases = next;
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(ALIAS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors.
+    }
+  }
+}
+
+export function getPeerAvatarId(nodeId: string): string {
+  const status = collabStore.peerStatuses.find((p) => p.nodeId === nodeId);
+  if (status?.avatarId) return status.avatarId;
+  const trusted = collabStore.trustedDevices.find((d) => d.nodeId === nodeId);
+  if (trusted?.avatarId) return trusted.avatarId;
+  return "";
 }
 
 export function onlinePeerCount(): number {
@@ -90,15 +148,61 @@ export function closeShareDialog() {
 
 export async function refreshCollabState(
   vaultPath: string,
-  deviceName?: string
+  deviceName?: string,
+  avatarId?: string
 ) {
   if (!vaultPath) return;
   try {
-    const res = await collabGetState(vaultPath, deviceName);
+    const res = await collabGetState(vaultPath, deviceName, avatarId);
     applyState(res);
   } catch (err) {
     collabStore.status = `Collab init: ${String(err)}`;
   }
+}
+
+export async function pushShareToPeer(
+  vaultPath: string,
+  shareId: string,
+  peerNodeId: string,
+  deviceName?: string,
+  avatarId?: string
+) {
+  const res = await collabPushShareToPeer(
+    vaultPath,
+    shareId,
+    peerNodeId,
+    deviceName,
+    avatarId
+  );
+  applyState(res);
+  return res;
+}
+
+export async function respondShareOffer(
+  vaultPath: string,
+  offerId: string,
+  accept: boolean,
+  localPath?: string,
+  supersedeShareIds?: string[]
+) {
+  const res = await collabRespondShareOffer(
+    vaultPath,
+    offerId,
+    accept,
+    localPath,
+    supersedeShareIds
+  );
+  applyState(res);
+  return res;
+}
+
+export async function removeTrustedDevice(
+  vaultPath: string,
+  peerNodeId: string
+) {
+  const res = await collabRemoveTrustedDevice(vaultPath, peerNodeId);
+  applyState(res);
+  return res;
 }
 
 export async function saveCollabShare(vaultPath: string, share: ShareEntry) {
@@ -145,9 +249,10 @@ export async function respondCollabJoin(
 export async function mountCollabShare(
   vaultPath: string,
   shareId: string,
-  localPath: string
+  localPath: string,
+  supersedeShareIds?: string[]
 ) {
-  const res = await collabMountShare(vaultPath, shareId, localPath);
+  const res = await collabMountShare(vaultPath, shareId, localPath, supersedeShareIds);
   applyState(res);
   return res;
 }
@@ -261,12 +366,116 @@ export function buildInviteLink(share: ShareEntry): string {
 
 /** Local root of a share: the owner uses the target, a receiver uses its mount. */
 export function shareLocalRoot(share: ShareEntry): string {
+  if (share.scope === "file") {
+    if (share.ownerNodeId && share.ownerNodeId === collabStore.localNodeId) {
+      return "";
+    }
+    return (share.localRoot ?? "").replace(/^\/+|\/+$/g, "");
+  }
   const target = share.targetPath.replace(/^\/+|\/+$/g, "");
   if (share.ownerNodeId && share.ownerNodeId === collabStore.localNodeId) {
     return target;
   }
   const local = (share.localRoot ?? "").replace(/^\/+|\/+$/g, "");
   return local || target;
+}
+
+export interface ShareOverlap {
+  share: ShareEntry;
+  relation: "same" | "contains" | "inside";
+  circular: boolean;
+  existingPath: string;
+  candidatePath: string;
+}
+
+function cleanScopePath(p: string): string {
+  return (p ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+function effectiveShareScopePath(
+  scope: "vault" | "folder" | "file",
+  localRoot: string,
+  targetPath: string
+): string {
+  const root = cleanScopePath(localRoot);
+  const target = cleanScopePath(targetPath);
+  if (scope === "file") {
+    if (root && target) return `${root}/${target}`;
+    return root || target;
+  }
+  if (scope === "folder") {
+    return root || target;
+  }
+  return root;
+}
+
+function sharePeerNodeIds(share: ShareEntry): string[] {
+  const ids = new Set<string>();
+  if (share.ownerNodeId && share.ownerNodeId !== collabStore.localNodeId) {
+    ids.add(share.ownerNodeId);
+  }
+  for (const p of share.peers) {
+    if (p.nodeId && p.nodeId !== collabStore.localNodeId) {
+      ids.add(p.nodeId);
+    }
+  }
+  return [...ids];
+}
+
+export function findOverlappingShares(candidate: {
+  shareId?: string;
+  scope: "vault" | "folder" | "file";
+  localRoot: string;
+  targetPath: string;
+  peerNodeIds: string[];
+}): ShareOverlap[] {
+  const candidatePath = effectiveShareScopePath(
+    candidate.scope,
+    candidate.localRoot,
+    candidate.targetPath
+  );
+  const peerSet = new Set(
+    candidate.peerNodeIds.filter((id) => id && id !== collabStore.localNodeId)
+  );
+  const overlaps: ShareOverlap[] = [];
+
+  for (const existing of collabStore.shares) {
+    if (candidate.shareId && existing.id === candidate.shareId) continue;
+    const existingPath = effectiveShareScopePath(
+      existing.scope,
+      shareLocalRoot(existing),
+      existing.targetPath
+    );
+
+    let relation: "same" | "contains" | "inside" | null = null;
+    if (candidatePath === existingPath) {
+      relation = "same";
+    } else if (
+      candidatePath === "" ||
+      existingPath.startsWith(`${candidatePath}/`)
+    ) {
+      relation = "contains";
+    } else if (
+      existingPath === "" ||
+      candidatePath.startsWith(`${existingPath}/`)
+    ) {
+      relation = "inside";
+    }
+
+    if (!relation) continue;
+
+    const existingPeers = sharePeerNodeIds(existing);
+    const circular = existingPeers.some((id) => peerSet.has(id));
+    overlaps.push({
+      share: existing,
+      relation,
+      circular,
+      existingPath,
+      candidatePath,
+    });
+  }
+
+  return overlaps;
 }
 
 /** Local vault path -> path relative to the share root (the wire format). */

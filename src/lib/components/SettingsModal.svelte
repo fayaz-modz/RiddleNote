@@ -29,21 +29,34 @@
     PencilSimple,
     ShieldCheck,
     SquaresFour,
+    Trash,
+    UploadSimple,
     X,
   } from "phosphor-svelte";
   import { configureSyncOnboarding } from "$lib/api/vault";
-  import { collabStore } from "$lib/collab/collab.svelte";
+  import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
+  import { collabStore, refreshCollabState } from "$lib/collab/collab.svelte";
+  import { deleteVaultFontFile, uploadVaultFontFiles } from "$lib/styles/vaultFonts";
   import SharePanel from "./SharePanel.svelte";
-  import type { AppConfig, LayoutPreset, VaultEntry, VaultSettings } from "$lib/types";
+  import type {
+    AppConfig,
+    LayoutPreset,
+    VaultEntry,
+    VaultFontEntry,
+    VaultSettings,
+  } from "$lib/types";
 
   interface Props {
     open: boolean;
     vaultPath: string;
     entries: VaultEntry[];
+    vaultFonts?: VaultFontEntry[];
+    vaultFontFamilies?: string[];
     settings: VaultSettings;
     config: AppConfig;
     onUpdateSettings: (next: VaultSettings) => void;
     onUpdateConfig: (next: AppConfig) => void;
+    onReloadFonts?: () => Promise<void>;
     onSaveLayoutPreset: (name: string) => void;
     onApplyLayoutPreset: (preset: LayoutPreset) => void;
     onDeleteLayoutPreset: (name: string) => void;
@@ -57,10 +70,13 @@
     open = $bindable(),
     vaultPath,
     entries,
+    vaultFonts = [],
+    vaultFontFamilies = [],
     settings,
     config,
     onUpdateSettings,
     onUpdateConfig,
+    onReloadFonts,
     onSaveLayoutPreset,
     onApplyLayoutPreset,
     onDeleteLayoutPreset,
@@ -79,11 +95,18 @@
   const layoutPresets = $derived(settings.layoutPresets ?? []);
 
   let deviceName = $state("");
+  let avatarId = $state("");
   let inviteTicket = $state("");
   let qrDataUrl = $state("");
+  let fontFileInputEl = $state<HTMLInputElement | null>(null);
+  let fontUploading = $state(false);
+  let fontStatus = $state("");
+  let fontError = $state("");
 
   $effect(() => {
     deviceName = config.sync.deviceName;
+    avatarId =
+      config.sync.avatarId || resolveAvatar(undefined, config.sync.localNodeId).id;
   });
 
   onMount(async () => {
@@ -156,10 +179,85 @@
     const next = await configureSyncOnboarding({
       enabled: true,
       deviceName,
+      avatarId,
       inviteTicket: inviteTicket.trim() || undefined,
     });
     inviteTicket = "";
     onUpdateConfig(next);
+    if (vaultPath) {
+      await refreshCollabState(vaultPath, next.sync.deviceName, next.sync.avatarId);
+    }
+  }
+
+  function formatFontBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  const fontPresetOptions = $derived.by(() => {
+    const list = new Set<string>(["JetBrains Mono"]);
+    for (const fam of vaultFontFamilies) list.add(fam);
+    return Array.from(list);
+  });
+
+  const THEME_PRESETS: Array<{
+    name: string;
+    colorScheme: "system" | "light" | "dark";
+    accentColor: string;
+  }> = [
+    { name: "Atelier", colorScheme: "system", accentColor: "#b45309" },
+    { name: "Catppuccin Mocha", colorScheme: "dark", accentColor: "#cba6f7" },
+    { name: "Catppuccin Latte", colorScheme: "light", accentColor: "#8839ef" },
+    { name: "Dracula", colorScheme: "dark", accentColor: "#bd93f9" },
+    { name: "Tokyo Night", colorScheme: "dark", accentColor: "#7aa2f7" },
+    { name: "Nord", colorScheme: "dark", accentColor: "#88c0d0" },
+    { name: "Gruvbox Dark", colorScheme: "dark", accentColor: "#fe8019" },
+    { name: "Rosé Pine", colorScheme: "dark", accentColor: "#ebbcba" },
+    { name: "One Dark", colorScheme: "dark", accentColor: "#61afef" },
+    { name: "Solarized Light", colorScheme: "light", accentColor: "#268bd2" },
+  ];
+
+  function applyFontPreset(family: string) {
+    const quoted = /\s/.test(family) ? `"${family}"` : family;
+    patchSettings({
+      fontFamily: `${quoted}, "JetBrains Mono", ui-monospace, monospace`,
+    });
+  }
+
+  async function handleFontFilesSelected(files: FileList | null) {
+    if (!files || files.length === 0 || !vaultPath) return;
+    fontUploading = true;
+    fontStatus = "";
+    fontError = "";
+    try {
+      const { uploaded, skipped } = await uploadVaultFontFiles(vaultPath, files);
+      await onReloadFonts?.();
+      if (uploaded.length > 0) {
+        fontStatus = `Uploaded ${uploaded.join(", ")} to .riddlenote/fonts/`;
+      }
+      if (skipped.length > 0) {
+        fontError = `Unsupported file(s): ${skipped.join(", ")} (use .ttf, .otf, .woff, .woff2, or .css)`;
+      }
+    } catch (e) {
+      fontError = `Upload failed: ${String(e)}`;
+    } finally {
+      fontUploading = false;
+      if (fontFileInputEl) fontFileInputEl.value = "";
+    }
+  }
+
+  async function removeVaultFont(entry: VaultFontEntry) {
+    if (!vaultPath) return;
+    fontStatus = "";
+    fontError = "";
+    try {
+      await deleteVaultFontFile(vaultPath, entry.relPath);
+      await onReloadFonts?.();
+      fontStatus = `Removed ${entry.name}`;
+    } catch (e) {
+      fontError = `Could not remove ${entry.name}: ${String(e)}`;
+    }
   }
 </script>
 
@@ -309,6 +407,38 @@
                   <code class="rn-mono">{settings.accentColor}</code>
                 </div>
               </div>
+
+              <div class="rn-setting-row rn-setting-col">
+                <div>
+                  <div class="rn-setting-title">Theme presets</div>
+                  <div class="rn-setting-desc">
+                    Quick-apply popular color schemes and accent palettes.
+                  </div>
+                </div>
+                <div class="rn-theme-preset-grid">
+                  {#each THEME_PRESETS as preset (preset.name)}
+                    {@const active =
+                      settings.colorScheme === preset.colorScheme &&
+                      settings.accentColor.toLowerCase() === preset.accentColor.toLowerCase()}
+                    <button
+                      type="button"
+                      class="rn-theme-preset-btn"
+                      class:is-active={active}
+                      onclick={() =>
+                        patchSettings({
+                          colorScheme: preset.colorScheme,
+                          accentColor: preset.accentColor,
+                        })}
+                    >
+                      <span
+                        class="rn-theme-preset-dot"
+                        style={`background: ${preset.accentColor};`}
+                      ></span>
+                      <span>{preset.name}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
             </div>
 
             <div class="rn-settings-group-title">Typography &amp; CSS</div>
@@ -359,23 +489,95 @@
                 />
               </div>
 
-              <div class="rn-setting-row">
-                <div>
-                  <div class="rn-setting-title">Font family</div>
-                  <div class="rn-setting-desc">
-                    Unified font stack for interface, editor, and preview.
+              <div class="rn-setting-row rn-setting-col">
+                <div class="rn-row-between" style="flex-wrap: wrap; gap: 0.75rem;">
+                  <div>
+                    <div class="rn-setting-title">Font family</div>
+                    <div class="rn-setting-desc">
+                      Unified font stack for interface, editor, and preview.
+                    </div>
                   </div>
+                  <Input
+                    style="max-width: 280px;"
+                    value={settings.fontFamily}
+                    onchange={(e) =>
+                      patchSettings({
+                        fontFamily: (e.currentTarget as HTMLInputElement).value,
+                      })
+                    }
+                    aria-label="Font family"
+                  />
                 </div>
-                <Input
-                  style="max-width: 280px;"
-                  value={settings.fontFamily}
-                  onchange={(e) =>
-                    patchSettings({
-                      fontFamily: (e.currentTarget as HTMLInputElement).value,
-                    })
-                  }
-                  aria-label="Font family"
-                />
+                {#if fontPresetOptions.length > 0}
+                  <div class="rn-row" style="flex-wrap: wrap; gap: 0.35rem;">
+                    {#each fontPresetOptions as family (family)}
+                      <button
+                        type="button"
+                        class="rn-sel-btn"
+                        onclick={() => applyFontPreset(family)}
+                      >
+                        {family}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+
+              <div class="rn-setting-row rn-setting-col">
+                <div class="rn-row-between" style="flex-wrap: wrap; gap: 0.75rem;">
+                  <div style="min-width: 0; flex: 1 1 180px;">
+                    <div class="rn-setting-title">Vault fonts (.riddlenote/fonts/)</div>
+                    <div class="rn-setting-desc">
+                      Upload .ttf, .otf, .woff, .woff2 font files and .css stylesheets to load them across devices.
+                    </div>
+                  </div>
+                  <input
+                    bind:this={fontFileInputEl}
+                    type="file"
+                    multiple
+                    accept=".ttf,.otf,.woff,.woff2,.css"
+                    hidden
+                    onchange={(e) =>
+                      void handleFontFilesSelected((e.currentTarget as HTMLInputElement).files)
+                    }
+                  />
+                  <Button
+                    disabled={fontUploading}
+                    onclick={() => fontFileInputEl?.click()}
+                  >
+                    <UploadSimple size={14} />
+                    <span>{fontUploading ? "Uploading…" : "Upload fonts / CSS"}</span>
+                  </Button>
+                </div>
+
+                {#if fontError}
+                  <div class="rn-collab-alert is-error" style="margin-bottom: 0;">{fontError}</div>
+                {/if}
+                {#if fontStatus}
+                  <div class="rn-collab-alert is-ok" style="margin-bottom: 0;">{fontStatus}</div>
+                {/if}
+
+                {#if vaultFonts.length > 0}
+                  <div class="rn-font-files-list">
+                    {#each vaultFonts as font (font.relPath)}
+                      <div class="rn-font-file-row">
+                        <span class="rn-font-file-name">{font.name}</span>
+                        <span class="rn-font-file-meta">
+                          {font.ext.toUpperCase()} • {formatFontBytes(font.size)}
+                        </span>
+                        <button
+                          type="button"
+                          class="rn-icon-btn"
+                          title={`Delete ${font.name}`}
+                          aria-label={`Delete ${font.name}`}
+                          onclick={() => void removeVaultFont(font)}
+                        >
+                          <Trash size={13} />
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
               </div>
 
               <div class="rn-setting-row rn-setting-col">
@@ -640,6 +842,35 @@
                         Save
                       </Button>
                     </div>
+                  </div>
+                </div>
+                <div class="rn-avatar-picker-block" style="width: 100%; margin-top: 0.4rem;">
+                  <div class="rn-row-between">
+                    <span class="rn-note-path">Your Avatar</span>
+                    <img
+                      class="rn-avatar-preview"
+                      src={avatarDataUrl(avatarId, config.sync.localNodeId)}
+                      alt="Selected avatar"
+                    />
+                  </div>
+                  <div class="rn-avatar-grid" role="radiogroup" aria-label="Choose avatar">
+                    {#each AVATARS as av (av.id)}
+                      <button
+                        type="button"
+                        class="rn-avatar-choice"
+                        class:is-selected={avatarId === av.id}
+                        title={av.label}
+                        aria-label={av.label}
+                        aria-checked={avatarId === av.id}
+                        role="radio"
+                        onclick={() => {
+                          avatarId = av.id;
+                          void saveSyncConfig();
+                        }}
+                      >
+                        <img src={avatarDataUrl(av.id)} alt={av.label} />
+                      </button>
+                    {/each}
                   </div>
                 </div>
               </div>

@@ -90,9 +90,96 @@ function openStatusPicker(opts: {
   x: number;
   y: number;
   current: string;
+  mobile?: boolean;
   onPick: (marker: string) => void;
 }) {
   closeStatusPicker();
+
+  const useSheet =
+    opts.mobile ??
+    (typeof window !== "undefined" && window.innerWidth <= 768);
+
+  if (useSheet) {
+    const backdrop = document.createElement("div");
+    backdrop.className = "rn-prop-sheet-backdrop cm-rn-status-backdrop";
+    backdrop.setAttribute("role", "presentation");
+
+    const sheet = document.createElement("div");
+    sheet.className = "rn-prop-sheet cm-rn-status-sheet";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-label", "Task status");
+    sheet.tabIndex = -1;
+
+    const handle = document.createElement("div");
+    handle.className = "rn-prop-sheet-handle";
+    sheet.appendChild(handle);
+
+    const header = document.createElement("div");
+    header.className = "rn-prop-sheet-header";
+    const title = document.createElement("span");
+    title.className = "rn-prop-sheet-title";
+    title.textContent = "Task status";
+    header.appendChild(title);
+    sheet.appendChild(header);
+
+    const grid = document.createElement("div");
+    grid.className = "cm-rn-status-sheet-grid";
+    grid.setAttribute("role", "menu");
+
+    for (const marker of STATUS_PICKER_ORDER) {
+      const status = getTaskStatus(marker);
+      if (!status) continue;
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "cm-rn-status-sheet-item";
+      option.setAttribute("role", "menuitem");
+      if (status.marker === opts.current.toLowerCase()) {
+        option.classList.add("is-active");
+      }
+      const iconWrap = document.createElement("span");
+      iconWrap.className = "cm-rn-status-sheet-icon";
+      iconWrap.dataset.rnStatus = status.marker;
+      iconWrap.innerHTML = statusOptionMarkup(status);
+      const labelSpan = document.createElement("span");
+      labelSpan.className = "cm-rn-status-sheet-label";
+      labelSpan.textContent = status.label;
+      option.append(iconWrap, labelSpan);
+      option.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeStatusPicker();
+        opts.onPick(status.marker);
+      });
+      grid.appendChild(option);
+    }
+
+    sheet.appendChild(grid);
+    backdrop.appendChild(sheet);
+    document.body.appendChild(backdrop);
+
+    window.getSelection()?.removeAllRanges();
+
+    backdrop.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+    });
+
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeStatusPicker();
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeStatusPicker();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", closeStatusPicker);
+
+    activeStatusPicker = backdrop;
+    activeStatusPickerCleanup = () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", closeStatusPicker);
+    };
+    return;
+  }
 
   const menu = document.createElement("div");
   menu.className = "cm-rn-status-picker";
@@ -181,6 +268,73 @@ function attachStatusPicker(
       onPick: (marker) => changeTaskMarker(view, bracketFrom, marker, callbacks),
     });
   });
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let startX = 0;
+  let startY = 0;
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  el.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        clearTimer();
+        return;
+      }
+      const touch = e.touches[0];
+      startX = touch.clientX;
+      startY = touch.clientY;
+      delete el.dataset.rnLongPress;
+      clearTimer();
+      timer = setTimeout(() => {
+        timer = null;
+        el.dataset.rnLongPress = "1";
+        window.getSelection()?.removeAllRanges();
+        openStatusPicker({
+          x: startX,
+          y: startY,
+          current,
+          mobile: true,
+          onPick: (marker) => changeTaskMarker(view, bracketFrom, marker, callbacks),
+        });
+      }, 450);
+    },
+    { passive: true }
+  );
+
+  el.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!timer || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      if (Math.hypot(touch.clientX - startX, touch.clientY - startY) > 8) {
+        clearTimer();
+      }
+    },
+    { passive: true }
+  );
+
+  el.addEventListener("touchend", (e) => {
+    clearTimer();
+    if (el.dataset.rnLongPress === "1") {
+      e.preventDefault();
+      e.stopPropagation();
+      setTimeout(() => {
+        delete el.dataset.rnLongPress;
+      }, 300);
+    }
+  });
+
+  el.addEventListener("touchcancel", () => {
+    clearTimer();
+    delete el.dataset.rnLongPress;
+  });
 }
 
 type MathRenderMode = "block" | "inline-block" | "inline";
@@ -239,7 +393,11 @@ class CalloutWidget extends WidgetType {
     readonly kind: string,
     readonly title: string,
     readonly body: string,
-    readonly sourcePos: number
+    readonly sourcePos: number,
+    readonly allowInlineJs: boolean,
+    readonly vaultPath: string,
+    readonly relPath: string,
+    readonly onOpenWikilink: (target: string) => void
   ) {
     super();
   }
@@ -249,7 +407,10 @@ class CalloutWidget extends WidgetType {
       other.kind === this.kind &&
       other.title === this.title &&
       other.body === this.body &&
-      other.sourcePos === this.sourcePos
+      other.sourcePos === this.sourcePos &&
+      other.allowInlineJs === this.allowInlineJs &&
+      other.vaultPath === this.vaultPath &&
+      other.relPath === this.relPath
     );
   }
 
@@ -263,11 +424,31 @@ class CalloutWidget extends WidgetType {
     titleEl.className = "rn-callout-title";
     titleEl.textContent = this.title;
     const bodyEl = document.createElement("div");
-    bodyEl.style.whiteSpace = "pre-wrap";
-    bodyEl.textContent = this.body;
+    bodyEl.className = "rn-callout-body";
+    if (this.body.trim()) {
+      bodyEl.innerHTML = renderMarkdownToHtml(this.body, {
+        allowInlineJs: this.allowInlineJs,
+      }).html;
+      if (this.vaultPath) {
+        void resolveDomVaultAssets(bodyEl, this.vaultPath, this.relPath);
+      }
+    }
     card.append(titleEl, bodyEl);
     wrap.appendChild(card);
     wrap.addEventListener("mousedown", (e) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const wikilink = target?.closest<HTMLElement>("[data-rn-wikilink]");
+      if (wikilink) {
+        e.preventDefault();
+        e.stopPropagation();
+        const dest = wikilink.getAttribute("data-rn-wikilink");
+        if (dest) this.onOpenWikilink(dest);
+        return;
+      }
+      if (target?.closest("a[href]")) {
+        e.stopPropagation();
+        return;
+      }
       if (!view.state.readOnly) {
         e.preventDefault();
         e.stopPropagation();
@@ -383,7 +564,7 @@ class TaskCheckboxWidget extends WidgetType {
     wrap.setAttribute("aria-label", this.checked ? "Mark as not done" : "Mark as done");
     wrap.innerHTML = `<svg class="cm-rn-status-icon" viewBox="0 0 256 256" aria-hidden="true"><path fill="currentColor" d="${status?.icon ?? ""}"/></svg>`;
     wrap.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || wrap.dataset.rnLongPress === "1") return;
       e.preventDefault();
       e.stopPropagation();
       changeTaskMarker(view, this.bracketFrom, this.checked ? " " : "x", this.callbacks);
@@ -1097,9 +1278,15 @@ function buildDecorations(
             calloutMatch[1].toLowerCase(),
             calloutMatch[2].trim() || calloutMatch[1],
             bodyLines.join("\n"),
-            line.from
+            line.from,
+            callbacks.getAllowInlineJs?.() ?? false,
+            callbacks.getVaultPath(),
+            callbacks.getRelPath?.() ?? "",
+            callbacks.onOpenWikilink
           )
         );
+        lineNo = endLineNo + 1;
+        continue;
       } else {
         for (let k = lineNo; k <= endLineNo; k++) {
           const l = doc.line(k);
@@ -1109,9 +1296,9 @@ function buildDecorations(
             deco: Decoration.line({ class: "cm-rn-callout-editing" }),
           });
         }
+        lineNo += 1;
+        continue;
       }
-      lineNo = endLineNo + 1;
-      continue;
     }
 
     // Embed line: ![[path]]
@@ -1152,7 +1339,15 @@ function buildDecorations(
     // Markdown tables render as an interactive widget unless the cursor is
     // inside the block, where the raw markdown stays editable.
     if (line.text.includes("|") && lineNo < doc.lines) {
-      const separator = doc.line(lineNo + 1).text.trim();
+      const quoteMatch = line.text.match(/^(\s*(?:>\s*)+)/);
+      const quotePrefix = quoteMatch ? quoteMatch[1] : "";
+      const stripQuote = (raw: string) =>
+        quotePrefix && raw.startsWith(quotePrefix)
+          ? raw.slice(quotePrefix.length)
+          : quotePrefix
+            ? raw.replace(/^\s*(?:>\s*)+/, "")
+            : raw;
+      const separator = stripQuote(doc.line(lineNo + 1).text).trim();
       if (
         /^(\|(?:\s*:?-{3,}:?\s*\|)+|\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?)$/.test(
           separator
@@ -1160,7 +1355,9 @@ function buildDecorations(
       ) {
         let endLineNo = lineNo + 1;
         while (endLineNo < doc.lines) {
-          const next = doc.line(endLineNo + 1).text;
+          const nextRaw = doc.line(endLineNo + 1).text;
+          if (quotePrefix && !/^\s*>/.test(nextRaw)) break;
+          const next = stripQuote(nextRaw);
           if (!next.trim() || !next.includes("|")) break;
           endLineNo += 1;
         }
@@ -1187,7 +1384,8 @@ function buildDecorations(
             externalSelect,
             vaultPath,
             callbacks.onPasteImage,
-            relPath
+            relPath,
+            quotePrefix
           ),
           "table"
         );
@@ -1223,7 +1421,7 @@ function buildDecorations(
       }
     }
 
-    // Lists + Unified Indent Guides
+    // Lists + Unified Indent Guides + Hanging Indent for wrapped lines
     const listLineMatch = line.text.match(/^([ \t]*)(?:([-*+]\s+)|(\d+[.)]\s+))/);
     if (listLineMatch) {
       const leading = listLineMatch[1];
@@ -1232,6 +1430,7 @@ function buildDecorations(
       const markerText = bulletMarker ?? orderedMarker ?? "";
       const expandedLen = leading.replace(/\t/g, "    ").length;
       const indentLevel = expandedLen > 0 ? Math.max(1, Math.round(expandedLen / 3)) : 0;
+      const hangParts: string[] = [];
 
       if (indentLevel > 0 && leading.length > 0 && !cursorOverlaps(line.from, line.from + leading.length)) {
         items.push({
@@ -1239,6 +1438,9 @@ function buildDecorations(
           to: line.from + leading.length,
           deco: Decoration.replace({ widget: new IndentGuideWidget(indentLevel) }),
         });
+        hangParts.push(`${(indentLevel * 2.35).toFixed(2)}em`);
+      } else if (expandedLen > 0) {
+        hangParts.push(`${expandedLen}ch`);
       }
 
       const afterMarker = line.text.slice(leading.length + markerText.length);
@@ -1252,12 +1454,14 @@ function buildDecorations(
 
         if (orderedMarker) {
           const numLabel = orderedMarker.trim();
+          const orderedHang = numLabel.length > 3 ? `${numLabel.length}ch + 0.45em` : "2.35em";
           if (!cursorOverlaps(markerStart, bracketStart)) {
             items.push({
               from: markerStart,
               to: bracketStart,
               deco: Decoration.replace({ widget: new OrderedNumWidget(numLabel) }),
             });
+            hangParts.push(orderedHang);
           } else {
             items.push({
               from: markerStart,
@@ -1266,6 +1470,7 @@ function buildDecorations(
                 class: taskStatus.done ? "cm-rn-list-num cm-rn-task-done" : "cm-rn-list-num",
               }),
             });
+            hangParts.push(`${orderedMarker.length}ch`);
           }
         }
 
@@ -1296,6 +1501,7 @@ function buildDecorations(
                     ),
           }),
         });
+        hangParts.push("1.6em");
         if (taskStatus.done && afterSpaceEnd < line.to) {
           items.push({
             from: afterSpaceEnd,
@@ -1312,30 +1518,48 @@ function buildDecorations(
             to: bEnd,
             deco: Decoration.replace({ widget: new BulletWidget() }),
           });
+          hangParts.push("2.35em");
         } else {
           items.push({
             from: bStart,
             to: bEnd,
             deco: Decoration.mark({ class: "cm-rn-syntax" }),
           });
+          hangParts.push(`${bulletMarker.length}ch`);
         }
       } else if (orderedMarker) {
         const oStart = line.from + leading.length;
         const oEnd = oStart + orderedMarker.length;
         const numLabel = orderedMarker.trim();
+        const orderedHang = numLabel.length > 3 ? `${numLabel.length}ch + 0.45em` : "2.35em";
         if (!cursorOverlaps(oStart, oEnd)) {
           items.push({
             from: oStart,
             to: oEnd,
             deco: Decoration.replace({ widget: new OrderedNumWidget(numLabel) }),
           });
+          hangParts.push(orderedHang);
         } else {
           items.push({
             from: oStart,
             to: oEnd,
             deco: Decoration.mark({ class: "cm-rn-list-num" }),
           });
+          hangParts.push(`${orderedMarker.length}ch`);
         }
+      }
+
+      if (hangParts.length > 0) {
+        items.push({
+          from: line.from,
+          to: line.from,
+          deco: Decoration.line({
+            class: "cm-rn-list-line",
+            attributes: {
+              style: `--rn-list-hang: calc(${hangParts.join(" + ")});`,
+            },
+          }),
+        });
       }
     }
 

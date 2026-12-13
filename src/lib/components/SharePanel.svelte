@@ -4,6 +4,11 @@
   import jsQR from "jsqr";
   import { Button } from "@ui-sdk/svelte/button";
   import { Input } from "@ui-sdk/svelte/input";
+  import {
+    SegmentedControl,
+    SegmentedControlIndicator,
+    SegmentedControlItem,
+  } from "@ui-sdk/svelte/segmented-control";
   import { Switch, SwitchThumb } from "@ui-sdk/svelte/switch";
   import { Tabs, TabsList, TabsTab } from "@ui-sdk/svelte/tabs";
   import {
@@ -12,9 +17,11 @@
     Check,
     CheckCircle,
     Copy,
+    DotsThreeVertical,
     FolderPlus,
     Key,
     LinkSimple,
+    PencilSimple,
     QrCode,
     ShareNetwork,
     Trash,
@@ -22,21 +29,36 @@
     X,
     XCircle,
   } from "phosphor-svelte";
+  import { avatarDataUrl } from "$lib/collab/avatars";
+  import { collabSaveShare } from "$lib/api/collab";
   import {
     buildInviteLink,
+    closeShareDialog,
     collabStore,
     deleteCollabShare,
+    findOverlappingShares,
+    getPeerAvatarId,
+    getPeerDisplayName,
     mountCollabShare,
     parseInviteLink,
     pollCollabJoin,
+    pushShareToPeer,
+    removeTrustedDevice,
     requestCollabJoin,
     respondCollabJoin,
     saveCollabShare,
+    setPeerDisplayName,
     syncCollabShare,
     type ShareDialogRequest,
   } from "$lib/collab/collab.svelte";
-  import { createVaultEntry } from "$lib/api/vault";
+  import {
+    createVault,
+    createVaultEntry,
+    getDefaultVaultParent,
+    pickDirectory,
+  } from "$lib/api/vault";
   import type {
+    AppConfig,
     OutgoingJoin,
     ShareEntry,
     SharePeerPermission,
@@ -48,9 +70,10 @@
     entries: VaultEntry[];
     deviceName?: string;
     req: ShareDialogRequest;
+    onSwitchVault?: (next: AppConfig) => void;
   }
 
-  let { vaultPath, entries, deviceName = "Peer", req }: Props = $props();
+  let { vaultPath, entries, deviceName = "Peer", req, onSwitchVault }: Props = $props();
 
   let mode = $state<"share" | "join" | "scan">("share");
   let inviteMethod = $state<"link" | "qr" | "key">("link");
@@ -62,6 +85,14 @@
   let joinInput = $state("");
   let newPeerKey = $state("");
   let newPeerName = $state("");
+  let trustedMenu = $state<{
+    nodeId: string;
+    displayName: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  let renamingDeviceId = $state<string | null>(null);
+  let deviceAliasDraft = $state("");
   let expandedPeerId = $state<string | null>(null);
   let activeScanShareId = $state<string | null>(null);
 
@@ -72,6 +103,46 @@
 
   let mountPath = $state("");
   let mounted = $state(false);
+  let vaultMountMode = $state<"new-vault" | "merge" | "subfolder">("new-vault");
+  let newVaultName = $state("");
+  let newVaultParentDir = $state("");
+  let defaultVaultParent = $state("");
+  const folderPickerAvailable =
+    typeof navigator === "undefined" ||
+    !/iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+  $effect(() => {
+    if (scanJoin?.scope === "vault" && !defaultVaultParent) {
+      getDefaultVaultParent()
+        .then((dir) => {
+          defaultVaultParent = dir;
+        })
+        .catch(() => {});
+    }
+  });
+
+  async function pickNewVaultParentDir() {
+    const picked = await pickDirectory("Choose Parent Folder for New Vault");
+    if (picked) newVaultParentDir = picked;
+  }
+
+  let scanJoinOverlaps = $derived.by(() => {
+    if (!scanJoin || scanJoin.status !== "accepted") return [];
+    if (scanJoin.scope === "vault" && vaultMountMode === "new-vault") return [];
+    const localRoot =
+      scanJoin.scope === "vault"
+        ? vaultMountMode === "merge"
+          ? ""
+          : mountPath.replace(/^\/+|\/+$/g, "").trim()
+        : mountPath.replace(/^\/+|\/+$/g, "").trim();
+    return findOverlappingShares({
+      shareId: scanJoin.shareId,
+      scope: scanJoin.scope,
+      localRoot,
+      targetPath: scanJoin.targetPath,
+      peerNodeIds: [scanJoin.ownerNodeId],
+    });
+  });
 
   let activeShare = $derived.by<ShareEntry | null>(() => {
     if (req.shareId) {
@@ -333,6 +404,37 @@
   async function createAndMount() {
     errorText = "";
     if (!scanJoin) return;
+    if (scanJoin.scope === "vault" && vaultMountMode === "new-vault") {
+      const vName = (newVaultName || scanJoin.shareName || "Shared Vault").trim();
+      if (!vName) {
+        errorText = "Enter a name for the new vault";
+        return;
+      }
+      try {
+        const nextCfg = await createVault(vName, newVaultParentDir || null);
+        const targetVault = nextCfg.activeVaultPath;
+        const shareEntry = collabStore.shares.find((s) => s.id === scanJoin.shareId);
+        if (targetVault && shareEntry) {
+          await collabSaveShare(targetVault, { ...shareEntry, localRoot: "" });
+        }
+        closeShareDialog();
+        onSwitchVault?.(nextCfg);
+      } catch (err) {
+        errorText = String(err);
+      }
+      return;
+    }
+    const supersedeIds = scanJoinOverlaps.map((o) => o.share.id);
+    if (scanJoin.scope === "vault" && vaultMountMode === "merge") {
+      try {
+        await mountCollabShare(vaultPath, scanJoin.shareId, "", supersedeIds);
+        mounted = true;
+        statusText = "Merged into current vault — syncing files";
+      } catch (err) {
+        errorText = String(err);
+      }
+      return;
+    }
     const clean = mountPath.replace(/^\/+|\/+$/g, "").trim();
     if (!clean) {
       errorText = "Choose a folder inside the vault";
@@ -349,7 +451,7 @@
           // Folder may already exist on disk; mount creates it anyway.
         }
       }
-      await mountCollabShare(vaultPath, scanJoin.shareId, clean);
+      await mountCollabShare(vaultPath, scanJoin.shareId, clean, supersedeIds);
       mounted = true;
       statusText = `Syncing into ${clean}. Changes sync automatically in the background.`;
     } catch (err) {
@@ -455,6 +557,112 @@
             {#if collabStore.status}
               <div class="rn-collab-alert is-warn" style="margin-top: 0.5rem;">
                 {collabStore.status}
+              </div>
+            {/if}
+          {:else if scanJoin.scope === "vault"}
+            <div class="rn-setting-title" style="margin-top: 0.9rem;">
+              How would you like to sync this shared vault?
+            </div>
+            <SegmentedControl
+              aria-label="Vault sync target"
+              value={vaultMountMode}
+              onValueChange={(val) => {
+                if (val === "new-vault" || val === "merge" || val === "subfolder") {
+                  vaultMountMode = val;
+                }
+              }}
+            >
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="new-vault">New vault</SegmentedControlItem>
+              <SegmentedControlItem value="merge">Merge here</SegmentedControlItem>
+              <SegmentedControlItem value="subfolder">Subfolder</SegmentedControlItem>
+            </SegmentedControl>
+
+            {#if vaultMountMode === "new-vault"}
+              <div class="rn-stack" style="gap: 0.5rem; margin-top: 0.5rem;">
+                <Input
+                  bind:value={newVaultName}
+                  placeholder={scanJoin.shareName || "Shared Vault"}
+                  aria-label="New vault name"
+                />
+                <div class="rn-row" style="gap: 0.45rem;">
+                  <Input
+                    value={newVaultParentDir}
+                    placeholder={defaultVaultParent || "Default app directory"}
+                    readonly
+                    aria-label="New vault parent folder"
+                    style="flex: 1; min-width: 0;"
+                  />
+                  {#if folderPickerAvailable}
+                    <Button type="button" onclick={pickNewVaultParentDir}>
+                      Browse…
+                    </Button>
+                  {/if}
+                  {#if newVaultParentDir}
+                    <Button
+                      type="button"
+                      onclick={() => (newVaultParentDir = "")}
+                    >
+                      Reset
+                    </Button>
+                  {/if}
+                </div>
+                <Button class="rn-button-accent" onclick={createAndMount}>
+                  <FolderPlus size={14} />
+                  <span>Create &amp; sync</span>
+                </Button>
+              </div>
+              <div class="rn-setting-desc">
+                Creates a separate vault in the chosen directory (or Riddlenote's default folder) with no merge conflicts.
+              </div>
+            {:else if vaultMountMode === "merge"}
+              <div class="rn-collab-alert is-warn" style="margin-top: 0.5rem;">
+                Warning: All files from the shared vault will merge into your current vault. Markdown files will be merged, and non-Markdown conflicts will be kept as <code>conflict-&lt;peer&gt;-filename.ext</code>.
+              </div>
+              {#if scanJoinOverlaps.length > 0}
+                <div class="rn-collab-alert is-warn" style="margin-top: 0.4rem;">
+                  <strong>
+                    {scanJoinOverlaps.some((o) => o.circular)
+                      ? "Circular sync dependency detected:"
+                      : "Overlapping share detected:"}
+                  </strong>
+                  Overlaps {scanJoinOverlaps
+                    .map((o) => `"${o.share.name}" (${o.existingPath || "vault root"})`)
+                    .join(", ")}. Merging will override the conflicting sync state without moving folders.
+                </div>
+              {/if}
+              <div class="rn-row" style="margin-top: 0.5rem;">
+                <Button class="rn-button-accent" onclick={createAndMount}>
+                  <ArrowsClockwise size={14} />
+                  <span>{scanJoinOverlaps.length > 0 ? "Override & sync" : "Merge & sync"}</span>
+                </Button>
+              </div>
+            {:else}
+              <div class="rn-row" style="width: 100%; margin-top: 0.5rem;">
+                <Input
+                  bind:value={mountPath}
+                  placeholder="e.g. Shared/TeamVault"
+                  aria-label="Subfolder path"
+                />
+                <Button class="rn-button-accent" onclick={createAndMount}>
+                  <FolderPlus size={14} />
+                  <span>{scanJoinOverlaps.length > 0 ? "Override & sync" : "Create & sync"}</span>
+                </Button>
+              </div>
+              {#if scanJoinOverlaps.length > 0}
+                <div class="rn-collab-alert is-warn" style="margin-top: 0.4rem;">
+                  <strong>
+                    {scanJoinOverlaps.some((o) => o.circular)
+                      ? "Circular sync dependency detected:"
+                      : "Overlapping share detected:"}
+                  </strong>
+                  Overlaps {scanJoinOverlaps
+                    .map((o) => `"${o.share.name}" (${o.existingPath || "vault root"})`)
+                    .join(", ")}. Confirming will override the conflicting sync state without moving folders.
+                </div>
+              {/if}
+              <div class="rn-setting-desc">
+                Syncs the shared vault into a subfolder inside your current vault.
               </div>
             {/if}
           {:else}
@@ -691,24 +899,28 @@
       <div class="rn-settings-group-title">
         Devices & Users ({activeShare.peers.length})
       </div>
-      <div class="rn-row" style="width: 100%; flex-wrap: wrap; gap: 0.4rem;">
-        <Input
-          bind:value={newPeerName}
-          placeholder="Name (e.g. Alice / Phone)"
-          aria-label="Peer name"
-        />
-        <Input
-          bind:value={newPeerKey}
-          placeholder="Paste peer Iroh key"
-          aria-label="Peer iroh key"
-        />
-        <Button class="rn-button-accent" onclick={() => void addPeer()}>
-          Add
-        </Button>
-      </div>
+      {#if !activeShare.ownerNodeId || activeShare.ownerNodeId === collabStore.localNodeId}
+        <div class="rn-row" style="width: 100%; flex-wrap: wrap; gap: 0.4rem;">
+          <Input
+            bind:value={newPeerName}
+            placeholder="Name (e.g. Alice / Phone)"
+            aria-label="Peer name"
+          />
+          <Input
+            bind:value={newPeerKey}
+            placeholder="Paste peer Iroh key"
+            aria-label="Peer iroh key"
+          />
+          <Button class="rn-button-accent" onclick={() => void addPeer()}>
+            Add
+          </Button>
+        </div>
+      {/if}
       <div class="rn-settings-group">
         {#each activeShare.peers as peer (peer.nodeId)}
           {@const pStatus = collabStore.peerStatuses.find((ps) => ps.nodeId === peer.nodeId)}
+          {@const isOwner = !activeShare.ownerNodeId || activeShare.ownerNodeId === collabStore.localNodeId}
+          {@const isPeerOwner = peer.nodeId === activeShare.ownerNodeId}
           <div class="rn-setting-row rn-setting-col">
             <div class="rn-row" style="justify-content: space-between; width: 100%;">
               <div style="min-width: 0; flex: 1 1 140px;">
@@ -718,7 +930,7 @@
                     data-online={pStatus?.online ? "true" : "false"}
                     title={pStatus?.online ? "Online" : "Offline"}
                   ></span>
-                  <span>{pStatus?.name || peer.name}</span>
+                  <span>{getPeerDisplayName(peer.nodeId, pStatus?.name || peer.name)}</span>
                 </div>
                 <div class="rn-note-path">
                   {peer.nodeId.slice(0, 18)}…
@@ -728,32 +940,38 @@
                 </div>
               </div>
               <div class="rn-row">
-                <Button
-                  onclick={() =>
-                    void updatePeerRole(
-                      peer.nodeId,
-                      peer.role === "editor" ? "viewer" : "editor"
-                    )}
-                >
-                  <span>{peer.role === "editor" ? "Editor" : "Viewer"}</span>
-                </Button>
-                <Button
-                  onclick={() =>
-                    (expandedPeerId =
-                      expandedPeerId === peer.nodeId ? null : peer.nodeId)}
-                >
-                  <span>
-                    {peer.allowedPaths.length === 0
-                      ? "All files"
-                      : `${peer.allowedPaths.length} ticked`}
+                {#if isOwner && !isPeerOwner}
+                  <Button
+                    onclick={() =>
+                      void updatePeerRole(
+                        peer.nodeId,
+                        peer.role === "editor" ? "viewer" : "editor"
+                      )}
+                  >
+                    <span>{peer.role === "editor" ? "Editor" : "Viewer"}</span>
+                  </Button>
+                  <Button
+                    onclick={() =>
+                      (expandedPeerId =
+                        expandedPeerId === peer.nodeId ? null : peer.nodeId)}
+                  >
+                    <span>
+                      {peer.allowedPaths.length === 0
+                        ? "All files"
+                        : `${peer.allowedPaths.length} ticked`}
+                    </span>
+                  </Button>
+                  <Button
+                    class="rn-ctx-danger"
+                    onclick={() => void removePeer(peer.nodeId)}
+                  >
+                    <Trash size={14} />
+                  </Button>
+                {:else}
+                  <span class="rn-prop-chip">
+                    {isPeerOwner ? "Owner" : peer.role === "editor" ? "Editor" : "Viewer"}
                   </span>
-                </Button>
-                <Button
-                  class="rn-ctx-danger"
-                  onclick={() => void removePeer(peer.nodeId)}
-                >
-                  <Trash size={14} />
-                </Button>
+                {/if}
               </div>
             </div>
 
@@ -783,20 +1001,97 @@
         <div class="rn-settings-group">
           {#each collabStore.trustedDevices as device (device.nodeId)}
             {@const dStatus = collabStore.peerStatuses.find((ps) => ps.nodeId === device.nodeId)}
-            <div class="rn-setting-row">
-              <div style="min-width: 0; flex: 1 1 140px;">
-                <div class="rn-setting-title rn-row">
+            {@const alreadyAdded = activeShare.peers.some((p) => p.nodeId === device.nodeId)}
+            {@const displayName = getPeerDisplayName(device.nodeId, dStatus?.name || device.name)}
+            <div class="rn-setting-row rn-trusted-device-row">
+              <div class="rn-row" style="min-width: 0; flex: 1 1 0; gap: 0.5rem;">
+                <span class="rn-avatar-item is-menu">
+                  <img
+                    class="rn-avatar-img"
+                    src={avatarDataUrl(getPeerAvatarId(device.nodeId), device.nodeId)}
+                    alt={displayName}
+                  />
                   <span
-                    class="rn-online-dot"
-                    data-online={dStatus?.online ? "true" : "false"}
+                    class="rn-avatar-status"
+                    class:is-active={Boolean(dStatus?.online)}
                   ></span>
-                  <span>{dStatus?.name || device.name}</span>
+                </span>
+                <div style="min-width: 0; flex: 1;">
+                  {#if renamingDeviceId === device.nodeId}
+                    <div class="rn-row" style="gap: 0.25rem;">
+                      <Input
+                        bind:value={deviceAliasDraft}
+                        aria-label="Device alias"
+                        onkeydown={(e) => {
+                          if (e.key === "Enter") {
+                            setPeerDisplayName(device.nodeId, deviceAliasDraft);
+                            renamingDeviceId = null;
+                          } else if (e.key === "Escape") {
+                            renamingDeviceId = null;
+                          }
+                        }}
+                      />
+                      <Button
+                        onclick={() => {
+                          setPeerDisplayName(device.nodeId, deviceAliasDraft);
+                          renamingDeviceId = null;
+                        }}
+                      >
+                        <Check size={13} />
+                      </Button>
+                    </div>
+                  {:else}
+                    <div class="rn-setting-title">{displayName}</div>
+                    <div class="rn-note-path">
+                      {dStatus?.online ? "Online" : "Offline"} • {device.nodeId.slice(0, 14)}…
+                    </div>
+                  {/if}
                 </div>
-                <div class="rn-note-path">{device.nodeId.slice(0, 18)}…</div>
               </div>
-              <span class="rn-prop-chip">
-                <CheckCircle size={12} /> {dStatus?.online ? "online" : "trusted"}
-              </span>
+              <div class="rn-row" style="gap: 0.3rem; position: relative;">
+                <Button
+                  class={alreadyAdded ? "" : "rn-button-accent"}
+                  onclick={() =>
+                    void pushShareToPeer(
+                      vaultPath,
+                      activeShare.id,
+                      device.nodeId,
+                      deviceName
+                    )}
+                >
+                  <UserPlus size={13} />
+                  <span>{alreadyAdded ? "Re-send" : "Add"}</span>
+                </Button>
+                <button
+                  type="button"
+                  class="rn-icon-btn"
+                  aria-label="Device actions"
+                  title="Device actions"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if (trustedMenu?.nodeId === device.nodeId) {
+                      trustedMenu = null;
+                      return;
+                    }
+                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                    const width = 160;
+                    const menuH = 84;
+                    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+                    const top =
+                      rect.bottom + 4 + menuH <= window.innerHeight - 8
+                        ? rect.bottom + 4
+                        : Math.max(8, rect.top - menuH - 4);
+                    trustedMenu = {
+                      nodeId: device.nodeId,
+                      displayName,
+                      left,
+                      top,
+                    };
+                  }}
+                >
+                  <DotsThreeVertical size={15} />
+                </button>
+              </div>
             </div>
           {/each}
         </div>
@@ -804,3 +1099,45 @@
     {/if}
   {/if}
 </div>
+
+<svelte:window onclick={() => (trustedMenu = null)} />
+
+{#if trustedMenu}
+  {@const tm = trustedMenu}
+  <div
+    class="rn-context-menu"
+    role="menu"
+    tabindex="-1"
+    style={`left: ${tm.left}px; top: ${tm.top}px; width: 160px; z-index: 90;`}
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => {
+      if (e.key === "Escape") trustedMenu = null;
+    }}
+  >
+    <button
+      type="button"
+      class="rn-ctx-item"
+      role="menuitem"
+      onclick={() => {
+        trustedMenu = null;
+        renamingDeviceId = tm.nodeId;
+        deviceAliasDraft = tm.displayName;
+      }}
+    >
+      <PencilSimple size={14} />
+      <span>Rename</span>
+    </button>
+    <button
+      type="button"
+      class="rn-ctx-item rn-ctx-danger"
+      role="menuitem"
+      onclick={() => {
+        trustedMenu = null;
+        void removeTrustedDevice(vaultPath, tm.nodeId);
+      }}
+    >
+      <Trash size={14} />
+      <span>Remove</span>
+    </button>
+  </div>
+{/if}

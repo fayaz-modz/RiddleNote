@@ -1,10 +1,13 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
+  import { startCompletion } from "@codemirror/autocomplete";
   import {
     defaultKeymap,
     history,
     historyKeymap,
+    indentLess,
+    indentMore,
     indentWithTab,
     invertedEffects,
     redo,
@@ -46,12 +49,16 @@
     ArrowLeft,
     ArrowRight,
     ArrowUp,
+    CaretLeft,
     CaretRight,
+    CheckSquare,
     ClipboardText,
     Code,
     Columns,
     Copy,
+    DotsThreeVertical,
     Eraser,
+    Eye,
     Highlighter,
     LinkSimple,
     MathOperations,
@@ -72,7 +79,9 @@
     TextAlignRight,
     TextB,
     TextH,
+    TextIndent,
     TextItalic,
+    TextOutdent,
     TextStrikethrough,
     Trash,
     X,
@@ -94,6 +103,7 @@
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
+  import CollabAvatarStack from "./CollabAvatarStack.svelte";
   import ImageLightbox from "./ImageLightbox.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
   import PropertiesPanel from "./PropertiesPanel.svelte";
@@ -119,6 +129,7 @@
     onSave: () => void;
     onOpenWikilink: (target: string) => void;
     onRename?: (nextTitle: string) => Promise<void> | void;
+    onToggleViewMode?: () => void;
   }
 
   let {
@@ -140,6 +151,7 @@
     onSave,
     onOpenWikilink,
     onRename,
+    onToggleViewMode,
   }: Props = $props();
 
   let ext = $derived(relPath.split(".").pop()?.toLowerCase() ?? "md");
@@ -189,10 +201,49 @@
   let headingSheetOpen = $state(false);
   let scrollShellEl = $state<HTMLDivElement | null>(null);
 
+  function getMobileCaretCoords(): { top: number; bottom: number } | null {
+    if (!cmView) return null;
+    const activeEl = document.activeElement;
+    if (
+      activeEl instanceof HTMLElement &&
+      activeEl !== cmView.contentDOM &&
+      cmView.dom.contains(activeEl)
+    ) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && activeEl.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0);
+        const rects = range.getClientRects();
+        if (rects.length > 0) {
+          const r = rects[rects.length - 1];
+          if (r.height > 0 || r.top > 0 || r.bottom > 0) {
+            return { top: r.top, bottom: r.bottom };
+          }
+        }
+        const bounding = range.getBoundingClientRect();
+        if (bounding.height > 0 || bounding.top > 0 || bounding.bottom > 0) {
+          return { top: bounding.top, bottom: bounding.bottom };
+        }
+      }
+      const cellRect = activeEl.getBoundingClientRect();
+      return { top: cellRect.top, bottom: cellRect.bottom };
+    }
+    const head = cmView.state.selection.main.head;
+    return cmView.coordsAtPos(head);
+  }
+
+  function applyMobileScrollTop(nextTop: number) {
+    if (!scrollShellEl) return;
+    if (Math.abs(scrollShellEl.scrollTop - nextTop) < 1) return;
+    scrollShellEl.dataset.rnProgrammaticScroll = "1";
+    scrollShellEl.scrollTop = nextTop;
+    requestAnimationFrame(() => {
+      if (scrollShellEl) delete scrollShellEl.dataset.rnProgrammaticScroll;
+    });
+  }
+
   function centerCaretInMobileViewport(mode: "center" | "ensure") {
     if (!isMobile || isPreview || !cmView || !scrollShellEl) return;
-    const head = cmView.state.selection.main.head;
-    const coords = cmView.coordsAtPos(head);
+    const coords = getMobileCaretCoords();
     if (!coords) return;
 
     const scrollRect = scrollShellEl.getBoundingClientRect();
@@ -210,18 +261,19 @@
       const caretCenter = (coords.top + coords.bottom) / 2;
       const delta = caretCenter - visibleCenter;
       if (Math.abs(delta) > 4) {
-        scrollShellEl.scrollTop = Math.max(0, scrollShellEl.scrollTop + delta);
+        applyMobileScrollTop(Math.max(0, scrollShellEl.scrollTop + delta));
       }
       return;
     }
 
     const margin = 24;
     if (coords.bottom > visibleBottom - margin) {
-      scrollShellEl.scrollTop += coords.bottom - (visibleBottom - margin);
+      applyMobileScrollTop(
+        scrollShellEl.scrollTop + (coords.bottom - (visibleBottom - margin))
+      );
     } else if (coords.top < visibleTop + margin) {
-      scrollShellEl.scrollTop = Math.max(
-        0,
-        scrollShellEl.scrollTop - (visibleTop + margin - coords.top)
+      applyMobileScrollTop(
+        Math.max(0, scrollShellEl.scrollTop - (visibleTop + margin - coords.top))
       );
     }
   }
@@ -323,18 +375,29 @@
   );
   let outOfScopeWarnings = $derived(findOutOfScopeLinks(relPath, content));
   let yCollabDocActive = false;
+  let lastLocalContent: string | null = null;
   let pendingChangeValue: string | null = null;
   let pendingChangeTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingChangeMaxTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function emitChange(next: string) {
+    lastLocalContent = next;
+    onChange(next);
+  }
 
   function flushPendingChange() {
     if (pendingChangeTimer) {
       clearTimeout(pendingChangeTimer);
       pendingChangeTimer = null;
     }
+    if (pendingChangeMaxTimer) {
+      clearTimeout(pendingChangeMaxTimer);
+      pendingChangeMaxTimer = null;
+    }
     if (pendingChangeValue !== null) {
       const next = pendingChangeValue;
       pendingChangeValue = null;
-      onChange(next);
+      emitChange(next);
     }
   }
 
@@ -342,13 +405,13 @@
     pendingChangeValue = next;
     if (pendingChangeTimer) clearTimeout(pendingChangeTimer);
     pendingChangeTimer = setTimeout(() => {
-      pendingChangeTimer = null;
-      if (pendingChangeValue !== null) {
-        const val = pendingChangeValue;
-        pendingChangeValue = null;
-        onChange(val);
-      }
+      flushPendingChange();
     }, 120);
+    if (!pendingChangeMaxTimer) {
+      pendingChangeMaxTimer = setTimeout(() => {
+        flushPendingChange();
+      }, 500);
+    }
   }
 
   onDestroy(() => {
@@ -459,7 +522,8 @@
         "&": { overflow: "visible" },
         ".cm-scroller": { overflow: "visible" },
         ".cm-content": {
-          padding: "0 0 0 1.4rem",
+          padding: "0 var(--rn-doc-pad-x)",
+          boxSizing: "border-box",
           caretColor: "var(--rn-accent)",
         },
         ".cm-line": { padding: "2px 0" },
@@ -481,6 +545,114 @@
     hasSelection: boolean;
     tableMenu: TableContextMenuActions | null;
   } | null>(null);
+
+  let mobileCtxMode = $state<"pill" | "sheet">("pill");
+  let mobileSheetSub = $state<SubmenuKind | null>(null);
+
+  const SUBMENU_TITLES: Record<SubmenuKind, string> = {
+    format: "Format",
+    paragraph: "Paragraph",
+    insert: "Insert",
+    row: "Row",
+    column: "Column",
+  };
+
+  function getSelectionScreenRect(): {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+  } | null {
+    const activeEl = document.activeElement;
+    if (
+      cmView &&
+      activeEl instanceof HTMLElement &&
+      activeEl !== cmView.contentDOM &&
+      cmView.dom.contains(activeEl)
+    ) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && activeEl.contains(sel.anchorNode)) {
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) return rect;
+      }
+      const box = activeEl.getBoundingClientRect();
+      if (box.width > 0 || box.height > 0) return box;
+    }
+    if (cmView) {
+      const sel = cmView.state.selection.main;
+      const fromRect = cmView.coordsAtPos(sel.from);
+      const toRect = cmView.coordsAtPos(sel.to);
+      if (fromRect && toRect) {
+        return {
+          left: Math.min(fromRect.left, toRect.left),
+          right: Math.max(fromRect.right, toRect.right),
+          top: Math.min(fromRect.top, toRect.top),
+          bottom: Math.max(fromRect.bottom, toRect.bottom),
+        };
+      }
+      if (fromRect) return fromRect;
+    }
+    return null;
+  }
+
+  function positionMobileCtxPill() {
+    if (!ctxMenu || !isMobile || mobileCtxMode !== "pill") return;
+    const pill = document.querySelector<HTMLElement>(".rn-mobile-ctx-pill");
+    if (!pill) return;
+    const pillRect = pill.getBoundingClientRect();
+    const selRect = getSelectionScreenRect();
+    const anchorX = selRect ? (selRect.left + selRect.right) / 2 : ctxMenu.x + 110;
+    const anchorTop = selRect ? selRect.top : ctxMenu.y + 56;
+    const anchorBottom = selRect ? selRect.bottom : ctxMenu.y + 56;
+
+    if (selRect && (anchorBottom < 0 || anchorTop > window.innerHeight)) {
+      pill.style.opacity = "0";
+      pill.style.pointerEvents = "none";
+      return;
+    }
+    pill.style.opacity = "1";
+    pill.style.pointerEvents = "auto";
+
+    const margin = 8;
+    const preferredTop =
+      anchorTop - pillRect.height - 14 >= margin + 40
+        ? anchorTop - pillRect.height - 14
+        : Math.min(
+            anchorBottom + 14,
+            window.innerHeight - pillRect.height - margin - 40
+          );
+    const clampedLeft = Math.max(
+      margin,
+      Math.min(
+        anchorX - pillRect.width / 2,
+        window.innerWidth - pillRect.width - margin
+      )
+    );
+    pill.style.left = `${clampedLeft}px`;
+    pill.style.top = `${Math.max(margin, preferredTop)}px`;
+  }
+
+  $effect(() => {
+    if (!isMobile || !ctxMenu || mobileCtxMode !== "pill") return;
+    let rafId: number | null = null;
+    const schedule = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        positionMobileCtxPill();
+      });
+    };
+    schedule();
+    document.addEventListener("scroll", schedule, { capture: true, passive: true });
+    document.addEventListener("selectionchange", schedule);
+    window.addEventListener("resize", schedule);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      document.removeEventListener("scroll", schedule, true);
+      document.removeEventListener("selectionchange", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  });
 
   let flyout = $state<{
     kind: SubmenuKind;
@@ -516,8 +688,8 @@
     const spaceLeft = rect.left - margin;
     const initialLeft =
       spaceRight >= estWidth || spaceRight >= spaceLeft
-        ? rect.right + 2
-        : Math.max(margin, rect.left - estWidth - 2);
+        ? rect.right - 2
+        : Math.max(margin, rect.left - estWidth + 2);
     const spaceBelow = window.innerHeight - rect.top - margin;
     const spaceAbove = rect.top - margin;
     flyout = {
@@ -532,8 +704,8 @@
       const size = el.getBoundingClientRect();
       const left =
         spaceRight >= size.width || spaceRight >= spaceLeft
-          ? rect.right + 2
-          : rect.left - size.width - 2;
+          ? rect.right - 2
+          : rect.left - size.width + 2;
       const top =
         spaceBelow >= size.height || spaceBelow >= spaceAbove
           ? rect.top
@@ -669,6 +841,7 @@
     }
 
     mountedKey = key;
+    lastLocalContent = null;
     const initialDoc = untrack(() => parsedFm.body);
     const initialPreview = untrack(() => isPreview);
 
@@ -775,7 +948,12 @@
               clearTimeout(pendingChangeTimer);
               pendingChangeTimer = null;
             }
-            onChange(`${fmEffect.next}${update.state.doc.toString()}`);
+            if (pendingChangeMaxTimer) {
+              clearTimeout(pendingChangeMaxTimer);
+              pendingChangeMaxTimer = null;
+            }
+            pendingChangeValue = null;
+            emitChange(`${fmEffect.next}${update.state.doc.toString()}`);
           } else if (update.docChanged) {
             const nextBody = update.state.doc.toString();
             const prefix = untrack(() => frontmatterPrefix);
@@ -1027,7 +1205,19 @@
   $effect(() => {
     const body = parsedFm.body;
     if (!cmView || !isMarkdown) return;
-    if (cmView.hasFocus || yCollabDocActive) return;
+    if (lastLocalContent !== null && content === lastLocalContent) return;
+    const activeEl = document.activeElement;
+    const editorHasFocus =
+      cmView.hasFocus || (activeEl !== null && cmView.dom.contains(activeEl));
+    if (
+      editorHasFocus ||
+      pendingChangeValue !== null ||
+      pendingChangeTimer !== null ||
+      pendingChangeMaxTimer !== null ||
+      yCollabDocActive
+    ) {
+      return;
+    }
     if (cmView.state.doc.toString() === body) return;
     const sel = cmView.state.selection.main;
     const maxPos = body.length;
@@ -1141,12 +1331,111 @@
   function insertSnippet(snippet: string) {
     if (!cmView || isPreview) return;
     const { from, to } = cmView.state.selection.main;
+    const line = cmView.state.doc.lineAt(from);
+    const quoteMatch = line.text.match(/^(\s*(?:>\s*)+)/);
+    const quotePrefix = quoteMatch ? quoteMatch[1] : "";
+    let finalSnippet = snippet;
+    if (quotePrefix) {
+      const afterPrefix = line.text.slice(quotePrefix.length).trim();
+      if (finalSnippet.startsWith("\n") && afterPrefix === "") {
+        finalSnippet = finalSnippet.slice(1);
+      }
+      finalSnippet = finalSnippet.replace(/\n/g, `\n${quotePrefix}`);
+    }
     cmView.dispatch({
-      changes: { from, to, insert: snippet },
-      selection: { anchor: from + snippet.length },
+      changes: { from, to, insert: finalSnippet },
+      selection: { anchor: from + finalSnippet.length },
     });
     cmView.focus();
+    flyout = null;
     ctxMenu = null;
+  }
+
+  function triggerSlashCommand() {
+    if (!cmView || isPreview) return;
+    const { from, to } = cmView.state.selection.main;
+    cmView.dispatch({
+      changes: { from, to, insert: "/" },
+      selection: { anchor: from + 1 },
+    });
+    cmView.focus();
+    startCompletion(cmView);
+  }
+
+  function runIndent() {
+    if (!cmView || isPreview) return;
+    indentMore(cmView);
+    cmView.focus();
+  }
+
+  function runOutdent() {
+    if (!cmView || isPreview) return;
+    indentLess(cmView);
+    cmView.focus();
+  }
+
+  function insertTable() {
+    if (!cmView || isPreview) return;
+    const { from } = cmView.state.selection.main;
+    const line = cmView.state.doc.lineAt(from);
+    const quoteMatch = line.text.match(/^(\s*(?:>\s*)+)/);
+    const afterPrefix = quoteMatch ? line.text.slice(quoteMatch[1].length) : line.text;
+    const prefix = afterPrefix.trim() === "" ? "" : "\n";
+    insertSnippet(`${prefix}| Column | Column |\n| --- | --- |\n| Cell | Cell |\n`);
+  }
+
+  function toggleChecklist() {
+    if (!cmView || isPreview) return;
+    const { from } = cmView.state.selection.main;
+    const line = cmView.state.doc.lineAt(from);
+    const taskMatch = line.text.match(
+      /^(\s*)((?:[-*+])|(?:\d+[.)]))(\s+)\[([^\]]+)\]( ?)/
+    );
+    if (taskMatch) {
+      const [full, indent, marker, space] = taskMatch;
+      const replacement = `${indent}${marker}${space}`;
+      const delta = replacement.length - full.length;
+      const nextAnchor = Math.max(
+        line.from + replacement.length,
+        from + delta
+      );
+      cmView.dispatch({
+        changes: { from: line.from, to: line.from + full.length, insert: replacement },
+        selection: { anchor: nextAnchor },
+      });
+      cmView.focus();
+      return;
+    }
+
+    const listMatch = line.text.match(/^(\s*)((?:[-*+])|(?:\d+[.)]))(\s*)(.*)$/);
+    if (listMatch) {
+      const [, indent, marker, spaces] = listMatch;
+      const oldPrefixLen = indent.length + marker.length + spaces.length;
+      const replacement = `${indent}${marker} [ ] `;
+      const delta = replacement.length - oldPrefixLen;
+      const nextAnchor = Math.max(
+        line.from + replacement.length,
+        from + delta
+      );
+      cmView.dispatch({
+        changes: { from: line.from, to: line.from + oldPrefixLen, insert: replacement },
+        selection: { anchor: nextAnchor },
+      });
+      cmView.focus();
+      return;
+    }
+
+    const indentMatch = line.text.match(/^(\s*)/);
+    const indent = indentMatch?.[1] ?? "";
+    const insertPos = line.from + indent.length;
+    const insertion = "- [ ] ";
+    cmView.dispatch({
+      changes: { from: insertPos, to: insertPos, insert: insertion },
+      selection: {
+        anchor: Math.max(insertPos + insertion.length, from + insertion.length),
+      },
+    });
+    cmView.focus();
   }
 
   function runUndo() {
@@ -1337,19 +1626,8 @@
           {:else}
             <h1 class="rn-doc-title">{noteTitle}</h1>
           {/if}
-          {#if activeCollabPeers.length > 0}
-            <div class="rn-collab-presence-bar" title="Editing together live">
-              {#each activeCollabPeers as peer (peer.nodeId)}
-                {@const clr = collabColorForId(peer.nodeId)}
-                <span
-                  class="rn-collab-avatar"
-                  style={`border-color: ${clr.color}; background: ${clr.light};`}
-                >
-                  <span class="rn-online-dot" style={`background: ${clr.color};`}></span>
-                  <span>{peer.name}</span>
-                </span>
-              {/each}
-            </div>
+          {#if activeCollabShare}
+            <CollabAvatarStack share={activeCollabShare} {vaultPath} {relPath} />
           {/if}
         </div>
         {#if outOfScopeWarnings.length > 0}
@@ -1416,18 +1694,24 @@
             : Boolean(cmView && !cmView.state.selection.main.empty);
           const mobile = window.innerWidth <= 768;
           const width = mobile ? Math.min(window.innerWidth * 0.92, 320) : 245;
-          const clickX = mobile ? (window.innerWidth - width) / 2 : e.clientX;
+          const clickX = e.clientX;
           const clickY = e.clientY;
           flyout = null;
+          mobileCtxMode = "pill";
+          mobileSheetSub = null;
           ctxMenu = {
-            x: Math.max(8, clickX),
-            y: clickY,
+            x: Math.max(8, mobile ? clickX - 110 : clickX),
+            y: mobile ? Math.max(8, clickY - 56) : clickY,
             width,
             maxHeight: Math.max(120, window.innerHeight - clickY - 8),
             hasSelection,
             tableMenu,
           };
           requestAnimationFrame(() => {
+            if (mobile) {
+              positionMobileCtxPill();
+              return;
+            }
             const element = document.querySelector<HTMLElement>(
               ".rn-context-menu"
             );
@@ -1508,6 +1792,17 @@
   >
     <button
       type="button"
+      class="rn-format-btn rn-format-text"
+      aria-label="Slash command"
+      title="Slash command"
+      onpointerdown={(event) => event.preventDefault()}
+      onclick={triggerSlashCommand}
+    >
+      /
+    </button>
+    <span class="rn-format-sep" aria-hidden="true"></span>
+    <button
+      type="button"
       class="rn-format-btn"
       aria-label="Undo"
       onpointerdown={(event) => event.preventDefault()}
@@ -1523,6 +1818,47 @@
       onclick={runRedo}
     >
       <ArrowClockwise size={17} />
+    </button>
+    <span class="rn-format-sep" aria-hidden="true"></span>
+    <button
+      type="button"
+      class="rn-format-btn"
+      aria-label="Indent"
+      title="Indent (Tab)"
+      onpointerdown={(event) => event.preventDefault()}
+      onclick={runIndent}
+    >
+      <TextIndent size={17} />
+    </button>
+    <button
+      type="button"
+      class="rn-format-btn"
+      aria-label="Outdent"
+      title="Outdent (Shift+Tab)"
+      onpointerdown={(event) => event.preventDefault()}
+      onclick={runOutdent}
+    >
+      <TextOutdent size={17} />
+    </button>
+    <button
+      type="button"
+      class="rn-format-btn"
+      aria-label="Toggle checklist"
+      title="Toggle checklist"
+      onpointerdown={(event) => event.preventDefault()}
+      onclick={toggleChecklist}
+    >
+      <CheckSquare size={17} />
+    </button>
+    <button
+      type="button"
+      class="rn-format-btn"
+      aria-label="Insert table"
+      title="Insert table"
+      onpointerdown={(event) => event.preventDefault()}
+      onclick={insertTable}
+    >
+      <Table size={17} />
     </button>
     <span class="rn-format-sep" aria-hidden="true"></span>
     <button
@@ -1640,6 +1976,19 @@
         onclick={() => tableEdit.actions?.deleteColumn()}
       >
         −C
+      </button>
+    {/if}
+    {#if onToggleViewMode}
+      <span class="rn-format-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Reading preview"
+        title="Reading preview"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => onToggleViewMode?.()}
+      >
+        <Eye size={17} />
       </button>
     {/if}
   </div>
@@ -1861,21 +2210,8 @@
     {/if}
   {/snippet}
 
-  <div
-    class="rn-context-menu"
-    style={`left: ${ctxMenu.x}px; top: ${ctxMenu.y}px; width: ${ctxMenu.width}px; max-height: ${ctxMenu.maxHeight ?? window.innerHeight - ctxMenu.y - 8}px; overflow-y: auto;`}
-    role="menu"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-    onscroll={() => (flyout = null)}
-    onkeydown={(e) => {
-      if (e.key === "Escape") {
-        flyout = null;
-        ctxMenu = null;
-      }
-    }}
-  >
-    {#if ctxMenu.tableMenu?.isMultiCellSelection}
+  {#snippet ctxMenuItems(isSheet: boolean)}
+    {#if ctxMenu?.tableMenu?.isMultiCellSelection}
       {@const tm = ctxMenu.tableMenu}
       <button type="button" class="rn-ctx-item" onclick={() => execClipboard("cut")}>
         <Scissors size={15} />
@@ -1891,21 +2227,33 @@
       </button>
       <div class="rn-ctx-sep"></div>
 
-      <details
-        class="rn-ctx-submenu"
-        onmouseenter={(event) => openFlyout("format", event.currentTarget)}
-        onmouseleave={scheduleFlyoutClose}
-        ontoggle={onSubmenuToggle}
-      >
-        <summary class="rn-ctx-item">
+      {#if isSheet}
+        <button
+          type="button"
+          class="rn-ctx-item"
+          onclick={() => (mobileSheetSub = "format")}
+        >
           <TextB size={15} />
           <span>Format</span>
           <CaretRight size={12} class="rn-ctx-chevron" />
-        </summary>
-        <div class="rn-ctx-submenu-panel">
-          {@render submenuContent("format")}
-        </div>
-      </details>
+        </button>
+      {:else}
+        <details
+          class="rn-ctx-submenu"
+          onmouseenter={(event) => openFlyout("format", event.currentTarget)}
+          onmouseleave={scheduleFlyoutClose}
+          ontoggle={onSubmenuToggle}
+        >
+          <summary class="rn-ctx-item">
+            <TextB size={15} />
+            <span>Format</span>
+            <CaretRight size={12} class="rn-ctx-chevron" />
+          </summary>
+          <div class="rn-ctx-submenu-panel">
+            {@render submenuContent("format")}
+          </div>
+        </details>
+      {/if}
 
       <div class="rn-ctx-sep"></div>
       <button type="button" class="rn-ctx-item" onclick={() => runTableAction(() => tm.alignColumns("left"))}>
@@ -1945,23 +2293,35 @@
     </button>
     <div class="rn-ctx-sep"></div>
 
-    <details
-      class="rn-ctx-submenu"
-      onmouseenter={(event) => openFlyout("format", event.currentTarget)}
-      onmouseleave={scheduleFlyoutClose}
-      ontoggle={onSubmenuToggle}
-    >
-      <summary class="rn-ctx-item">
+    {#if isSheet}
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => (mobileSheetSub = "format")}
+      >
         <TextB size={15} />
         <span>Format</span>
         <CaretRight size={12} class="rn-ctx-chevron" />
-      </summary>
-      <div class="rn-ctx-submenu-panel">
-        {@render submenuContent("format")}
-      </div>
-    </details>
+      </button>
+    {:else}
+      <details
+        class="rn-ctx-submenu"
+        onmouseenter={(event) => openFlyout("format", event.currentTarget)}
+        onmouseleave={scheduleFlyoutClose}
+        ontoggle={onSubmenuToggle}
+      >
+        <summary class="rn-ctx-item">
+          <TextB size={15} />
+          <span>Format</span>
+          <CaretRight size={12} class="rn-ctx-chevron" />
+        </summary>
+        <div class="rn-ctx-submenu-panel">
+          {@render submenuContent("format")}
+        </div>
+      </details>
+    {/if}
 
-    {#if ctxMenu.tableMenu}
+    {#if ctxMenu?.tableMenu}
       <div class="rn-ctx-item is-disabled" aria-disabled="true">
         <TextH size={15} />
         <span>Paragraph</span>
@@ -1972,6 +2332,25 @@
         <span>Insert</span>
         <CaretRight size={12} class="rn-ctx-chevron" />
       </div>
+    {:else if isSheet}
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => (mobileSheetSub = "paragraph")}
+      >
+        <TextH size={15} />
+        <span>Paragraph</span>
+        <CaretRight size={12} class="rn-ctx-chevron" />
+      </button>
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => (mobileSheetSub = "insert")}
+      >
+        <Plus size={15} />
+        <span>Insert</span>
+        <CaretRight size={12} class="rn-ctx-chevron" />
+      </button>
     {:else}
       <details
         class="rn-ctx-submenu"
@@ -2010,7 +2389,7 @@
     <button
       type="button"
       class="rn-ctx-item"
-      disabled={!ctxMenu.hasSelection}
+      disabled={!ctxMenu?.hasSelection}
       onclick={() => execClipboard("cut")}
     >
       <Scissors size={15} />
@@ -2019,7 +2398,7 @@
     <button
       type="button"
       class="rn-ctx-item"
-      disabled={!ctxMenu.hasSelection}
+      disabled={!ctxMenu?.hasSelection}
       onclick={() => execClipboard("copy")}
     >
       <Copy size={15} />
@@ -2042,40 +2421,61 @@
       <span>Select all</span>
     </button>
 
-    {#if ctxMenu.tableMenu}
+    {#if ctxMenu?.tableMenu}
       {@const tm = ctxMenu.tableMenu}
       <div class="rn-ctx-sep"></div>
-      <details
-        class="rn-ctx-submenu"
-        onmouseenter={(event) => openFlyout("row", event.currentTarget)}
-        onmouseleave={scheduleFlyoutClose}
-        ontoggle={onSubmenuToggle}
-      >
-        <summary class="rn-ctx-item">
+      {#if isSheet}
+        <button
+          type="button"
+          class="rn-ctx-item"
+          onclick={() => (mobileSheetSub = "row")}
+        >
           <Rows size={15} />
           <span>Row</span>
           <CaretRight size={12} class="rn-ctx-chevron" />
-        </summary>
-        <div class="rn-ctx-submenu-panel">
-          {@render submenuContent("row")}
-        </div>
-      </details>
-
-      <details
-        class="rn-ctx-submenu"
-        onmouseenter={(event) => openFlyout("column", event.currentTarget)}
-        onmouseleave={scheduleFlyoutClose}
-        ontoggle={onSubmenuToggle}
-      >
-        <summary class="rn-ctx-item">
+        </button>
+        <button
+          type="button"
+          class="rn-ctx-item"
+          onclick={() => (mobileSheetSub = "column")}
+        >
           <Columns size={15} />
           <span>Column</span>
           <CaretRight size={12} class="rn-ctx-chevron" />
-        </summary>
-        <div class="rn-ctx-submenu-panel">
-          {@render submenuContent("column")}
-        </div>
-      </details>
+        </button>
+      {:else}
+        <details
+          class="rn-ctx-submenu"
+          onmouseenter={(event) => openFlyout("row", event.currentTarget)}
+          onmouseleave={scheduleFlyoutClose}
+          ontoggle={onSubmenuToggle}
+        >
+          <summary class="rn-ctx-item">
+            <Rows size={15} />
+            <span>Row</span>
+            <CaretRight size={12} class="rn-ctx-chevron" />
+          </summary>
+          <div class="rn-ctx-submenu-panel">
+            {@render submenuContent("row")}
+          </div>
+        </details>
+
+        <details
+          class="rn-ctx-submenu"
+          onmouseenter={(event) => openFlyout("column", event.currentTarget)}
+          onmouseleave={scheduleFlyoutClose}
+          ontoggle={onSubmenuToggle}
+        >
+          <summary class="rn-ctx-item">
+            <Columns size={15} />
+            <span>Column</span>
+            <CaretRight size={12} class="rn-ctx-chevron" />
+          </summary>
+          <div class="rn-ctx-submenu-panel">
+            {@render submenuContent("column")}
+          </div>
+        </details>
+      {/if}
 
       <div class="rn-ctx-sep"></div>
       <button
@@ -2117,16 +2517,130 @@
         </button>
       {/each}
     {/if}
-  </div>
-  {#if !isMobile && flyout}
+  {/snippet}
+
+  {#if isMobile && mobileCtxMode === "pill"}
     <div
-      class="rn-ctx-submenu-panel rn-ctx-flyout"
+      class="rn-mobile-ctx-pill"
+      style={`left: ${ctxMenu.x}px; top: ${ctxMenu.y}px;`}
+      role="toolbar"
+      tabindex="-1"
+      aria-label="Selection actions"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") ctxMenu = null;
+      }}
+    >
+      {#if ctxMenu.hasSelection}
+        <button
+          type="button"
+          class="rn-mobile-ctx-pill-btn"
+          onpointerdown={(e) => e.preventDefault()}
+          onclick={() => execClipboard("cut")}
+        >
+          Cut
+        </button>
+        <button
+          type="button"
+          class="rn-mobile-ctx-pill-btn"
+          onpointerdown={(e) => e.preventDefault()}
+          onclick={() => execClipboard("copy")}
+        >
+          Copy
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="rn-mobile-ctx-pill-btn"
+        onpointerdown={(e) => e.preventDefault()}
+        onclick={() => execClipboard("paste")}
+      >
+        Paste
+      </button>
+      {#if !ctxMenu.hasSelection}
+        <button
+          type="button"
+          class="rn-mobile-ctx-pill-btn"
+          onpointerdown={(e) => e.preventDefault()}
+          onclick={() => execClipboard("selectAll")}
+        >
+          Select all
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="rn-mobile-ctx-pill-btn rn-mobile-ctx-pill-more"
+        aria-label="More actions"
+        title="More actions"
+        onpointerdown={(e) => e.preventDefault()}
+        onclick={(e) => {
+          e.stopPropagation();
+          mobileSheetSub = null;
+          mobileCtxMode = "sheet";
+        }}
+      >
+        <DotsThreeVertical size={16} />
+      </button>
+    </div>
+  {:else if isMobile && mobileCtxMode === "sheet"}
+    <div
+      class="rn-prop-sheet-backdrop"
+      role="presentation"
+      onclick={() => {
+        ctxMenu = null;
+        mobileSheetSub = null;
+      }}
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          ctxMenu = null;
+          mobileSheetSub = null;
+        }
+      }}
+    >
+      <div
+        class="rn-prop-sheet"
+        role="menu"
+        tabindex="-1"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => {
+          if (e.key === "Escape") {
+            ctxMenu = null;
+            mobileSheetSub = null;
+          }
+        }}
+      >
+        <div class="rn-prop-sheet-handle" aria-hidden="true"></div>
+        <div class="rn-prop-sheet-header">
+          {#if mobileSheetSub}
+            <button
+              type="button"
+              class="rn-prop-sheet-back"
+              onclick={() => (mobileSheetSub = null)}
+            >
+              <CaretLeft size={16} />
+              <span>{SUBMENU_TITLES[mobileSheetSub]}</span>
+            </button>
+          {:else}
+            <span class="rn-prop-sheet-title">Actions</span>
+          {/if}
+        </div>
+        <div class="rn-prop-sheet-list">
+          {#if mobileSheetSub}
+            {@render submenuContent(mobileSheetSub)}
+          {:else}
+            {@render ctxMenuItems(true)}
+          {/if}
+        </div>
+      </div>
+    </div>
+  {:else}
+    <div
+      class="rn-context-menu"
+      style={`left: ${ctxMenu.x}px; top: ${ctxMenu.y}px; width: ${ctxMenu.width}px; max-height: ${ctxMenu.maxHeight ?? window.innerHeight - ctxMenu.y - 8}px; overflow-y: auto;`}
       role="menu"
       tabindex="-1"
-      style={`left: ${flyout.left}px; top: ${flyout.top}px; max-height: ${flyout.maxHeight}px;`}
-      onmouseenter={cancelFlyoutClose}
-      onmouseleave={scheduleFlyoutClose}
       onclick={(e) => e.stopPropagation()}
+      onscroll={() => (flyout = null)}
       onkeydown={(e) => {
         if (e.key === "Escape") {
           flyout = null;
@@ -2134,8 +2648,31 @@
         }
       }}
     >
-      {@render submenuContent(flyout.kind)}
+      {@render ctxMenuItems(false)}
     </div>
+    {#if flyout}
+      <div
+        class="rn-ctx-submenu-panel rn-ctx-flyout"
+        role="menu"
+        tabindex="-1"
+        style={`left: ${flyout.left}px; top: ${flyout.top}px; max-height: ${flyout.maxHeight}px;`}
+        onmouseenter={cancelFlyoutClose}
+        onmouseleave={scheduleFlyoutClose}
+        onmousedown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => {
+          if (e.key === "Escape") {
+            flyout = null;
+            ctxMenu = null;
+          }
+        }}
+      >
+        {@render submenuContent(flyout.kind)}
+      </div>
+    {/if}
   {/if}
 {/if}
 

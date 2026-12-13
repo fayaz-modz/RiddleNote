@@ -4,6 +4,7 @@ import {
   completionKeymap,
   nextSnippetField,
   prevSnippetField,
+  snippet,
   snippetCompletion,
   type Completion,
   type CompletionContext,
@@ -189,31 +190,52 @@ function slash(
   type: string
 ): Completion {
   return {
-    ...snippetCompletion(template, { label, detail, type }),
+    label,
+    detail,
+    type,
+    apply(view, completion, from, to) {
+      const line = view.state.doc.lineAt(from);
+      const quoteMatch = line.text.match(/^(\s*(?:>\s*)+)/);
+      const quotePrefix = quoteMatch ? quoteMatch[1] : "";
+      const finalTemplate =
+        quotePrefix && template.includes("\n")
+          ? template.replace(/\n/g, `\n${quotePrefix}`)
+          : template;
+      snippet(finalTemplate)(view, completion, from, to);
+    },
   };
 }
 
-const SLASH_COMPLETIONS: Completion[] = [
-  slash("> [!#{note}] #{Title}\n> #{Body}", "/callout", "Insert callout block", "slash-callout"),
-  slash("$$\n#{expression}\n$$", "/math", "Insert block equation", "slash-math"),
-  slash("$#{expression}$", "/inline-math", "Insert inline equation", "slash-math"),
-  slash("```#{ts}\n#{code}\n```", "/code", "Insert fenced code block", "slash-code"),
-  slash(
-    "```rn-component:callout-card\ntitle: #{Title}\nbadge: #{Plugin}\nbody: #{Body}\n```",
-    "/component",
-    "Insert custom element",
-    "slash-component"
-  ),
-  slash("| #{Column} | #{Column} |\n| --- | --- |\n| #{Cell} | #{Cell} |", "/table", "Insert table", "slash-table"),
-  slash("- [ ] #{Task}", "/todo", "Insert checklist item", "slash-task"),
-  slash("- [*] #{Highlighted task}", "/star", "Insert star task", "slash-star"),
-  slash("- [/] #{In progress}", "/progress", "Insert in-progress task", "slash-task"),
-  slash("- [-] #{Cancelled}", "/cancelled", "Insert cancelled task", "slash-task"),
-  slash("- [?] #{Question}", "/question", "Insert question task", "slash-task"),
-  slash("- [!] #{Important}", "/important", "Insert important task", "slash-task"),
-  slash("[[#{Note}]]", "/link", "Insert wikilink", "slash-link"),
-  slash("![[#{attachments/file}]]", "/embed", "Insert attachment embed", "slash-embed"),
+const SLASH_DEFS: Array<{
+  template: string;
+  label: string;
+  detail: string;
+  type: string;
+}> = [
+  { template: "> [!#{note}] #{Title}\n> #{Body}", label: "/callout", detail: "Insert callout block", type: "slash-callout" },
+  { template: "$$\n#{expression}\n$$", label: "/math", detail: "Insert block equation", type: "slash-math" },
+  { template: "$#{expression}$", label: "/inline-math", detail: "Insert inline equation", type: "slash-math" },
+  { template: "```#{ts}\n#{code}\n```", label: "/code", detail: "Insert fenced code block", type: "slash-code" },
+  {
+    template: "```rn-component:callout-card\ntitle: #{Title}\nbadge: #{Plugin}\nbody: #{Body}\n```",
+    label: "/component",
+    detail: "Insert custom element",
+    type: "slash-component",
+  },
+  { template: "| #{Column} | #{Column} |\n| --- | --- |\n| #{Cell} | #{Cell} |", label: "/table", detail: "Insert table", type: "slash-table" },
+  { template: "- [ ] #{Task}", label: "/todo", detail: "Insert checklist item", type: "slash-task" },
+  { template: "- [*] #{Highlighted task}", label: "/star", detail: "Insert star task", type: "slash-star" },
+  { template: "- [/] #{In progress}", label: "/progress", detail: "Insert in-progress task", type: "slash-task" },
+  { template: "- [-] #{Cancelled}", label: "/cancelled", detail: "Insert cancelled task", type: "slash-task" },
+  { template: "- [?] #{Question}", label: "/question", detail: "Insert question task", type: "slash-task" },
+  { template: "- [!] #{Important}", label: "/important", detail: "Insert important task", type: "slash-task" },
+  { template: "[[#{Note}]]", label: "/link", detail: "Insert wikilink", type: "slash-link" },
+  { template: "![[#{attachments/file}]]", label: "/embed", detail: "Insert attachment embed", type: "slash-embed" },
 ];
+
+const SLASH_COMPLETIONS: Completion[] = SLASH_DEFS.map((d) =>
+  slash(d.template, d.label, d.detail, d.type)
+);
 
 function getBlockContext(context: CompletionContext): {
   inCodeFence: boolean;
@@ -467,7 +489,7 @@ export async function riddlenoteCompletionSource(
       };
     }
 
-    const slashMatch = context.matchBefore(/(?:^|\s)(\/[a-zA-Z0-9_-]*)$/);
+    const slashMatch = context.matchBefore(/(?:^|\s|>)(\/[a-zA-Z0-9_-]*)$/);
     if (slashMatch) {
       const slashIdx = slashMatch.text.lastIndexOf("/");
       return {
@@ -533,6 +555,7 @@ export function createRiddlenoteAutocomplete(options: {
     autocompleteTheme,
     autocompletion({
       activateOnTyping: true,
+      selectOnOpen: true,
       closeOnBlur: true,
       maxRenderedOptions: 40,
       override: [
@@ -553,6 +576,10 @@ export function createRiddlenoteAutocomplete(options: {
         {
           key: "Shift-Tab",
           run: prevSnippetField,
+        },
+        {
+          key: "Enter",
+          run: acceptCompletion,
         },
         ...completionKeymap,
       ])

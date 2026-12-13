@@ -22,6 +22,7 @@ pub fn run() {
             vault::forget_vault,
             vault::configure_sync_onboarding,
             vault::list_vault_tree,
+            vault::list_vault_fonts,
             vault::read_vault_file,
             vault::read_vault_binary_data_url,
             vault::write_vault_file,
@@ -45,6 +46,9 @@ pub fn run() {
             collab::collab_send_doc_update,
             collab::collab_send_awareness,
             collab::collab_sync_now,
+            collab::collab_push_share_to_peer,
+            collab::collab_respond_share_offer,
+            collab::collab_remove_trusted_device,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

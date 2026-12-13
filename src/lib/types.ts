@@ -15,6 +15,7 @@ export interface SyncConfig {
   enabled: boolean;
   onboardingCompleted: boolean;
   deviceName: string;
+  avatarId?: string;
   localNodeId: string;
   pairedDevices: SyncDevice[];
   pendingInvite: string | null;
@@ -30,6 +31,13 @@ export interface VaultEntry {
   name: string;
   relPath: string;
   isDir: boolean;
+  ext: string;
+  size: number;
+}
+
+export interface VaultFontEntry {
+  name: string;
+  relPath: string;
   ext: string;
   size: number;
 }
@@ -127,7 +135,23 @@ export interface OutgoingJoin {
 export interface TrustedDevice {
   nodeId: string;
   name: string;
+  avatarId?: string;
   trustedAt: number;
+}
+
+export interface DirectShareOffer {
+  id: string;
+  shareId: string;
+  shareName: string;
+  scope: ShareScope;
+  targetPath: string;
+  topicId: string;
+  ownerNodeId: string;
+  ownerName: string;
+  ownerAvatarId?: string;
+  shareMedia: boolean;
+  status: "pending" | "accepted" | "dismissed" | string;
+  createdAt: number;
 }
 
 export interface CollabPresence {
@@ -140,6 +164,7 @@ export interface CollabPresence {
 export interface PeerStatus {
   nodeId: string;
   name: string;
+  avatarId?: string;
   online: boolean;
   lastSeen: number;
   openFiles: Record<string, string>;
@@ -151,6 +176,7 @@ export interface CollabStateResponse {
   pendingRequests: PairingRequest[];
   outgoingJoins: OutgoingJoin[];
   trustedDevices: TrustedDevice[];
+  incomingOffers?: DirectShareOffer[];
   peerStatuses: PeerStatus[];
 }
 

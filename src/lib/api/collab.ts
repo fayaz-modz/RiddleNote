@@ -6,10 +6,15 @@ import type {
   ShareEntry,
 } from "$lib/types";
 
-export async function collabGetState(vaultPath: string, deviceName?: string) {
+export async function collabGetState(
+  vaultPath: string,
+  deviceName?: string,
+  avatarId?: string
+) {
   return invoke<CollabStateResponse>("collab_get_state", {
     vaultPath,
     deviceName,
+    avatarId,
   });
 }
 
@@ -58,12 +63,14 @@ export async function collabRespondJoin(
 export async function collabMountShare(
   vaultPath: string,
   shareId: string,
-  localPath: string
+  localPath: string,
+  supersedeShareIds?: string[]
 ) {
   return invoke<CollabStateResponse>("collab_mount_share", {
     vaultPath,
     shareId,
     localPath,
+    supersedeShareIds: supersedeShareIds?.length ? supersedeShareIds : null,
   });
 }
 
@@ -115,4 +122,46 @@ export async function collabSendAwareness(
 
 export async function collabSyncNow(vaultPath: string, shareId: string) {
   return invoke<CollabSyncResult>("collab_sync_now", { vaultPath, shareId });
+}
+
+export async function collabPushShareToPeer(
+  vaultPath: string,
+  shareId: string,
+  peerNodeId: string,
+  deviceName?: string,
+  avatarId?: string
+) {
+  return invoke<CollabStateResponse>("collab_push_share_to_peer", {
+    vaultPath,
+    shareId,
+    peerNodeId,
+    deviceName,
+    avatarId,
+  });
+}
+
+export async function collabRespondShareOffer(
+  vaultPath: string,
+  offerId: string,
+  accept: boolean,
+  localPath?: string,
+  supersedeShareIds?: string[]
+) {
+  return invoke<CollabStateResponse>("collab_respond_share_offer", {
+    vaultPath,
+    offerId,
+    accept,
+    localPath: localPath ?? null,
+    supersedeShareIds: supersedeShareIds?.length ? supersedeShareIds : null,
+  });
+}
+
+export async function collabRemoveTrustedDevice(
+  vaultPath: string,
+  peerNodeId: string
+) {
+  return invoke<CollabStateResponse>("collab_remove_trusted_device", {
+    vaultPath,
+    peerNodeId,
+  });
 }

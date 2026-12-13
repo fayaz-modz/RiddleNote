@@ -3,7 +3,11 @@ import { Transaction } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
 import katex from "katex";
 import { readVaultBinaryDataUrl } from "$lib/api/vault";
-import { resolveDomVaultAssets } from "$lib/markdown/htmlUtils";
+import {
+  findInlineHtmlSpans,
+  resolveDomVaultAssets,
+  sanitizeHtmlForNoJs,
+} from "$lib/markdown/htmlUtils";
 import { openImageLightbox } from "./imageLightbox.svelte";
 import {
   setPendingTableContextMenu,
@@ -58,13 +62,16 @@ function findUnescapedPipes(line: string): number[] {
 }
 
 function splitRowWithSpans(line: string, lineOffset: number): CellSpan[] {
-  const pipes = findUnescapedPipes(line);
+  const quoteMatch = line.match(/^\s*(?:>\s*)+/);
+  const quoteLen = quoteMatch ? quoteMatch[0].length : 0;
+  const pipes = findUnescapedPipes(line).filter((idx) => idx >= quoteLen);
   if (pipes.length === 0) {
-    const lead = line.match(/^[ \t]*/)?.[0].length ?? 0;
-    const trail = line.match(/[ \t]*$/)?.[0].length ?? 0;
-    const empty = lead + trail >= line.length;
-    const contentFrom = empty ? 0 : lead;
-    const contentTo = empty ? 0 : line.length - trail;
+    const body = line.slice(quoteLen);
+    const lead = body.match(/^[ \t]*/)?.[0].length ?? 0;
+    const trail = body.match(/[ \t]*$/)?.[0].length ?? 0;
+    const empty = lead + trail >= body.length;
+    const contentFrom = empty ? quoteLen : quoteLen + lead;
+    const contentTo = empty ? quoteLen : line.length - trail;
     const mdText = line.slice(contentFrom, contentTo);
     return [
       {
@@ -72,7 +79,7 @@ function splitRowWithSpans(line: string, lineOffset: number): CellSpan[] {
         mdText,
         from: lineOffset + contentFrom,
         to: lineOffset + contentTo,
-        rawFrom: lineOffset,
+        rawFrom: lineOffset + quoteLen,
         rawTo: lineOffset + line.length,
         needsPadLeft: empty,
         needsPadRight: empty,
@@ -80,7 +87,8 @@ function splitRowWithSpans(line: string, lineOffset: number): CellSpan[] {
     ];
   }
 
-  const trimmedStart = line.length - line.trimStart().length;
+  const afterQuote = line.slice(quoteLen);
+  const trimmedStart = quoteLen + (afterQuote.length - afterQuote.trimStart().length);
   const trimmedEnd = line.trimEnd().length;
   const hasLeadingPipe = pipes[0] === trimmedStart;
   const hasTrailingPipe =
@@ -88,7 +96,7 @@ function splitRowWithSpans(line: string, lineOffset: number): CellSpan[] {
     pipes[pipes.length - 1] === trimmedEnd - 1;
 
   const rawBounds: Array<[number, number]> = [];
-  if (!hasLeadingPipe) rawBounds.push([0, pipes[0]]);
+  if (!hasLeadingPipe) rawBounds.push([quoteLen, pipes[0]]);
   for (let i = 0; i < pipes.length - 1; i += 1) {
     rawBounds.push([pipes[i] + 1, pipes[i + 1]]);
   }
@@ -257,13 +265,11 @@ function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
-/** Plain text with inline/block math and ![[attachments]] replaced. */
-function renderInlineContent(text: string): string {
-  if (/<\/?[a-zA-Z][^>]*>/.test(text)) return text;
+function renderPlainInlineTokens(text: string): string {
   let out = "";
   let last = 0;
   const tokenRe =
-    /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\])/g;
+    /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]|\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]|`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\*([^*\n]+)\*|\[([^\]\n]+)\]\(([^)\n]+)\))/g;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(text)) !== null) {
     out += escapeHtml(text.slice(last, match.index));
@@ -271,7 +277,15 @@ function renderInlineContent(text: string): string {
     if (raw.startsWith("![[")) {
       const src = (match[2] ?? "").trim();
       out += `<span class="cm-rn-table-embed" contenteditable="false" data-rn-embed="${escapeHtml(raw)}" data-rn-embed-src="${escapeHtml(src)}">${escapeHtml(src)}</span>`;
-    } else {
+    } else if (raw.startsWith("[[")) {
+      const target = (match[4] ?? "").trim();
+      const shortTarget =
+        target.includes("/") && !target.startsWith("#")
+          ? (target.split("/").pop() ?? target)
+          : target;
+      const label = escapeHtml((match[5] ?? "").trim() || shortTarget);
+      out += `<span class="rn-wikilink cm-rn-table-wikilink" contenteditable="false" data-rn-wikilink="${escapeHtml(target)}" data-rn-raw="${escapeHtml(raw)}">${label}</span>`;
+    } else if (raw.startsWith("$")) {
       const display = raw.startsWith("$$");
       const tex = display ? raw.slice(2, -2) : raw.slice(1, -1);
       try {
@@ -283,20 +297,62 @@ function renderInlineContent(text: string): string {
       } catch {
         out += escapeHtml(raw);
       }
+    } else if (raw.startsWith("`")) {
+      out += `<code data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[6] ?? "")}</code>`;
+    } else if (raw.startsWith("**")) {
+      out += `<strong data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[7] ?? "")}</strong>`;
+    } else if (raw.startsWith("~~")) {
+      out += `<del data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[8] ?? "")}</del>`;
+    } else if (raw.startsWith("*")) {
+      out += `<em data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[9] ?? "")}</em>`;
+    } else if (raw.startsWith("[")) {
+      const linkText = escapeHtml(match[10] ?? "");
+      const href = escapeHtml(match[11] ?? "");
+      out += `<a href="${href}" data-rn-raw="${escapeHtml(raw)}">${linkText}</a>`;
     }
     last = match.index + raw.length;
   }
   out += escapeHtml(text.slice(last));
+  return out;
+}
+
+/** Plain text with inline/block math, embeds, wikilinks, inline formatting, and inline HTML replaced. */
+function renderInlineContent(text: string): string {
+  const htmlSpans = findInlineHtmlSpans(text, []);
+  if (htmlSpans.length === 0) {
+    return stripCellNewlines(renderPlainInlineTokens(text));
+  }
+  let out = "";
+  let cursor = 0;
+  for (const span of htmlSpans) {
+    if (span.from > cursor) {
+      out += renderPlainInlineTokens(text.slice(cursor, span.from));
+    }
+    const rawHtml = text.slice(span.from, span.to);
+    const safeHtml = sanitizeHtmlForNoJs(rawHtml).html;
+    out += `<span class="cm-rn-table-inline-html" contenteditable="false" data-rn-raw="${escapeHtml(rawHtml)}">${safeHtml}</span>`;
+    cursor = span.to;
+  }
+  if (cursor < text.length) {
+    out += renderPlainInlineTokens(text.slice(cursor));
+  }
   return stripCellNewlines(out);
+}
+
+function atomicRawText(node: Node): string | null {
+  if (!(node instanceof HTMLElement)) return null;
+  if (node.dataset.rnRaw) return node.dataset.rnRaw;
+  if (node.dataset.rnMath) return node.dataset.rnMath;
+  if (node.dataset.rnEmbed) return node.dataset.rnEmbed;
+  return null;
 }
 
 function serializeCell(cell: HTMLElement): string {
   let out = "";
   for (const node of cell.childNodes) {
-    if (node instanceof HTMLElement && node.dataset.rnMath) {
-      out += node.dataset.rnMath;
-    } else if (node instanceof HTMLElement && node.dataset.rnEmbed) {
-      out += node.dataset.rnEmbed;
+    const raw = atomicRawText(node);
+    if (raw !== null) {
+      out += raw;
     } else {
       out += node.textContent ?? "";
     }
@@ -305,11 +361,9 @@ function serializeCell(cell: HTMLElement): string {
 }
 
 function nodeSerializedLength(node: Node): number {
-  if (node instanceof HTMLElement && node.dataset.rnMath) {
-    return node.dataset.rnMath.length;
-  }
-  if (node instanceof HTMLElement && node.dataset.rnEmbed) {
-    return node.dataset.rnEmbed.length;
+  const raw = atomicRawText(node);
+  if (raw !== null) {
+    return raw.length;
   }
   return node.textContent?.length ?? 0;
 }
@@ -331,11 +385,12 @@ function domPointToCellOffset(
   let acc = 0;
   const walk = (parent: Node): number | null => {
     for (const child of parent.childNodes) {
-      if (child instanceof HTMLElement && child.dataset.rnMath) {
+      const raw = atomicRawText(child);
+      if (raw !== null) {
         if (child === targetNode || child.contains(targetNode)) {
-          return targetOffset === 0 ? acc : acc + child.dataset.rnMath.length;
+          return targetOffset === 0 ? acc : acc + raw.length;
         }
-        acc += child.dataset.rnMath.length;
+        acc += raw.length;
         continue;
       }
       if (child === targetNode) {
@@ -379,8 +434,8 @@ function getCellSelectionOffsets(
 function expandMathAtOffset(cell: HTMLElement, offset: number) {
   let acc = 0;
   for (const child of [...cell.childNodes]) {
-    if (child instanceof HTMLElement && child.dataset.rnMath) {
-      const raw = child.dataset.rnMath;
+    const raw = atomicRawText(child);
+    if (raw !== null) {
       if (offset > acc && offset < acc + raw.length) {
         child.replaceWith(document.createTextNode(raw));
       }
@@ -400,8 +455,9 @@ function cellOffsetToDomPoint(
   const children = cell.childNodes;
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i];
-    if (child instanceof HTMLElement && child.dataset.rnMath) {
-      const len = child.dataset.rnMath.length;
+    const raw = atomicRawText(child);
+    if (raw !== null) {
+      const len = raw.length;
       if (clamped <= acc) return { node: cell, offset: i };
       if (clamped <= acc + len) return { node: cell, offset: i + 1 };
       acc += len;
@@ -568,7 +624,8 @@ export class TableWidget extends WidgetType {
     readonly externalSelect = "",
     readonly vaultPath = "",
     readonly onPasteImage?: (file: File) => Promise<string | null>,
-    readonly relPath = ""
+    readonly relPath = "",
+    readonly quotePrefix = ""
   ) {
     super();
   }
@@ -580,12 +637,15 @@ export class TableWidget extends WidgetType {
       other.readOnly === this.readOnly &&
       other.externalSelect === this.externalSelect &&
       other.vaultPath === this.vaultPath &&
-      other.relPath === this.relPath
+      other.relPath === this.relPath &&
+      other.quotePrefix === this.quotePrefix
     );
   }
 
   updateDOM(dom: HTMLElement, view: EditorView, prev: this): boolean {
-    if (this.readOnly !== prev.readOnly) return false;
+    if (this.readOnly !== prev.readOnly || this.quotePrefix !== prev.quotePrefix) {
+      return false;
+    }
     const controller = controllers.get(dom);
     if (!controller) return false;
     controller.syncFromWidget(this, view);
@@ -594,6 +654,40 @@ export class TableWidget extends WidgetType {
 
   destroy(dom: HTMLElement): void {
     controllers.get(dom)?.destroy();
+  }
+
+  coordsAt(dom: HTMLElement): { left: number; right: number; top: number; bottom: number } | null {
+    const activeCell =
+      dom.querySelector<HTMLElement>(".cm-rn-table-cell.is-editing") ??
+      (document.activeElement instanceof HTMLElement && dom.contains(document.activeElement)
+        ? document.activeElement.closest<HTMLElement>(".cm-rn-table-cell")
+        : null);
+    if (!activeCell) return null;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && activeCell.contains(sel.focusNode)) {
+      const range = sel.getRangeAt(0).cloneRange();
+      range.collapse(true);
+      const rects = range.getClientRects();
+      const rect = rects[0] ?? range.getBoundingClientRect();
+      if (rect && rect.height > 0) {
+        return {
+          left: rect.left,
+          right: rect.right || rect.left + 1,
+          top: rect.top,
+          bottom: rect.bottom,
+        };
+      }
+    }
+    const cellRect = activeCell.getBoundingClientRect();
+    if (cellRect.height > 0) {
+      return {
+        left: cellRect.left + 6,
+        right: cellRect.left + 7,
+        top: cellRect.top + 4,
+        bottom: cellRect.bottom - 4,
+      };
+    }
+    return null;
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -762,6 +856,7 @@ export class TableWidget extends WidgetType {
       syncRangeSelectionToCM();
     };
 
+    const quotePrefix = this.quotePrefix;
     const dispatchWholeTable = (
       nextModel: TableModel,
       options?: {
@@ -771,7 +866,8 @@ export class TableWidget extends WidgetType {
       }
     ) => {
       model = nextModel;
-      const next = serializeTable(model);
+      const rawNext = serializeTable(model);
+      const next = quotePrefix ? rawNext.replace(/^/gm, quotePrefix) : rawNext;
       const range = tableRange();
       const spans = parseRowSpans(next, range.from);
       let selection: { anchor: number; head?: number } | undefined;
@@ -1070,6 +1166,25 @@ export class TableWidget extends WidgetType {
 
     let activeDragCleanup: (() => void) | null = null;
 
+    const getScrollEdgeSpeed = (
+      pos: number,
+      minEdge: number,
+      maxEdge: number,
+      zone = 52,
+      maxSpeed = 18
+    ): number => {
+      if (maxEdge <= minEdge) return 0;
+      if (pos < minEdge + zone) {
+        const t = Math.min(1, Math.max(0, (minEdge + zone - pos) / zone));
+        return -Math.max(1.5, t * t * maxSpeed);
+      }
+      if (pos > maxEdge - zone) {
+        const t = Math.min(1, Math.max(0, (pos - (maxEdge - zone)) / zone));
+        return Math.max(1.5, t * t * maxSpeed);
+      }
+      return 0;
+    };
+
     const startColumnDrag = (event: PointerEvent, from: number) => {
       if (this.readOnly) return;
       event.preventDefault();
@@ -1080,9 +1195,19 @@ export class TableWidget extends WidgetType {
         ...table.querySelectorAll<HTMLTableCellElement>('tr[data-row="0"] td'),
       ];
       if (!firstRowCells[from]) return;
-      const colRects = firstRowCells.map((el) => el.getBoundingClientRect());
-      const draggedWidth = colRects[from].width;
+      const initialWrapRect = tableWrap.getBoundingClientRect();
+      const colBounds = firstRowCells.map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          left: r.left - initialWrapRect.left,
+          right: r.right - initialWrapRect.left,
+          width: r.width,
+        };
+      });
+      const draggedWidth = colBounds[from].width;
       const startX = event.clientX;
+      const startScrollLeft = scroll.scrollLeft;
+      let lastClientX = event.clientX;
       let target = from;
 
       const allRows = [...table.querySelectorAll<HTMLTableRowElement>("tr")];
@@ -1105,13 +1230,15 @@ export class TableWidget extends WidgetType {
       const indicator = document.createElement("div");
       indicator.className = "cm-rn-table-drop-indicator is-col";
       tableWrap.appendChild(indicator);
-      const wrapRect = tableWrap.getBoundingClientRect();
 
       const updateVisuals = (clientX: number) => {
-        const deltaX = clientX - startX;
-        target = colRects.length - 1;
-        for (let i = 0; i < colRects.length; i += 1) {
-          if (clientX < colRects[i].left + colRects[i].width / 2) {
+        const curWrapRect = tableWrap.getBoundingClientRect();
+        const pointerInWrapX = clientX - curWrapRect.left;
+        const deltaX =
+          clientX - startX + (scroll.scrollLeft - startScrollLeft);
+        target = colBounds.length - 1;
+        for (let i = 0; i < colBounds.length; i += 1) {
+          if (pointerInWrapX < colBounds[i].left + colBounds[i].width / 2) {
             target = i;
             break;
           }
@@ -1130,15 +1257,45 @@ export class TableWidget extends WidgetType {
           }
         }
         const edgeX =
-          target > from
-            ? colRects[target].right - wrapRect.left
-            : colRects[target].left - wrapRect.left;
+          target > from ? colBounds[target].right : colBounds[target].left;
         indicator.style.left = `${edgeX}px`;
       };
 
       updateVisuals(startX);
 
+      let rafId: number | null = null;
+      const tickScroll = () => {
+        rafId = null;
+        const scrollRect = scroll.getBoundingClientRect();
+        const leftBound = Math.max(scrollRect.left, 0);
+        const rightBound = Math.min(scrollRect.right, window.innerWidth);
+        const vx = getScrollEdgeSpeed(lastClientX, leftBound, rightBound);
+        if (vx !== 0) {
+          const maxScrollLeft = Math.max(
+            0,
+            scroll.scrollWidth - scroll.clientWidth
+          );
+          const nextLeft = Math.max(
+            0,
+            Math.min(maxScrollLeft, scroll.scrollLeft + vx)
+          );
+          if (Math.abs(nextLeft - scroll.scrollLeft) >= 0.5) {
+            scroll.scrollLeft = nextLeft;
+            updateVisuals(lastClientX);
+          }
+          rafId = requestAnimationFrame(tickScroll);
+        }
+      };
+
+      const ensureScrollLoop = () => {
+        if (rafId === null) rafId = requestAnimationFrame(tickScroll);
+      };
+
       const cleanup = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onCancel);
@@ -1155,7 +1312,9 @@ export class TableWidget extends WidgetType {
       };
 
       const onMove = (move: PointerEvent) => {
+        lastClientX = move.clientX;
         updateVisuals(move.clientX);
+        ensureScrollLoop();
       };
       const onUp = () => {
         const finalTarget = target;
@@ -1180,9 +1339,20 @@ export class TableWidget extends WidgetType {
 
       const rowEls = [...table.querySelectorAll<HTMLTableRowElement>("tr")];
       if (!rowEls[from]) return;
-      const rowRects = rowEls.map((el) => el.getBoundingClientRect());
-      const draggedHeight = rowRects[from].height;
+      const initialWrapRect = tableWrap.getBoundingClientRect();
+      const rowBounds = rowEls.map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          top: r.top - initialWrapRect.top,
+          bottom: r.bottom - initialWrapRect.top,
+          height: r.height,
+        };
+      });
+      const draggedHeight = rowBounds[from].height;
       const startY = event.clientY;
+      const scrollShell = wrap.closest<HTMLElement>(".rn-editor-scroll-shell");
+      const startScrollTop = scrollShell ? scrollShell.scrollTop : 0;
+      let lastClientY = event.clientY;
       let target = from;
 
       const cellsByRow: HTMLTableCellElement[][] = rowEls.map((tr) => [
@@ -1200,13 +1370,15 @@ export class TableWidget extends WidgetType {
       const indicator = document.createElement("div");
       indicator.className = "cm-rn-table-drop-indicator is-row";
       tableWrap.appendChild(indicator);
-      const wrapRect = tableWrap.getBoundingClientRect();
 
       const updateVisuals = (clientY: number) => {
-        const deltaY = clientY - startY;
-        target = rowRects.length - 1;
-        for (let i = 0; i < rowRects.length; i += 1) {
-          if (clientY < rowRects[i].top + rowRects[i].height / 2) {
+        const curWrapRect = tableWrap.getBoundingClientRect();
+        const pointerInWrapY = clientY - curWrapRect.top;
+        const curScrollTop = scrollShell ? scrollShell.scrollTop : 0;
+        const deltaY = clientY - startY + (curScrollTop - startScrollTop);
+        target = rowBounds.length - 1;
+        for (let i = 0; i < rowBounds.length; i += 1) {
+          if (pointerInWrapY < rowBounds[i].top + rowBounds[i].height / 2) {
             target = i;
             break;
           }
@@ -1225,15 +1397,54 @@ export class TableWidget extends WidgetType {
           }
         }
         const edgeY =
-          target > from
-            ? rowRects[target].bottom - wrapRect.top
-            : rowRects[target].top - wrapRect.top;
+          target > from ? rowBounds[target].bottom : rowBounds[target].top;
         indicator.style.top = `${edgeY}px`;
       };
 
       updateVisuals(startY);
 
+      let rafId: number | null = null;
+      const tickScroll = () => {
+        rafId = null;
+        if (!scrollShell) return;
+        const vv = window.visualViewport;
+        const vvTop = vv ? vv.offsetTop : 0;
+        const hasRibbon = Boolean(
+          document.querySelector('#rn-editor-surface[data-rn-format-ribbon="true"]')
+        );
+        const vvBottom =
+          (vv ? vv.offsetTop + vv.height : window.innerHeight) -
+          (hasRibbon ? 48 : 0);
+        const shellRect = scrollShell.getBoundingClientRect();
+        const topBound = Math.max(shellRect.top, vvTop);
+        const bottomBound = Math.min(shellRect.bottom, vvBottom);
+        const vy = getScrollEdgeSpeed(lastClientY, topBound, bottomBound);
+        if (vy !== 0) {
+          const curWrapRect = tableWrap.getBoundingClientRect();
+          const maxDown = Math.max(0, curWrapRect.bottom - bottomBound + 12);
+          const maxUp = Math.max(0, topBound - curWrapRect.top + 12);
+          const stepY = vy > 0 ? Math.min(vy, maxDown) : Math.max(vy, -maxUp);
+          if (Math.abs(stepY) >= 0.5) {
+            scrollShell.dataset.rnProgrammaticScroll = "1";
+            scrollShell.scrollTop = Math.max(0, scrollShell.scrollTop + stepY);
+            requestAnimationFrame(() => {
+              if (scrollShell) delete scrollShell.dataset.rnProgrammaticScroll;
+            });
+            updateVisuals(lastClientY);
+          }
+          rafId = requestAnimationFrame(tickScroll);
+        }
+      };
+
+      const ensureScrollLoop = () => {
+        if (rafId === null) rafId = requestAnimationFrame(tickScroll);
+      };
+
       const cleanup = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onCancel);
@@ -1250,7 +1461,9 @@ export class TableWidget extends WidgetType {
       };
 
       const onMove = (move: PointerEvent) => {
+        lastClientY = move.clientY;
         updateVisuals(move.clientY);
+        ensureScrollLoop();
       };
       const onUp = () => {
         const finalTarget = target;
@@ -1914,13 +2127,16 @@ export class TableWidget extends WidgetType {
         return;
       }
 
-      clearRangeSelection();
-      anchorCell = { row, col };
+      const isTouch = event.pointerType === "touch";
+      if (!isTouch) {
+        clearRangeSelection();
+        anchorCell = { row, col };
 
-      // If clicked directly on <td> padding outside the contenteditable div, focus cell at end.
-      if (targetEl === td) {
-        event.preventDefault();
-        focusCell(row, col, "end");
+        // If clicked directly on <td> padding outside the contenteditable div, focus cell at end.
+        if (targetEl === td) {
+          event.preventDefault();
+          focusCell(row, col, "end");
+        }
       }
 
       cellDragCleanup?.();
@@ -1930,18 +2146,34 @@ export class TableWidget extends WidgetType {
       let lastEndRow = startRow;
       let lastEndCol = startCol;
       const startCell = cellMap.get(`${startRow}:${startCol}`) ?? null;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let touchDragArmed = !isTouch;
+      let touchCancelled = false;
+      let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearLongPress = () => {
+        if (longPressTimer) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+      };
 
       const onSelectStart = (selEvent: Event) => {
         if (multiCellDragging) selEvent.preventDefault();
       };
 
-      const onMove = (move: MouseEvent) => {
-        const hovered = cellAtPoint(move.clientX, move.clientY);
+      const updateMultiDragAt = (
+        clientX: number,
+        clientY: number,
+        preventEvent?: Event
+      ) => {
+        const hovered = cellAtPoint(clientX, clientY);
         if (!hovered) return;
         if (!multiCellDragging) {
           if (hovered.row === startRow && hovered.col === startCol) return;
           multiCellDragging = true;
-          move.preventDefault();
+          if (preventEvent?.cancelable) preventEvent.preventDefault();
           tableWrap.classList.add("is-multi-cell-selecting");
           tableWrap.focus({ preventScroll: true });
           window.getSelection()?.removeAllRanges();
@@ -1952,7 +2184,7 @@ export class TableWidget extends WidgetType {
             if (multiCellDragging) window.getSelection()?.removeAllRanges();
           });
         } else {
-          move.preventDefault();
+          if (preventEvent?.cancelable) preventEvent.preventDefault();
           if (hovered.row === lastEndRow && hovered.col === lastEndCol) {
             return;
           }
@@ -1967,12 +2199,37 @@ export class TableWidget extends WidgetType {
         });
       };
 
+      const onMove = (move: MouseEvent) => {
+        if (isTouch) {
+          if (!touchDragArmed) {
+            if (Math.hypot(move.clientX - startX, move.clientY - startY) > 8) {
+              touchCancelled = true;
+              cleanup();
+            }
+            return;
+          }
+          return;
+        }
+        updateMultiDragAt(move.clientX, move.clientY, move);
+      };
+
+      const onTouchMove = (touchEv: TouchEvent) => {
+        if (!touchDragArmed || touchCancelled) return;
+        if (touchEv.touches.length !== 1) return;
+        const touch = touchEv.touches[0];
+        updateMultiDragAt(touch.clientX, touch.clientY, touchEv);
+      };
+
       const cleanup = () => {
+        clearLongPress();
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("touchmove", onTouchMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("touchend", onUp);
         window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("touchcancel", onUp);
         document.removeEventListener("selectstart", onSelectStart, true);
         tableWrap.classList.remove("is-multi-cell-selecting");
         if (startCell) {
@@ -1982,17 +2239,35 @@ export class TableWidget extends WidgetType {
       };
       const onUp = () => {
         const wasMulti = multiCellDragging;
+        const wasTouchScroll = isTouch && touchCancelled;
         cleanup();
         if (wasMulti) {
           window.getSelection()?.removeAllRanges();
           tableWrap.focus({ preventScroll: true });
+        } else if (isTouch && !wasTouchScroll) {
+          clearRangeSelection();
+          anchorCell = { row, col };
+          if (targetEl === td) {
+            focusCell(row, col, "end");
+          }
         }
       };
 
       cellDragCleanup = cleanup;
       document.addEventListener("selectstart", onSelectStart, true);
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("mousemove", onMove);
+      if (!isTouch) {
+        window.addEventListener("mousemove", onMove);
+      } else {
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          if (touchCancelled) return;
+          touchDragArmed = true;
+          window.addEventListener("touchmove", onTouchMove, { passive: false });
+          window.addEventListener("touchend", onUp);
+          window.addEventListener("touchcancel", onUp);
+        }, 450);
+      }
       window.addEventListener("pointerup", onUp);
       window.addEventListener("mouseup", onUp);
       window.addEventListener("pointercancel", onUp);
@@ -2019,11 +2294,27 @@ export class TableWidget extends WidgetType {
     });
 
     table.addEventListener("input", (event) => {
-      if (this.readOnly || isComposing) return;
+      if (this.readOnly) return;
+      const input = event as InputEvent;
+      if (!input.isComposing) isComposing = false;
+      if (isComposing) return;
       const info = rowColOf(event.target);
       if (!info) return;
-      const input = event as InputEvent;
       syncCellEditToCM(info.cell, info.row, info.col, input.inputType);
+      const offsets = getCellSelectionOffsets(info.cell);
+      const raw = serializeCell(info.cell);
+      if (
+        offsets &&
+        offsets.anchor === offsets.head &&
+        offsets.head > 0 &&
+        /\s$/.test(raw.slice(0, offsets.head)) &&
+        /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|!\[\[[^\]\n]+\]\]|\[\[[^\]\n]+\]\])\s$/.test(
+          raw.slice(0, offsets.head)
+        )
+      ) {
+        renderCell(info.cell, info.row, info.col);
+        setCellSelectionOffsets(info.cell, offsets.head, offsets.head);
+      }
     });
 
     table.addEventListener("focusin", (event) => {
@@ -2075,7 +2366,9 @@ export class TableWidget extends WidgetType {
       const nextInside =
         event.relatedTarget instanceof Element &&
         (tableWrap.contains(event.relatedTarget) ||
-          Boolean(event.relatedTarget.closest(".rn-context-menu")));
+          Boolean(
+            event.relatedTarget.closest(".rn-context-menu, .rn-mobile-ctx-pill, .rn-prop-sheet")
+          ));
       if (!nextInside) {
         setTableEdit(null);
         clearRangeSelection();
@@ -2087,7 +2380,7 @@ export class TableWidget extends WidgetType {
       if (
         next instanceof Element &&
         (tableWrap.contains(next) ||
-          Boolean(next.closest(".rn-context-menu")))
+          Boolean(next.closest(".rn-context-menu, .rn-mobile-ctx-pill, .rn-prop-sheet")))
       ) {
         return;
       }
@@ -2179,6 +2472,13 @@ export class TableWidget extends WidgetType {
       true
     );
 
+    let textReturnAnchor: {
+      row: number;
+      col: number;
+      anchorOffset: number;
+      headOffset: number;
+    } | null = null;
+
     tableWrap.addEventListener("keydown", (event) => {
       const mod = event.ctrlKey || event.metaKey;
       const keyLower = event.key.toLowerCase();
@@ -2256,20 +2556,46 @@ export class TableWidget extends WidgetType {
           const dc =
             event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
           if (event.shiftKey) {
+            const nextEndRow = Math.max(
+              0,
+              Math.min(model.rows.length - 1, selectedRange.endRow + dr)
+            );
+            const nextEndCol = Math.max(
+              0,
+              Math.min(count - 1, selectedRange.endCol + dc)
+            );
+            if (
+              textReturnAnchor &&
+              nextEndRow === textReturnAnchor.row &&
+              nextEndCol === textReturnAnchor.col &&
+              selectedRange.startRow === textReturnAnchor.row &&
+              selectedRange.startCol === textReturnAnchor.col
+            ) {
+              const ret = textReturnAnchor;
+              textReturnAnchor = null;
+              clearRangeSelection();
+              const cell = cellMap.get(`${ret.row}:${ret.col}`);
+              if (cell) {
+                if (!cell.dataset.rnRaw) {
+                  cell.dataset.rnRaw = "1";
+                  const raw = cellValue(ret.row, ret.col);
+                  if (cell.querySelector("*")) cell.textContent = raw;
+                }
+                cell.focus({ preventScroll: true });
+                setCellSelectionOffsets(cell, ret.anchorOffset, ret.headOffset);
+                syncCellCaretToCM(cell, ret.row, ret.col);
+              }
+              return;
+            }
             setRangeSelection({
               startRow: selectedRange.startRow,
               startCol: selectedRange.startCol,
-              endRow: Math.max(
-                0,
-                Math.min(model.rows.length - 1, selectedRange.endRow + dr)
-              ),
-              endCol: Math.max(
-                0,
-                Math.min(count - 1, selectedRange.endCol + dc)
-              ),
+              endRow: nextEndRow,
+              endCol: nextEndCol,
             });
             return;
           }
+          textReturnAnchor = null;
           const nr = selectedRange.startRow + dr;
           const nc = selectedRange.startCol + dc;
           if (nr < 0) {
@@ -2319,6 +2645,56 @@ export class TableWidget extends WidgetType {
         renderCell(info.cell, info.row, info.col);
         (event.target as HTMLElement).blur();
         view.focus();
+      } else if (
+        event.shiftKey &&
+        (event.key === "ArrowUp" ||
+          event.key === "ArrowDown" ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight")
+      ) {
+        const offsets = getCellSelectionOffsets(info.cell);
+        const len = serializeCell(info.cell).length;
+        const count = columnCount(model);
+        let dr = 0;
+        let dc = 0;
+        let atEdge = false;
+        if (event.key === "ArrowUp") {
+          dr = -1;
+          atEdge = isCaretOnEdgeLine(info.cell, "first");
+        } else if (event.key === "ArrowDown") {
+          dr = 1;
+          atEdge = isCaretOnEdgeLine(info.cell, "last");
+        } else if (event.key === "ArrowLeft") {
+          dc = -1;
+          atEdge = Boolean(offsets && offsets.head === 0);
+        } else if (event.key === "ArrowRight") {
+          dc = 1;
+          atEdge = Boolean(offsets && offsets.head === len);
+        }
+        const nextRow = info.row + dr;
+        const nextCol = info.col + dc;
+        if (
+          atEdge &&
+          nextRow >= 0 &&
+          nextRow < model.rows.length &&
+          nextCol >= 0 &&
+          nextCol < count
+        ) {
+          event.preventDefault();
+          textReturnAnchor = {
+            row: info.row,
+            col: info.col,
+            anchorOffset: offsets?.anchor ?? 0,
+            headOffset: offsets?.head ?? 0,
+          };
+          window.getSelection()?.removeAllRanges();
+          setRangeSelection({
+            startRow: info.row,
+            startCol: info.col,
+            endRow: nextRow,
+            endCol: nextCol,
+          });
+        }
       } else if (event.key === "ArrowUp" && !event.shiftKey) {
         if (isCaretOnEdgeLine(info.cell, "first")) {
           event.preventDefault();
@@ -2446,7 +2822,7 @@ export class TableWidget extends WidgetType {
           td.appendChild(makeCell(rowIndex, index));
           tdMap.set(`${rowIndex}:${index}`, td);
 
-          if (rowIndex === 0) {
+          if (!readOnly && rowIndex === 0) {
             const grip = document.createElement("span");
             grip.className = "cm-rn-table-grip";
             grip.setAttribute("aria-hidden", "true");
@@ -2494,7 +2870,7 @@ export class TableWidget extends WidgetType {
             td.appendChild(colHandle);
           }
 
-          if (index === 0) {
+          if (!readOnly && index === 0) {
             const rowHandle = document.createElement("span");
             rowHandle.className = "cm-rn-table-row-handle";
             rowHandle.setAttribute("aria-hidden", "true");
@@ -2511,37 +2887,39 @@ export class TableWidget extends WidgetType {
       });
       table.appendChild(tbody);
 
-      const addColumnButton = document.createElement("button");
-      addColumnButton.type = "button";
-      addColumnButton.className = "cm-rn-table-add cm-rn-table-add-col";
-      addColumnButton.title = "Add column";
-      addColumnButton.setAttribute("aria-label", "Add column");
-      addColumnButton.textContent = "+";
-      addColumnButton.addEventListener("mousedown", (event) =>
-        event.preventDefault()
-      );
-      addColumnButton.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        addColumn(columnCount(model));
-      });
-      tableWrap.appendChild(addColumnButton);
+      if (!readOnly) {
+        const addColumnButton = document.createElement("button");
+        addColumnButton.type = "button";
+        addColumnButton.className = "cm-rn-table-add cm-rn-table-add-col";
+        addColumnButton.title = "Add column";
+        addColumnButton.setAttribute("aria-label", "Add column");
+        addColumnButton.textContent = "+";
+        addColumnButton.addEventListener("mousedown", (event) =>
+          event.preventDefault()
+        );
+        addColumnButton.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          addColumn(columnCount(model));
+        });
+        tableWrap.appendChild(addColumnButton);
 
-      const addRowButton = document.createElement("button");
-      addRowButton.type = "button";
-      addRowButton.className = "cm-rn-table-add cm-rn-table-add-row";
-      addRowButton.title = "Add row";
-      addRowButton.setAttribute("aria-label", "Add row");
-      addRowButton.textContent = "+";
-      addRowButton.addEventListener("mousedown", (event) =>
-        event.preventDefault()
-      );
-      addRowButton.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        addRow(model.rows.length);
-      });
-      tableWrap.appendChild(addRowButton);
+        const addRowButton = document.createElement("button");
+        addRowButton.type = "button";
+        addRowButton.className = "cm-rn-table-add cm-rn-table-add-row";
+        addRowButton.title = "Add row";
+        addRowButton.setAttribute("aria-label", "Add row");
+        addRowButton.textContent = "+";
+        addRowButton.addEventListener("mousedown", (event) =>
+          event.preventDefault()
+        );
+        addRowButton.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          addRow(model.rows.length);
+        });
+        tableWrap.appendChild(addRowButton);
+      }
       applyRangeClasses();
       if (selectedRange) {
         requestAnimationFrame(() => {

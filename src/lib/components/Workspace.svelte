@@ -26,8 +26,14 @@
     ResizablePanel,
   } from "@ui-sdk/svelte/resizable";
   import {
+    SegmentedControl,
+    SegmentedControlIndicator,
+    SegmentedControlItem,
+  } from "@ui-sdk/svelte/segmented-control";
+  import {
     ArrowsClockwise,
     ArrowsLeftRight,
+    Bell,
     CalendarBlank,
     CaretDown,
     CaretRight,
@@ -54,16 +60,22 @@
     X,
   } from "phosphor-svelte";
   import { getCurrent as getDeepLinkUrls, onOpenUrl } from "@tauri-apps/plugin-deep-link";
+  import { collabSaveShare } from "$lib/api/collab";
+  import type { DirectShareOffer } from "$lib/types";
+  import { avatarDataUrl } from "$lib/collab/avatars";
   import {
     beginCollabScan,
     clearPresence,
     closeShareDialog,
     collabStore,
+    findOverlappingShares,
     findShareForPath,
+    getPeerDisplayName,
     onlinePeerCount,
     openShareDialog,
     refreshCollabState,
     respondCollabJoin,
+    respondShareOffer,
     setOpenCollabFile,
     shareLocalRoot,
     shareRelativePath,
@@ -74,12 +86,16 @@
   import { clampFixedMenu } from "$lib/utils/clampMenu";
   import {
     closeVault,
+    configureSyncOnboarding,
+    createVault,
     createVaultEntry,
     deleteVaultEntries,
     forgetVault,
+    getDefaultVaultParent,
     listVaultTree,
     moveVaultEntries,
     openVault,
+    pickDirectory,
     readVaultFile,
     readVaultSettings,
     renameVaultEntry,
@@ -112,6 +128,7 @@
   import DockNode from "./panels/DockNode.svelte";
   import SidebarView from "./panels/views/SidebarView.svelte";
   import SettingsModal from "./SettingsModal.svelte";
+  import { clearVaultFonts, loadVaultFonts } from "$lib/styles/vaultFonts";
   import type {
     AppConfig,
     EditorViewMode,
@@ -119,6 +136,7 @@
     MovedEntry,
     OpenTab,
     VaultEntry,
+    VaultFontEntry,
     VaultSettings,
   } from "$lib/types";
 
@@ -130,6 +148,8 @@
   let { config, onConfigChange }: Props = $props();
 
   let entries = $state<VaultEntry[]>([]);
+  let vaultFonts = $state<VaultFontEntry[]>([]);
+  let vaultFontFamilies = $state<string[]>([]);
   let expandedDirs = $state<Record<string, boolean>>({ attachments: true });
   let tabs = $state<OpenTab[]>([]);
   let activeNotePath = $state<string | null>(null);
@@ -208,6 +228,127 @@
   let navHistory = $state<string[]>([]);
   let navIndex = $state(-1);
   let navExpected: string | null = null;
+  let notificationsOpen = $state(false);
+  let notifBellEl = $state<HTMLButtonElement | null>(null);
+  let notifAnchor = $state<{ left: number; top: number }>({ left: 8, top: 44 });
+  let offerLocalPaths = $state<Record<string, string>>({});
+  const folderPickerAvailable =
+    typeof navigator === "undefined" ||
+    !/iPhone|iPad|iPod/i.test(navigator.userAgent);
+  let acceptOfferOpen = $state(false);
+  let acceptOfferTarget = $state<DirectShareOffer | null>(null);
+  let acceptOfferMode = $state<"new-vault" | "merge" | "subfolder">("new-vault");
+  let acceptVaultName = $state("");
+  let acceptParentDir = $state("");
+  let acceptDefaultParent = $state("");
+  let acceptSubfolder = $state("");
+  let acceptOfferBusy = $state(false);
+  let acceptOfferError = $state("");
+
+  let acceptOfferOverlaps = $derived.by(() => {
+    if (!acceptOfferTarget || acceptOfferMode === "new-vault") return [];
+    const localRoot = acceptOfferMode === "merge" ? "" : acceptSubfolder.trim();
+    return findOverlappingShares({
+      shareId: acceptOfferTarget.shareId,
+      scope: acceptOfferTarget.scope,
+      localRoot,
+      targetPath: acceptOfferTarget.targetPath,
+      peerNodeIds: [acceptOfferTarget.ownerNodeId],
+    });
+  });
+
+  async function openAcceptVaultModal(offer: DirectShareOffer) {
+    acceptOfferTarget = offer;
+    acceptOfferMode = "new-vault";
+    acceptVaultName = offer.shareName || "Shared Vault";
+    acceptParentDir = "";
+    acceptSubfolder = `Shared/${offer.shareName || "Vault"}`;
+    acceptOfferError = "";
+    acceptOfferBusy = false;
+    notificationsOpen = false;
+    acceptOfferOpen = true;
+    if (!acceptDefaultParent) {
+      try {
+        acceptDefaultParent = await getDefaultVaultParent();
+      } catch {
+        acceptDefaultParent = "";
+      }
+    }
+  }
+
+  async function pickAcceptParentDir() {
+    const picked = await pickDirectory("Choose Parent Folder for New Vault");
+    if (picked) acceptParentDir = picked;
+  }
+
+  async function confirmAcceptVaultModal() {
+    const offer = acceptOfferTarget;
+    if (!offer || acceptOfferBusy) return;
+    acceptOfferBusy = true;
+    acceptOfferError = "";
+    try {
+      if (acceptOfferMode === "new-vault") {
+        const vName = acceptVaultName.trim() || offer.shareName || "Shared Vault";
+        const nextCfg = await createVault(vName, acceptParentDir || null);
+        if (nextCfg.activeVaultPath) {
+          await collabSaveShare(nextCfg.activeVaultPath, {
+            id: offer.shareId,
+            name: offer.shareName,
+            scope: offer.scope,
+            targetPath: offer.targetPath,
+            topicId: offer.topicId,
+            ownerNodeId: offer.ownerNodeId,
+            ownerName: offer.ownerName,
+            shareMedia: offer.shareMedia,
+            peers: [
+              {
+                nodeId: offer.ownerNodeId,
+                name: offer.ownerName || "Owner",
+                role: "editor",
+                allowedPaths: [],
+              },
+            ],
+            localRoot: "",
+            createdAt: offer.createdAt,
+          });
+        }
+        await respondShareOffer(vaultPath, offer.id, false);
+        acceptOfferOpen = false;
+        acceptOfferTarget = null;
+        onConfigChange(nextCfg);
+        return;
+      }
+
+      const supersedeIds = acceptOfferOverlaps.map((o) => o.share.id);
+      if (acceptOfferMode === "merge") {
+        await respondShareOffer(vaultPath, offer.id, true, "", supersedeIds);
+      } else {
+        const sub = acceptSubfolder.trim();
+        if (!sub) {
+          acceptOfferError = "Enter a subfolder path inside the current vault.";
+          acceptOfferBusy = false;
+          return;
+        }
+        await respondShareOffer(vaultPath, offer.id, true, sub, supersedeIds);
+      }
+      acceptOfferOpen = false;
+      acceptOfferTarget = null;
+    } catch (e) {
+      acceptOfferError = e instanceof Error ? e.message : String(e);
+    } finally {
+      acceptOfferBusy = false;
+    }
+  }
+
+  let pendingShareOffers = $derived(
+    collabStore.incomingOffers.filter((o) => o.status === "pending")
+  );
+  let pendingPairRequests = $derived(
+    collabStore.pendingRequests.filter((r) => r.status === "pending")
+  );
+  let notificationCount = $derived(
+    pendingShareOffers.length + pendingPairRequests.length
+  );
 
   let pushedDepth = 0;
   let ignorePopCount = 0;
@@ -219,6 +360,7 @@
     if (vaultManagerOpen) depth += 1;
     if (paletteOpen) depth += 1;
     if (presetDialogOpen) depth += 1;
+    if (acceptOfferOpen) depth += 1;
     if (collabStore.dialogRequest) depth += 1;
     return depth;
   });
@@ -228,6 +370,10 @@
       leftDrawerOpen = false;
       rightDrawerOpen = false;
       vaultMenuOpen = false;
+      return true;
+    }
+    if (acceptOfferOpen) {
+      acceptOfferOpen = false;
       return true;
     }
     if (collabStore.dialogRequest) {
@@ -500,16 +646,16 @@
     const accent = parseHexRgb(s.accentColor);
     const isDark = resolvedScheme === "dark";
     const bg = isDark
-      ? mixRgb([20, 19, 17], accent, 0.12)
-      : mixRgb([250, 248, 245], accent, 0.1);
+      ? mixRgb([20, 19, 17], accent, 0.04)
+      : mixRgb([250, 248, 245], accent, 0.03);
     const fg = isDark
-      ? mixRgb([237, 233, 226], accent, 0.06)
-      : mixRgb([28, 25, 23], accent, 0.08);
+      ? mixRgb([237, 233, 226], accent, 0.03)
+      : mixRgb([28, 25, 23], accent, 0.04);
 
     root.style.setProperty("--rn-accent", s.accentColor);
     root.style.setProperty(
       "--rn-accent-soft",
-      `rgba(${accent[0]}, ${accent[1]}, ${accent[2]}, ${isDark ? 0.18 : 0.14})`
+      `rgba(${accent[0]}, ${accent[1]}, ${accent[2]}, ${isDark ? 0.16 : 0.12})`
     );
     root.style.setProperty("--ui-ring", s.accentColor);
     root.style.setProperty("--ui-ring-border", s.accentColor);
@@ -520,38 +666,38 @@
     root.style.setProperty(
       "--rn-surface-elevated",
       isDark
-        ? mixRgb([27, 25, 22], accent, 0.15)
-        : mixRgb([255, 255, 255], accent, 0.06)
+        ? mixRgb([27, 25, 22], accent, 0.05)
+        : mixRgb([255, 255, 255], accent, 0.02)
     );
     root.style.setProperty(
       "--rn-surface-sunken",
       isDark
-        ? mixRgb([15, 14, 13], accent, 0.1)
-        : mixRgb([241, 238, 232], accent, 0.16)
+        ? mixRgb([15, 14, 13], accent, 0.04)
+        : mixRgb([241, 238, 232], accent, 0.05)
     );
     root.style.setProperty(
       "--ui-muted",
       isDark
-        ? mixRgb([34, 31, 28], accent, 0.18)
-        : mixRgb([236, 232, 224], accent, 0.18)
+        ? mixRgb([34, 31, 28], accent, 0.06)
+        : mixRgb([236, 232, 224], accent, 0.06)
     );
     root.style.setProperty(
       "--ui-muted-foreground",
       isDark
-        ? mixRgb([156, 149, 139], accent, 0.16)
-        : mixRgb([107, 101, 94], accent, 0.18)
+        ? mixRgb([156, 149, 139], accent, 0.06)
+        : mixRgb([107, 101, 94], accent, 0.06)
     );
     root.style.setProperty(
       "--ui-border",
       isDark
-        ? mixRgb([46, 42, 37], accent, 0.22)
-        : mixRgb([222, 217, 208], accent, 0.24)
+        ? mixRgb([46, 42, 37], accent, 0.08)
+        : mixRgb([222, 217, 208], accent, 0.09)
     );
     root.style.setProperty(
       "--ui-input",
       isDark
-        ? mixRgb([58, 53, 47], accent, 0.24)
-        : mixRgb([210, 204, 194], accent, 0.26)
+        ? mixRgb([58, 53, 47], accent, 0.1)
+        : mixRgb([210, 204, 194], accent, 0.1)
     );
 
     root.style.setProperty("--rn-font-sans", s.fontFamily);
@@ -646,9 +792,52 @@
     let tracking = false;
     let consumed = false;
     let atTop = false;
+    let gestureAxis: "x" | "y" | null = null;
     let drawerSide: "left" | "right" | null = null;
     let drawerMode: "open" | "close" | null = null;
     let drawerStartOffset = 0;
+
+    const NON_SCROLL_TOUCH_SELECTOR = [
+      "input",
+      "select",
+      '[role="slider"]',
+      '[data-slot="slider"]',
+      '[data-slot="slider-control"]',
+      '[data-slot="switch"]',
+      '[data-slot="resizable-handle"]',
+      '[data-slot="dialog-content"]',
+      "canvas",
+      "video",
+      "audio",
+      "iframe",
+      ".rn-force-svg",
+      ".cm-rn-table-grip",
+      ".cm-rn-table-col-handle",
+      ".cm-rn-table-row-handle",
+      ".cm-rn-table-wrap.is-multi-cell-selecting",
+      "[data-rn-no-drawer-swipe]",
+    ].join(", ");
+
+    const ownsTouchInteraction = (
+      target: EventTarget | null,
+      boundary: Element | null
+    ): boolean => {
+      if (!(target instanceof Element)) return false;
+      if (target.closest(NON_SCROLL_TOUCH_SELECTOR)) return true;
+      let el: Element | null = target;
+      while (el && el !== boundary) {
+        const ta = getComputedStyle(el).touchAction;
+        if (
+          ta === "none" ||
+          ta === "pinch-zoom" ||
+          (ta.includes("pan-y") && !ta.includes("pan-x"))
+        ) {
+          return true;
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
 
     const scrollables = (target: EventTarget | null): HTMLElement[] => {
       const list: HTMLElement[] = [];
@@ -692,20 +881,14 @@
 
     const resetGesture = () => {
       tracking = false;
+      gestureAxis = null;
       drawerSide = null;
       drawerMode = null;
       drawerDrag = null;
     };
 
     const onStart = (event: TouchEvent) => {
-      if (event.touches.length !== 1) {
-        resetGesture();
-        return;
-      }
-      if (
-        event.target instanceof Element &&
-        event.target.closest('.rn-force-svg, [data-slot="dialog-content"]')
-      ) {
+      if (event.defaultPrevented || event.touches.length !== 1) {
         resetGesture();
         return;
       }
@@ -713,10 +896,15 @@
         event.target instanceof Element
           ? event.target.closest<HTMLElement>("[data-rn-drawer]")
           : null;
-      const inPaneBody =
-        event.target instanceof Element &&
-        event.target.closest(".rn-pane-body") !== null;
-      if (!drawerEl && !inPaneBody) {
+      const paneBodyEl =
+        event.target instanceof Element
+          ? event.target.closest<HTMLElement>(".rn-pane-body")
+          : null;
+      if (!drawerEl && !paneBodyEl) {
+        resetGesture();
+        return;
+      }
+      if (ownsTouchInteraction(event.target, drawerEl ?? paneBodyEl)) {
         resetGesture();
         return;
       }
@@ -725,6 +913,7 @@
       startY = lastY = touch.clientY;
       tracking = true;
       consumed = false;
+      gestureAxis = null;
       atTop = (document.scrollingElement?.scrollTop ?? 0) <= 0;
       quickMenuPull = 0;
 
@@ -740,31 +929,58 @@
 
     const onMove = (event: TouchEvent) => {
       if (!tracking || event.touches.length !== 1) return;
+      if (event.defaultPrevented) {
+        resetGesture();
+        return;
+      }
       const touch = event.touches[0];
       lastX = touch.clientX;
       lastY = touch.clientY;
       const dx = lastX - startX;
       const dy = lastY - startY;
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
 
-      const horizontal = Math.abs(dx) > Math.abs(dy) + 4;
-
-      if (!horizontal && drawerDrag) {
-        // The finger went vertical: let the content scroll and settle back.
-        drawerDrag = null;
-        drawerMode = null;
-        drawerSide = null;
+      if (!gestureAxis) {
+        gestureAxis = Math.abs(dx) > Math.abs(dy) * 1.35 ? "x" : "y";
       }
 
-      if (horizontal && drawerMode) {
+      if (gestureAxis === "y") {
+        if (drawerDrag) {
+          drawerDrag = null;
+          drawerMode = null;
+          drawerSide = null;
+        }
+        for (const el of scrollables(event.target)) {
+          if (canScroll(el, 0, dy)) {
+            consumed = true;
+            break;
+          }
+        }
+        if (
+          !consumed &&
+          atTop &&
+          dy > 0 &&
+          !(
+            event.target instanceof Element &&
+            event.target.closest("[data-rn-drawer]")
+          )
+        ) {
+          const snap = Math.min(200, Math.max(100, window.innerHeight * 0.2));
+          quickMenuPull = Math.min(dy, snap);
+        }
+        return;
+      }
+
+      if (drawerMode && !consumed) {
         if (!drawerSide && drawerMode === "open") {
           const side = dx > 0 ? "left" : "right";
           const open = side === "left" ? leftDrawerOpen : rightDrawerOpen;
           if (!open) drawerSide = side;
         }
-        if (drawerSide && !consumed) {
+        if (drawerSide) {
           if (innerCanScroll(event.target, dx)) {
             consumed = true;
+            drawerDrag = null;
             drawerSide = null;
             drawerMode = null;
           } else {
@@ -778,33 +994,12 @@
           }
         }
       }
-
-      for (const el of scrollables(event.target)) {
-        if (canScroll(el, dx, dy)) {
-          consumed = true;
-          break;
-        }
-      }
-
-      if (
-        !consumed &&
-        !drawerDrag &&
-        atTop &&
-        dy > 0 &&
-        Math.abs(dy) > Math.abs(dx) + 4 &&
-        !(
-          event.target instanceof Element &&
-          event.target.closest("[data-rn-drawer]")
-        )
-      ) {
-        const snap = Math.min(200, Math.max(100, window.innerHeight * 0.2));
-        quickMenuPull = Math.min(dy, snap);
-      }
     };
 
     const onEnd = () => {
       if (!tracking) return;
       tracking = false;
+      gestureAxis = null;
       if (drawerDrag && drawerSide) {
         const width = drawerWidth(drawerSide);
         const threshold = width * 0.4;
@@ -846,14 +1041,21 @@
       return;
     }
     const lastTops = new WeakMap<EventTarget, number>();
+    const accumDeltas = new WeakMap<EventTarget, number>();
     const onScroll = (event: Event) => {
       const el = event.target;
       if (!(el instanceof HTMLElement)) return;
       if (!el.matches(".rn-editor-scroll-shell, .rn-preview-pane, .rn-pane-body")) {
         return;
       }
+      if (el.dataset.rnProgrammaticScroll === "1") {
+        lastTops.set(el, el.scrollTop);
+        accumDeltas.set(el, 0);
+        return;
+      }
       if (el.scrollHeight <= el.clientHeight + 24) {
         mobileChromeHidden = false;
+        accumDeltas.set(el, 0);
         return;
       }
       const top = el.scrollTop;
@@ -861,11 +1063,25 @@
       lastTops.set(el, top);
       if (top <= 4) {
         mobileChromeHidden = false;
+        accumDeltas.set(el, 0);
         return;
       }
       const delta = top - last;
-      if (delta > 6) mobileChromeHidden = true;
-      else if (delta < -6) mobileChromeHidden = false;
+      if (delta === 0) return;
+      const prevAccum = accumDeltas.get(el) ?? 0;
+      const nextAccum =
+        prevAccum !== 0 && Math.sign(prevAccum) === Math.sign(delta)
+          ? prevAccum + delta
+          : delta;
+      if (nextAccum > 28) {
+        mobileChromeHidden = true;
+        accumDeltas.set(el, 0);
+      } else if (nextAccum < -28) {
+        mobileChromeHidden = false;
+        accumDeltas.set(el, 0);
+      } else {
+        accumDeltas.set(el, nextAccum);
+      }
     };
     document.addEventListener("scroll", onScroll, {
       capture: true,
@@ -912,6 +1128,9 @@
 
     unlistenVaultEvents = await listen<string[]>("vault-fs-changed", (event) => {
       const paths = event.payload ?? [];
+      if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
+        void refreshVaultFonts();
+      }
       if (
         paths.length > 0 &&
         paths.every((p) => p.includes("/.riddlenote/") || p.endsWith("/.riddlenote"))
@@ -921,6 +1140,8 @@
       scheduleTreeRefresh();
       scheduleTabReload();
     });
+
+    await refreshVaultFonts();
 
     try {
       if (vaultPath) {
@@ -934,7 +1155,11 @@
     }
 
     await refreshTree();
-    await refreshCollabState(vaultPath, config.sync.deviceName);
+    await refreshCollabState(
+      vaultPath,
+      config.sync.deviceName,
+      config.sync.avatarId
+    );
     const handleInviteUrls = (urls: string[]) => {
       for (const url of urls) {
         if (url.startsWith("riddlenote://invite") && vaultPath) {
@@ -944,6 +1169,21 @@
         }
       }
     };
+    if (
+      config.sync.pendingInvite &&
+      config.sync.pendingInvite.startsWith("riddlenote://invite")
+    ) {
+      const pendingUrl = config.sync.pendingInvite;
+      handleInviteUrls([pendingUrl]);
+      void configureSyncOnboarding({
+        enabled: true,
+        deviceName: config.sync.deviceName,
+        avatarId: config.sync.avatarId,
+        inviteTicket: "",
+      }).then((nextCfg) => {
+        onConfigChange(nextCfg);
+      });
+    }
     try {
       const initialUrls = await getDeepLinkUrls();
       if (initialUrls?.length) handleInviteUrls(initialUrls);
@@ -952,7 +1192,28 @@
       // Deep-link listener unavailable in plain browser dev mode.
     }
     unlistenCollabEvents = await listen("collab-state-changed", () => {
-      if (vaultPath) void refreshCollabState(vaultPath, config.sync.deviceName);
+      if (vaultPath) {
+        void refreshCollabState(
+          vaultPath,
+          config.sync.deviceName,
+          config.sync.avatarId
+        );
+      }
+    });
+    const unlistenRevoked = await listen<{
+      shareId: string;
+      shareName: string;
+      ownerName: string;
+    }>("collab-share-revoked", (event) => {
+      const { shareName, ownerName } = event.payload;
+      statusMsg = `Removed from "${shareName || "shared folder"}" by ${ownerName || "owner"}`;
+      if (vaultPath) {
+        void refreshCollabState(
+          vaultPath,
+          config.sync.deviceName,
+          config.sync.avatarId
+        );
+      }
     });
     unlistenCollabPresence = await listen<{
       shareId: string;
@@ -1008,6 +1269,22 @@
     if (!vaultPath) return;
     void setOpenCollabFile(vaultPath, path);
   });
+
+  async function refreshVaultFonts() {
+    if (!vaultPath) {
+      vaultFonts = [];
+      vaultFontFamilies = [];
+      clearVaultFonts();
+      return;
+    }
+    try {
+      const res = await loadVaultFonts(vaultPath);
+      vaultFonts = res.entries;
+      vaultFontFamilies = res.families;
+    } catch {
+      // Ignore font load errors so workspace startup continues.
+    }
+  }
 
   async function refreshTree(forceIndex = false) {
     if (!vaultPath) return;
@@ -1091,6 +1368,7 @@
     unlistenCollabSync?.();
     unlistenCollabSync = null;
     clearPresence();
+    clearVaultFonts();
     void backButtonListener?.unregister();
     backButtonListener = null;
     if (treeRefreshTimer) clearTimeout(treeRefreshTimer);
@@ -1195,14 +1473,15 @@
         : tab
     );
     statusMsg = "Saving…";
-    const existingTimer = saveTimers.get(relPath);
-    if (existingTimer) clearTimeout(existingTimer);
-    saveTimers.set(
-      relPath,
-      setTimeout(() => {
-        persistTab(relPath);
-      }, 1000)
-    );
+    if (!saveTimers.has(relPath)) {
+      saveTimers.set(
+        relPath,
+        setTimeout(() => {
+          saveTimers.delete(relPath);
+          void persistTab(relPath);
+        }, 1200)
+      );
+    }
     const existingIndexTimer = indexTimers.get(relPath);
     if (existingIndexTimer) clearTimeout(existingIndexTimer);
     indexTimers.set(
@@ -2263,6 +2542,7 @@
     fileCtxMenu = null;
     emptyExplorerCtxMenu = null;
     tabCtxMenu = null;
+    if (!isMobile) notificationsOpen = false;
     vaultMenuOpen = false;
   }}
   onblur={() => {
@@ -2301,6 +2581,31 @@
 
 {#snippet shellHeaderTrail(paneId: string)}
   {#if paneId === shellPaneId}
+    <button
+      bind:this={notifBellEl}
+      type="button"
+      class="rn-icon-btn rn-notif-bell-btn"
+      data-rn-active={notificationsOpen}
+      aria-label="Notifications"
+      title="Notifications"
+      onclick={(event) => {
+        event.stopPropagation();
+        if (!isMobile && notifBellEl) {
+          const rect = notifBellEl.getBoundingClientRect();
+          const width = 320;
+          notifAnchor = {
+            left: Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)),
+            top: Math.min(rect.bottom + 6, window.innerHeight - 260),
+          };
+        }
+        notificationsOpen = !notificationsOpen;
+      }}
+    >
+      <Bell size={15} />
+      {#if notificationCount > 0}
+        <span class="rn-notif-badge">{notificationCount > 9 ? "9+" : notificationCount}</span>
+      {/if}
+    </button>
     <button
       type="button"
       class="rn-icon-btn"
@@ -3482,10 +3787,13 @@
   bind:open={settingsOpen}
   {vaultPath}
   {entries}
+  {vaultFonts}
+  {vaultFontFamilies}
   {settings}
   {config}
   onUpdateSettings={handleUpdateSettings}
   onUpdateConfig={onConfigChange}
+  onReloadFonts={() => refreshVaultFonts()}
   onSaveLayoutPreset={(name: string) => void saveLayoutPreset(name)}
   onApplyLayoutPreset={(preset: LayoutPreset) => void applyLayoutPreset(preset)}
   onDeleteLayoutPreset={(name: string) => void deleteLayoutPreset(name)}
@@ -3558,4 +3866,336 @@
   {entries}
   deviceName={config.sync.deviceName}
   onClose={closeShareDialog}
+  onSwitchVault={(nextCfg) => onConfigChange(nextCfg)}
 />
+
+<Dialog
+  open={acceptOfferOpen}
+  onOpenChange={(open) => {
+    acceptOfferOpen = open;
+    if (!open) acceptOfferTarget = null;
+  }}
+>
+  <DialogBackdrop />
+  <DialogContent class="rn-command-dialog" aria-label="Accept shared vault">
+    {#if acceptOfferTarget}
+      {@const senderName = getPeerDisplayName(
+        acceptOfferTarget.ownerNodeId,
+        acceptOfferTarget.ownerName
+      )}
+      <div class="rn-modal-head">
+        <DialogTitle>Accept "{acceptOfferTarget.shareName}"</DialogTitle>
+        <DialogClose class="rn-icon-btn" aria-label="Close accept vault dialog">
+          <X size={16} />
+        </DialogClose>
+      </div>
+      <div class="rn-stack" style="gap: 0.75rem;">
+        <p class="rn-note-path">
+          Shared by <strong>{senderName}</strong>. Choose how to sync this vault on this device:
+        </p>
+
+        <SegmentedControl
+          aria-label="Vault accept mode"
+          value={acceptOfferMode}
+          onValueChange={(val) => {
+            if (val === "new-vault" || val === "merge" || val === "subfolder") {
+              acceptOfferMode = val;
+              acceptOfferError = "";
+            }
+          }}
+        >
+          <SegmentedControlIndicator />
+          <SegmentedControlItem value="new-vault">New vault</SegmentedControlItem>
+          <SegmentedControlItem value="merge">Merge here</SegmentedControlItem>
+          <SegmentedControlItem value="subfolder">Subfolder</SegmentedControlItem>
+        </SegmentedControl>
+
+        {#if acceptOfferMode === "new-vault"}
+          <label class="rn-field">
+            <span class="rn-field-label">Vault name</span>
+            <Input
+              bind:value={acceptVaultName}
+              placeholder={acceptOfferTarget.shareName || "Shared Vault"}
+            />
+          </label>
+          <label class="rn-field">
+            <span class="rn-field-label">Location</span>
+            <div class="rn-row" style="gap: 0.45rem;">
+              <Input
+                value={acceptParentDir}
+                placeholder={acceptDefaultParent || "Default app directory"}
+                readonly
+                style="flex: 1; min-width: 0;"
+              />
+              {#if folderPickerAvailable}
+                <Button type="button" onclick={pickAcceptParentDir}>
+                  Browse…
+                </Button>
+              {/if}
+              {#if acceptParentDir}
+                <Button
+                  type="button"
+                  onclick={() => (acceptParentDir = "")}
+                >
+                  Reset
+                </Button>
+              {/if}
+            </div>
+            <span class="rn-note-path">
+              Leave default to store inside Riddlenote's vault directory. No merge conflicts.
+            </span>
+          </label>
+        {:else if acceptOfferMode === "merge"}
+          <div class="rn-collab-alert is-warn">
+            Files from <strong>{acceptOfferTarget.shareName}</strong> will sync directly into your current vault. Markdown files merge; non-Markdown conflicts save as <code>conflict-&lt;peer&gt;-filename.ext</code>.
+          </div>
+        {:else}
+          <label class="rn-field">
+            <span class="rn-field-label">Subfolder inside current vault</span>
+            <Input
+              bind:value={acceptSubfolder}
+              placeholder={`Shared/${acceptOfferTarget.shareName || "Vault"}`}
+            />
+            <span class="rn-note-path">
+              Creates this folder in your current vault and syncs the shared vault inside it.
+            </span>
+          </label>
+        {/if}
+
+        {#if acceptOfferOverlaps.length > 0}
+          <div class="rn-collab-alert is-warn">
+            <strong>
+              {acceptOfferOverlaps.some((o) => o.circular)
+                ? "Circular sync dependency detected:"
+                : "Overlapping share detected:"}
+            </strong>
+            <span>
+              This path overlaps {acceptOfferOverlaps
+                .map((o) => `"${o.share.name}" (${o.existingPath || "vault root"})`)
+                .join(", ")}. Confirming will override the conflicting sync state without moving folders on disk.
+            </span>
+          </div>
+        {/if}
+
+        {#if acceptOfferError}
+          <div class="rn-collab-alert is-warn">{acceptOfferError}</div>
+        {/if}
+
+        <div class="rn-row" style="justify-content: flex-end; gap: 0.45rem;">
+          <Button
+            type="button"
+            onclick={() => {
+              acceptOfferOpen = false;
+              acceptOfferTarget = null;
+            }}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            class="rn-button-accent"
+            disabled={acceptOfferBusy}
+            onclick={() => void confirmAcceptVaultModal()}
+          >
+            {#if acceptOfferBusy}
+              Setting up…
+            {:else if acceptOfferOverlaps.length > 0}
+              Override &amp; Sync
+            {:else if acceptOfferMode === "new-vault"}
+              Create &amp; Sync
+            {:else if acceptOfferMode === "merge"}
+              Merge &amp; Sync
+            {:else}
+              Mount &amp; Sync
+            {/if}
+          </Button>
+        </div>
+      </div>
+    {/if}
+  </DialogContent>
+</Dialog>
+
+{#snippet notificationsBody()}
+  <div class="rn-notif-list">
+    {#if notificationCount === 0}
+      <div class="rn-side-empty" style="padding: 1rem;">
+        <p class="rn-note-path">No pending folder shares or requests.</p>
+      </div>
+    {/if}
+
+    {#each pendingShareOffers as offer (offer.id)}
+      {@const senderName = getPeerDisplayName(offer.ownerNodeId, offer.ownerName)}
+      <div class="rn-notif-card">
+        <div class="rn-row" style="gap: 0.5rem; align-items: flex-start;">
+          <span class="rn-avatar-item is-menu">
+            <img
+              class="rn-avatar-img"
+              src={avatarDataUrl(offer.ownerAvatarId, offer.ownerNodeId)}
+              alt={senderName}
+            />
+            <span class="rn-avatar-status is-active"></span>
+          </span>
+          <div style="min-width: 0; flex: 1;">
+            <div class="rn-sync-member-name">
+              <strong>{senderName}</strong> shared "{offer.shareName}"
+            </div>
+            <div class="rn-note-path">
+              {offer.scope === "folder" ? "Folder" : offer.scope} • {offer.targetPath || offer.shareName}
+            </div>
+            {#if offer.scope === "folder"}
+              <input
+                type="text"
+                class="rn-inline-input"
+                style="margin-top: 0.35rem; width: 100%;"
+                placeholder={offer.targetPath || offer.shareName}
+                value={offerLocalPaths[offer.id] ?? (offer.targetPath || offer.shareName)}
+                oninput={(e) => {
+                  offerLocalPaths = {
+                    ...offerLocalPaths,
+                    [offer.id]: (e.currentTarget as HTMLInputElement).value,
+                  };
+                }}
+              />
+            {/if}
+            {#if offer.scope !== "vault"}
+              {@const itemRoot = offer.scope === "folder" ? (offerLocalPaths[offer.id] ?? (offer.targetPath || offer.shareName)) : ""}
+              {@const itemOverlaps = findOverlappingShares({
+                shareId: offer.shareId,
+                scope: offer.scope,
+                localRoot: itemRoot,
+                targetPath: offer.targetPath,
+                peerNodeIds: [offer.ownerNodeId],
+              })}
+              {#if itemOverlaps.length > 0}
+                <div class="rn-collab-alert is-warn" style="margin-top: 0.35rem; font-size: 0.72rem;">
+                  Overlaps {itemOverlaps.map((o) => o.share.name).join(", ")}. Accepting will override the conflicting sync state.
+                </div>
+              {/if}
+              <div class="rn-row" style="margin-top: 0.4rem; gap: 0.35rem;">
+                <Button
+                  class="rn-button-accent"
+                  onclick={() => {
+                    const chosen =
+                      offerLocalPaths[offer.id] ?? (offer.targetPath || offer.shareName);
+                    const supersedeIds = itemOverlaps.map((o) => o.share.id);
+                    void respondShareOffer(vaultPath, offer.id, true, chosen, supersedeIds);
+                  }}
+                >
+                  Accept
+                </Button>
+                <Button
+                  class="rn-icon-btn"
+                  aria-label="Dismiss"
+                  title="Dismiss"
+                  onclick={() => void respondShareOffer(vaultPath, offer.id, false)}
+                >
+                  <Trash size={14} />
+                </Button>
+              </div>
+            {:else}
+              <div class="rn-row" style="margin-top: 0.4rem; gap: 0.35rem;">
+                <Button
+                  class="rn-button-accent"
+                  onclick={() => void openAcceptVaultModal(offer)}
+                >
+                  Accept vault
+                </Button>
+                <Button
+                  class="rn-icon-btn"
+                  aria-label="Dismiss"
+                  title="Dismiss"
+                  onclick={() => void respondShareOffer(vaultPath, offer.id, false)}
+                >
+                  <Trash size={14} />
+                </Button>
+              </div>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/each}
+
+    {#each pendingPairRequests as req (req.id)}
+      {@const senderName = getPeerDisplayName(req.requesterNodeId, req.requesterName)}
+      <div class="rn-notif-card">
+        <div class="rn-row" style="gap: 0.5rem; align-items: flex-start;">
+          <span class="rn-avatar-item is-menu">
+            <img
+              class="rn-avatar-img"
+              src={avatarDataUrl(undefined, req.requesterNodeId)}
+              alt={senderName}
+            />
+          </span>
+          <div style="min-width: 0; flex: 1;">
+            <div class="rn-sync-member-name">
+              <strong>{senderName}</strong> wants to join "{req.shareName}"
+            </div>
+            <div class="rn-note-path">Code {req.pairingCode}</div>
+            <div class="rn-row" style="margin-top: 0.4rem; gap: 0.35rem;">
+              <Button
+                class="rn-button-accent"
+                onclick={() => void respondCollabJoin(vaultPath, req.id, true)}
+              >
+                Approve
+              </Button>
+              <Button
+                onclick={() => void respondCollabJoin(vaultPath, req.id, false)}
+              >
+                Reject
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    {/each}
+  </div>
+{/snippet}
+
+{#if notificationsOpen}
+  {#if isMobile}
+    <div
+      class="rn-prop-sheet-backdrop"
+      role="presentation"
+      onclick={() => (notificationsOpen = false)}
+      onkeydown={(e) => {
+        if (e.key === "Escape") notificationsOpen = false;
+      }}
+    >
+      <div
+        class="rn-prop-sheet"
+        role="dialog"
+        tabindex="-1"
+        aria-label="Notifications"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => {
+          if (e.key === "Escape") notificationsOpen = false;
+        }}
+      >
+        <div class="rn-prop-sheet-handle" aria-hidden="true"></div>
+        <div class="rn-prop-sheet-header">
+          <span class="rn-prop-sheet-title">Notifications</span>
+        </div>
+        <div class="rn-prop-sheet-list">
+          {@render notificationsBody()}
+        </div>
+      </div>
+    </div>
+  {:else}
+    <div
+      class="rn-context-menu rn-notif-popover"
+      style={`left: ${notifAnchor.left}px; top: ${notifAnchor.top}px; width: 320px; max-height: 400px; overflow-y: auto;`}
+      role="dialog"
+      tabindex="-1"
+      aria-label="Notifications"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") notificationsOpen = false;
+      }}
+    >
+      <div class="rn-collab-section-title" style="padding: 0.25rem 0.4rem;">
+        Notifications
+      </div>
+      {@render notificationsBody()}
+    </div>
+  {/if}
+{/if}

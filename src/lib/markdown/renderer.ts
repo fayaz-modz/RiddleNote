@@ -171,12 +171,13 @@ export function findInlineMathMatches(text: string): MathMatch[] {
 
 export function renderMarkdownToHtml(
   markdown: string,
-  options?: { allowInlineJs?: boolean }
+  options?: { allowInlineJs?: boolean; _calloutDepth?: number }
 ): {
   frontmatter: Array<{ key: string; value: string }>;
   html: string;
 } {
   const allowInlineJs = options?.allowInlineJs ?? false;
+  const calloutDepth = options?._calloutDepth ?? 0;
   const { entries, body } = extractFrontmatter(markdown);
 
   const tokens: Array<{ placeholder: string; html: string }> = [];
@@ -187,8 +188,39 @@ export function renderMarkdownToHtml(
     return placeholder;
   };
 
+  let processed = body;
+
+  // Obsidian callouts > [!type] Title (processed before math/wikilinks/tables so nested > blocks work cleanly)
+  if (calloutDepth < 8) {
+    processed = processed
+      .split(/(```[\s\S]*?```)/g)
+      .map((part) => {
+        if (part.startsWith("```")) return part;
+        return part.replace(
+          /^>\s*\[!([a-zA-Z0-9_-]+)\]([^\n]*)(?:\n((?:>[^\n]*\n?)*))?/gm,
+          (_m, kind: string, title: string, rest = "") => {
+            const cleanBody = rest.replace(/^>\s?/gm, "").trim();
+            const heading = escapeHtml(title.trim() || kind.toUpperCase());
+            const renderedBody = cleanBody
+              ? renderMarkdownToHtml(cleanBody, {
+                  allowInlineJs,
+                  _calloutDepth: calloutDepth + 1,
+                }).html
+              : "";
+            return `\n\n${stash(
+              `<div class="rn-callout" data-rn-callout="${escapeHtml(kind.toLowerCase())}">
+                <div class="rn-callout-title">${heading}</div>
+                <div class="rn-callout-body">${renderedBody}</div>
+              </div>`
+            )}\n\n`;
+          }
+        );
+      })
+      .join("");
+  }
+
   // Block math $$ ... $$
-  let processed = body.replace(/\$\$([\s\S]+?)\$\$/g, (_m, tex: string) => {
+  processed = processed.replace(/\$\$([\s\S]+?)\$\$/g, (_m, tex: string) => {
     const rendered = katex.renderToString(tex.trim(), {
       displayMode: true,
       throwOnError: false,
@@ -290,21 +322,6 @@ export function renderMarkdownToHtml(
       return outLines.join("\n");
     })
     .join("");
-
-  // Obsidian callouts > [!type] Title
-  processed = processed.replace(
-    /^>\s*\[!([a-zA-Z0-9_-]+)\]([^\n]*)\n((?:>[^\n]*\n?)*)/gm,
-    (_m, kind: string, title: string, rest: string) => {
-      const cleanBody = rest.replace(/^>\s?/gm, "").trim();
-      const heading = escapeHtml(title.trim() || kind.toUpperCase());
-      return stash(
-        `<div class="rn-callout" data-rn-callout="${escapeHtml(kind.toLowerCase())}">
-          <div class="rn-callout-title">${heading}</div>
-          <div>${escapeHtml(cleanBody)}</div>
-        </div>`
-      );
-    }
-  );
 
   // Preserve raw HTML elements exactly (svg, img, span, ...). Markdown is
   // not parsed inside them; fenced code is left alone so it stays escaped.
