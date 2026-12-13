@@ -1,0 +1,911 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSummary {
+    pub name: String,
+    pub path: String,
+    pub last_opened: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDevice {
+    pub id: String,
+    pub name: String,
+    pub node_id: String,
+    pub added_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConfig {
+    pub enabled: bool,
+    pub onboarding_completed: bool,
+    pub device_name: String,
+    pub local_node_id: String,
+    pub paired_devices: Vec<SyncDevice>,
+    pub pending_invite: Option<String>,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            onboarding_completed: false,
+            device_name: "My Device".to_string(),
+            local_node_id: generate_pseudo_node_id(),
+            paired_devices: Vec::new(),
+            pending_invite: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub active_vault_path: Option<String>,
+    pub recent_vaults: Vec<VaultSummary>,
+    pub sync: SyncConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub ext: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovedEntry {
+    pub old_rel: String,
+    pub new_rel: String,
+}
+
+#[derive(Default)]
+pub struct VaultWatcher {
+    inner: Mutex<Option<(String, RecommendedWatcher)>>,
+}
+
+fn is_metadata_path(path: &str) -> bool {
+    path.contains("/.riddlenote/") || path.ends_with("/.riddlenote")
+}
+
+/// Keep a recursive filesystem watcher pointed at the active vault and emit
+/// `vault-fs-changed` so the UI can refresh when files change outside the app.
+pub fn watch_vault(app: &AppHandle, vault_path: &str) -> Result<(), String> {
+    let state = app.state::<VaultWatcher>();
+    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+
+    if guard.as_ref().map(|(path, _)| path.as_str()) == Some(vault_path) {
+        return Ok(());
+    }
+    *guard = None;
+
+    let app_handle = app.clone();
+    let mut watcher = notify::recommended_watcher(
+        move |res: Result<notify::Event, notify::Error>| {
+            let Ok(event) = res else { return };
+            let paths: Vec<String> = event
+                .paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            if !paths.is_empty() && paths.iter().all(|p| is_metadata_path(p)) {
+                return;
+            }
+            let _ = app_handle.emit("vault-fs-changed", paths);
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    watcher
+        .watch(Path::new(vault_path), RecursiveMode::Recursive)
+        .map_err(|e| e.to_string())?;
+
+    *guard = Some((vault_path.to_string(), watcher));
+    Ok(())
+}
+
+fn unwatch_vault(app: &AppHandle) {
+    if let Ok(mut guard) = app.state::<VaultWatcher>().inner.lock() {
+        *guard = None;
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn generate_pseudo_node_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(42);
+    format!("iroh-node-{:016x}{:016x}", nanos, nanos.rotate_left(17))
+}
+
+fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("riddlenote-config.json"))
+}
+
+fn load_config(app: &AppHandle) -> Result<AppConfig, String> {
+    let path = config_path(app)?;
+    if !path.exists() {
+        let cfg = AppConfig::default();
+        save_config(app, &cfg)?;
+        return Ok(cfg);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+fn save_config(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
+    let path = config_path(app)?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+fn resolve_scoped_path(vault_root: &str, rel_path: &str) -> Result<PathBuf, String> {
+    let root = PathBuf::from(vault_root)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault root: {e}"))?;
+
+    let rel = Path::new(rel_path);
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Path escapes vault scope".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let joined = root.join(rel);
+    if joined.exists() {
+        let canon = joined.canonicalize().map_err(|e| e.to_string())?;
+        if !canon.starts_with(&root) {
+            return Err("Path escapes vault scope".to_string());
+        }
+        return Ok(canon);
+    }
+
+    if let Some(parent) = joined.parent() {
+        if parent.exists() {
+            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+            if !canon_parent.starts_with(&root) {
+                return Err("Path escapes vault scope".to_string());
+            }
+        }
+    }
+
+    Ok(joined)
+}
+
+fn seed_welcome_vault(vault_dir: &Path, vault_name: &str) -> Result<(), String> {
+    let meta_dir = vault_dir.join(".riddlenote");
+    let attachments_dir = vault_dir.join("attachments");
+    fs::create_dir_all(&meta_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&attachments_dir).map_err(|e| e.to_string())?;
+
+    let meta = serde_json::json!({
+        "name": vault_name,
+        "createdAt": now_secs(),
+        "schemaVersion": 1
+    });
+    fs::write(
+        meta_dir.join("vault.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let welcome_md = format!(
+        r#"---
+title: Welcome to {vault_name}
+tags: [riddlenote, getting-started]
+---
+
+# Welcome to {vault_name}
+
+RiddleNote is a local-first, cross-platform workspace with live **HTML/JS**, **SVG**, **Math**, **Media**, and **Custom Element** embeddings.
+
+> [!tip] Quick Navigation
+> Click any wikilink like [[Architecture Notes]] to open or create it, or switch between **Edit**, **Split**, and **Preview** in the toolbar.
+
+## Inline Math & Equations
+
+Euler's identity $e^{{i\pi}} + 1 = 0$ renders inline, and block equations work too:
+
+$$
+\mathcal{{L}}(\theta) = -\sum_{{i=1}}^{{N}} y_i \log(\hat{{y}}_i)
+$$
+
+## Embedded HTML with JS
+
+![[attachments/demo-chart.html]]
+
+## Embedded SVG
+
+![[attachments/diagram.svg]]
+
+## Custom Plugin Element
+
+```rn-component:callout-card
+title: Custom Element Syntax
+badge: Plugin API
+body: Plugins can register custom elements rendered directly inside Markdown notes with persistent theme variables.
+```
+"#
+    );
+
+    let arch_md = r#"# Architecture Notes
+
+- Local-first storage scoped to the active vault
+- Stable `.rn-*` DOM & CSS cascade layers (`base < plugin < theme < user`)
+- Upcoming: SQLite FTS5 indexing, `sql:` / `js:` blocks, and `iroh` P2P sync
+"#;
+
+    let demo_html = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  body {
+    margin: 0;
+    padding: 14px;
+    font-family: ui-sans-serif, system-ui, sans-serif;
+    background: #faf8f5;
+    color: #1c1917;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .bars { display: flex; gap: 8px; align-items: flex-end; height: 90px; }
+  .bar { flex: 1; background: #1c1917; border-radius: 3px 3px 0 0; transition: height 200ms ease; }
+  button {
+    border: 1px solid #d6d3d1;
+    background: #fff;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+  <div class="row">
+    <strong>Interactive HTML + JS Embed</strong>
+    <button id="shuffle">Randomize</button>
+  </div>
+  <div class="bars" id="bars"></div>
+  <script>
+    const bars = document.getElementById("bars");
+    function render() {
+      bars.innerHTML = "";
+      for (let i = 0; i < 8; i++) {
+        const d = document.createElement("div");
+        d.className = "bar";
+        d.style.height = (20 + Math.floor(Math.random() * 70)) + "px";
+        bars.appendChild(d);
+      }
+    }
+    document.getElementById("shuffle").addEventListener("click", render);
+    render();
+  </script>
+</body>
+</html>
+"#;
+
+    let demo_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 110" width="100%" height="110">
+  <rect x="1" y="1" width="418" height="108" rx="6" fill="#faf8f5" stroke="#d6d3d1" />
+  <rect x="24" y="30" width="104" height="48" rx="4" fill="#ffffff" stroke="#1c1917" />
+  <text x="76" y="59" text-anchor="middle" font-family="monospace" font-size="12" fill="#1c1917">Markdown</text>
+  <line x1="128" y1="54" x2="158" y2="54" stroke="#1c1917" stroke-width="1.5" />
+  <rect x="158" y="30" width="104" height="48" rx="4" fill="#ffffff" stroke="#1c1917" />
+  <text x="210" y="59" text-anchor="middle" font-family="monospace" font-size="12" fill="#1c1917">SQLite Index</text>
+  <line x1="262" y1="54" x2="292" y2="54" stroke="#1c1917" stroke-width="1.5" />
+  <rect x="292" y="30" width="104" height="48" rx="4" fill="#1c1917" />
+  <text x="344" y="59" text-anchor="middle" font-family="monospace" font-size="12" fill="#faf8f5">Iroh P2P</text>
+</svg>
+"##;
+
+    let demo_md = r#"---
+title: RiddleNote Interactive Demo
+tags: [demo, markdown, sandbox]
+author: RiddleNote
+---
+
+# RiddleNote Editing Demo
+
+Edit anywhere in live preview mode — press Ctrl+E to toggle Edit / Preview, or Ctrl+, to open Settings.
+
+## Text, Links & Code
+
+Write **bold**, *italic*, and `inline code` alongside [[Welcome]] wikilinks.
+
+```ts
+function greet(name: string): string {
+  return `Hello from ${name}!`;
+}
+```
+
+## Lists, Checklists & Sub-Items
+
+- Bullet item aligned cleanly
+- [ ] Unchecked checklist item
+- [x] Completed checklist item
+- [*] Highlighted star task
+1. Ordered parent item
+    1. Nested ordered item
+    - Nested bullet inside ordered list
+    - [*] Nested star task
+
+## Callouts (Arrow Navigation & Enter Exit)
+
+Move down with ArrowDown from this line into the callout below, and press Enter on an empty > line inside to exit cleanly:
+
+> [!note] Keyboard Navigation
+> Cursor ArrowDown and ArrowUp step inside rendered blocks instead of skipping over them.
+> Press Enter on an empty > line to exit out of the callout.
+
+> [!tip] Callout Variants
+> Try changing [!tip] to [!warning] or [!info] while editing inside.
+
+---
+
+## Math Equations
+
+Inline math like $x$, $E = mc^2$, and $\alpha + \beta = \gamma$ renders right inside sentences, while $$ m_i = \frac{x_i}{\sum_j x_j} $$ renders as display block math.
+
+- List item with inline math $a^2 + b^2 = c^2$
+- List item with block math $$ \sum_{k=1}^{n} k = \frac{n(n+1)}{2} $$
+
+Single-line block equation:
+
+$$ \mathcal{L}(\theta) = -\sum_{i=1}^{N} y_i \log(\hat{y}_i) $$
+
+Multi-line matrix equation:
+
+$$
+\nabla f(x) = \begin{bmatrix} \frac{\partial f}{\partial x_1} \\ \frac{\partial f}{\partial x_2} \end{bmatrix}
+$$
+
+## Custom Plugin Element
+
+```rn-component:callout-card
+title: Plugin Component Syntax
+badge: Live Widget
+body: Custom elements render inline while collapsed and reveal editable source on cursor entry.
+```
+
+## Embedded HTML/JS & SVG
+
+![[attachments/demo-chart.html]]
+
+![[attachments/diagram.svg]]
+"#;
+
+    if !vault_dir.join("Welcome.md").exists() {
+        fs::write(vault_dir.join("Welcome.md"), welcome_md).map_err(|e| e.to_string())?;
+    }
+    if !vault_dir.join("Demo.md").exists() {
+        fs::write(vault_dir.join("Demo.md"), demo_md).map_err(|e| e.to_string())?;
+    }
+    if !vault_dir.join("Architecture Notes.md").exists() {
+        fs::write(vault_dir.join("Architecture Notes.md"), arch_md).map_err(|e| e.to_string())?;
+    }
+    if !attachments_dir.join("demo-chart.html").exists() {
+        fs::write(attachments_dir.join("demo-chart.html"), demo_html)
+            .map_err(|e| e.to_string())?;
+    }
+    if !attachments_dir.join("diagram.svg").exists() {
+        fs::write(attachments_dir.join("diagram.svg"), demo_svg).map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+fn upsert_recent_vault(cfg: &mut AppConfig, name: String, path: String) {
+    cfg.recent_vaults.retain(|v| v.path != path);
+    cfg.recent_vaults.insert(
+        0,
+        VaultSummary {
+            name,
+            path: path.clone(),
+            last_opened: now_secs(),
+        },
+    );
+    cfg.recent_vaults.truncate(12);
+    cfg.active_vault_path = Some(path);
+}
+
+#[tauri::command]
+pub fn get_app_config(app: AppHandle) -> Result<AppConfig, String> {
+    let cfg = load_config(&app)?;
+    match cfg.active_vault_path.clone() {
+        Some(path) => {
+            let _ = watch_vault(&app, &path);
+        }
+        None => unwatch_vault(&app),
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn get_default_vault_parent(app: AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("vaults");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn create_vault(
+    app: AppHandle,
+    name: String,
+    parent_dir: Option<String>,
+) -> Result<AppConfig, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("Vault name cannot be empty".to_string());
+    }
+
+    let base_dir = match parent_dir {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(get_default_vault_parent(app.clone())?),
+    };
+
+    let vault_dir = base_dir.join(clean_name);
+    fs::create_dir_all(&vault_dir).map_err(|e| e.to_string())?;
+    seed_welcome_vault(&vault_dir, clean_name)?;
+
+    let canon = vault_dir
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .to_string();
+
+    let mut cfg = load_config(&app)?;
+    upsert_recent_vault(&mut cfg, clean_name.to_string(), canon);
+    save_config(&app, &cfg)?;
+    if let Some(path) = cfg.active_vault_path.clone() {
+        let _ = watch_vault(&app, &path);
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
+    let p = PathBuf::from(path.trim());
+    if !p.exists() || !p.is_dir() {
+        return Err("Selected vault path is not a directory".to_string());
+    }
+    let canon = p.canonicalize().map_err(|e| e.to_string())?;
+    let name = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Vault".to_string());
+
+    let mut cfg = load_config(&app)?;
+    upsert_recent_vault(&mut cfg, name, canon.to_string_lossy().to_string());
+    save_config(&app, &cfg)?;
+    if let Some(path) = cfg.active_vault_path.clone() {
+        let _ = watch_vault(&app, &path);
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn forget_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
+    let mut cfg = load_config(&app)?;
+    cfg.recent_vaults.retain(|vault| vault.path != path);
+    if cfg.active_vault_path.as_deref() == Some(path.as_str()) {
+        cfg.active_vault_path = None;
+        unwatch_vault(&app);
+    }
+    save_config(&app, &cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn close_vault(app: AppHandle) -> Result<AppConfig, String> {
+    let mut cfg = load_config(&app)?;
+    cfg.active_vault_path = None;
+    save_config(&app, &cfg)?;
+    unwatch_vault(&app);
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn configure_sync_onboarding(
+    app: AppHandle,
+    enabled: bool,
+    device_name: Option<String>,
+    invite_ticket: Option<String>,
+) -> Result<AppConfig, String> {
+    let mut cfg = load_config(&app)?;
+    cfg.sync.enabled = enabled;
+    cfg.sync.onboarding_completed = true;
+    if let Some(name) = device_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            cfg.sync.device_name = trimmed.to_string();
+        }
+    }
+    if let Some(ticket) = invite_ticket {
+        let trimmed = ticket.trim();
+        if !trimmed.is_empty() {
+            cfg.sync.pending_invite = Some(trimmed.to_string());
+            cfg.sync.paired_devices.push(SyncDevice {
+                id: format!("dev-{}", now_secs()),
+                name: "Paired Peer (Pending Iroh Handshake)".to_string(),
+                node_id: trimmed.chars().take(32).collect(),
+                added_at: now_secs(),
+            });
+        }
+    }
+    save_config(&app, &cfg)?;
+    Ok(cfg)
+}
+
+fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<VaultEntry>) -> Result<(), String> {
+    let mut items: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .collect();
+
+    items.sort_by(|a, b| {
+        let a_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let b_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        b_dir.cmp(&a_dir).then_with(|| {
+            a.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.file_name().to_string_lossy().to_lowercase())
+        })
+    });
+
+    for entry in items {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        let is_dir = meta.is_dir();
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ext = if is_dir {
+            String::new()
+        } else {
+            path.extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+
+        out.push(VaultEntry {
+            name,
+            rel_path: rel,
+            is_dir,
+            ext,
+            size: meta.len(),
+        });
+
+        if is_dir {
+            collect_entries(root, &path, out)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_vault_tree(vault_path: String) -> Result<Vec<VaultEntry>, String> {
+    let root = PathBuf::from(&vault_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault path: {e}"))?;
+    let mut entries = Vec::new();
+    collect_entries(&root, &root, &mut entries)?;
+    Ok(entries)
+}
+
+#[tauri::command]
+pub fn read_vault_file(vault_path: String, rel_path: String) -> Result<String, String> {
+    let target = resolve_scoped_path(&vault_path, &rel_path)?;
+    fs::read_to_string(target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Result<String, String> {
+    let target = resolve_scoped_path(&vault_path, &rel_path)?;
+    let bytes = fs::read(&target).map_err(|e| e.to_string())?;
+    let ext = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "html" | "htm" => "text/html",
+        _ => "application/octet-stream",
+    };
+    Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+}
+
+#[tauri::command]
+pub fn write_vault_file(
+    vault_path: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let target = resolve_scoped_path(&vault_path, &rel_path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(target, content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn write_vault_binary_file(
+    vault_path: String,
+    rel_path: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    let target = resolve_scoped_path(&vault_path, &rel_path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(target, data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_vault_entry(
+    vault_path: String,
+    rel_path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    let target = resolve_scoped_path(&vault_path, &rel_path)?;
+    if target.exists() {
+        return Err("Entry already exists".to_string());
+    }
+    if is_dir {
+        fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    } else {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let stem = target
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let initial = if target.extension().and_then(|e| e.to_str()) == Some("md") {
+            format!("# {stem}\n\n")
+        } else {
+            String::new()
+        };
+        fs::write(target, initial).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn dedupe_top_level_paths(paths: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = paths
+        .iter()
+        .map(|p| p.trim_matches('/').replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+        .collect();
+    normalized.sort_by_key(|p| p.len());
+    normalized.dedup();
+    let mut top = Vec::new();
+    for p in normalized {
+        if !top.iter().any(|anc: &String| p.starts_with(&format!("{anc}/"))) {
+            top.push(p);
+        }
+    }
+    top
+}
+
+#[tauri::command]
+pub fn delete_vault_entry(vault_path: String, rel_path: String) -> Result<(), String> {
+    let target = resolve_scoped_path(&vault_path, &rel_path)?;
+    if !target.exists() {
+        return Ok(());
+    }
+    if target.is_dir() {
+        fs::remove_dir_all(target).map_err(|e| e.to_string())
+    } else {
+        fs::remove_file(target).map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn delete_vault_entries(vault_path: String, rel_paths: Vec<String>) -> Result<(), String> {
+    for rel in dedupe_top_level_paths(&rel_paths) {
+        delete_vault_entry(vault_path.clone(), rel)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rename_vault_entry(
+    vault_path: String,
+    old_rel: String,
+    new_rel: String,
+) -> Result<(), String> {
+    if new_rel == old_rel || new_rel.starts_with(&format!("{old_rel}/")) {
+        return Err("Invalid target path".to_string());
+    }
+    let src = resolve_scoped_path(&vault_path, &old_rel)?;
+    let dst = resolve_scoped_path(&vault_path, &new_rel)?;
+    if dst.exists() && !old_rel.eq_ignore_ascii_case(&new_rel) {
+        return Err(format!("Destination already exists: {new_rel}"));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::rename(src, dst).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn move_vault_entries(
+    vault_path: String,
+    sources: Vec<String>,
+    dest_dir: String,
+) -> Result<Vec<MovedEntry>, String> {
+    let clean_dest = dest_dir.trim_matches('/').replace('\\', "/");
+    if !clean_dest.is_empty() {
+        let dest_path = resolve_scoped_path(&vault_path, &clean_dest)?;
+        if !dest_path.is_dir() {
+            return Err("Drop target is not a folder".to_string());
+        }
+    }
+
+    let top_sources = dedupe_top_level_paths(&sources);
+    let mut moved = Vec::new();
+
+    for old_rel in top_sources {
+        if !clean_dest.is_empty()
+            && (clean_dest == old_rel || clean_dest.starts_with(&format!("{old_rel}/")))
+        {
+            return Err(format!("Cannot move '{old_rel}' into itself"));
+        }
+
+        let name = old_rel
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Invalid source path: {old_rel}"))?;
+        let new_rel = if clean_dest.is_empty() {
+            name.to_string()
+        } else {
+            format!("{clean_dest}/{name}")
+        };
+
+        if new_rel == old_rel {
+            continue;
+        }
+
+        let src = resolve_scoped_path(&vault_path, &old_rel)?;
+        let dst = resolve_scoped_path(&vault_path, &new_rel)?;
+        if !src.exists() {
+            continue;
+        }
+        if dst.exists() {
+            return Err(format!("Destination already exists: {new_rel}"));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::rename(src, dst).map_err(|e| e.to_string())?;
+        moved.push(MovedEntry { old_rel, new_rel });
+    }
+
+    Ok(moved)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LayoutPreset {
+    pub name: String,
+    /// JSON-encoded dock layout, kept opaque to the backend.
+    pub layout: String,
+    pub saved_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSettings {
+    pub color_scheme: String,
+    pub accent_color: String,
+    pub font_size: u16,
+    pub ui_font_size: u16,
+    pub font_family: String,
+    pub default_view_mode: String,
+    pub tab_size: u8,
+    pub show_properties: bool,
+    pub confirm_delete: bool,
+    pub attachments_folder: String,
+    pub image_paste_location: String,
+    pub custom_css: String,
+    pub layout_presets: Vec<LayoutPreset>,
+    pub allow_inline_js: bool,
+}
+
+impl Default for VaultSettings {
+    fn default() -> Self {
+        Self {
+            color_scheme: "system".to_string(),
+            accent_color: "#b45309".to_string(),
+            font_size: 15,
+            ui_font_size: 16,
+            font_family: "JetBrains Mono, IBM Plex Mono, ui-monospace, SFMono-Regular, monospace"
+                .to_string(),
+            default_view_mode: "edit".to_string(),
+            tab_size: 2,
+            show_properties: true,
+            confirm_delete: true,
+            attachments_folder: "attachments".to_string(),
+            image_paste_location: "same-folder".to_string(),
+            custom_css: String::new(),
+            layout_presets: Vec::new(),
+            allow_inline_js: false,
+        }
+    }
+}
+
+fn vault_settings_path(vault_path: &str) -> Result<PathBuf, String> {
+    let root = PathBuf::from(vault_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault path: {e}"))?;
+    let meta_dir = root.join(".riddlenote");
+    fs::create_dir_all(&meta_dir).map_err(|e| e.to_string())?;
+    Ok(meta_dir.join("settings.json"))
+}
+
+#[tauri::command]
+pub fn read_vault_settings(vault_path: String) -> Result<VaultSettings, String> {
+    let path = vault_settings_path(&vault_path)?;
+    if !path.exists() {
+        let defaults = VaultSettings::default();
+        let json = serde_json::to_string_pretty(&defaults).map_err(|e| e.to_string())?;
+        fs::write(&path, json).map_err(|e| e.to_string())?;
+        return Ok(defaults);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn write_vault_settings(vault_path: String, settings: VaultSettings) -> Result<(), String> {
+    let path = vault_settings_path(&vault_path)?;
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}

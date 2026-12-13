@@ -1,0 +1,561 @@
+import {
+  acceptCompletion,
+  autocompletion,
+  completionKeymap,
+  nextSnippetField,
+  prevSnippetField,
+  snippetCompletion,
+  type Completion,
+  type CompletionContext,
+  type CompletionResult,
+} from "@codemirror/autocomplete";
+import { Prec, type Extension } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
+import { readVaultFile } from "$lib/api/vault";
+import type { VaultEntry } from "$lib/types";
+
+interface MathSymbolSpec {
+  label: string;
+  detail: string;
+  template?: string;
+}
+
+const MATH_ITEMS: MathSymbolSpec[] = [
+  { label: "\\frac", detail: "Fraction", template: "\\frac{#{a}}{#{b}}" },
+  { label: "\\dfrac", detail: "Display fraction", template: "\\dfrac{#{a}}{#{b}}" },
+  { label: "\\sqrt", detail: "Square root", template: "\\sqrt{#{x}}" },
+  { label: "\\sum", detail: "Summation", template: "\\sum_{#{i=1}}^{#{n}}" },
+  { label: "\\prod", detail: "Product", template: "\\prod_{#{i=1}}^{#{n}}" },
+  { label: "\\int", detail: "Integral", template: "\\int_{#{a}}^{#{b}}" },
+  { label: "\\iint", detail: "Double integral", template: "\\iint_{#{D}}" },
+  { label: "\\oint", detail: "Contour integral", template: "\\oint_{#{C}}" },
+  { label: "\\lim", detail: "Limit", template: "\\lim_{#{x \\to \\infty}}" },
+  { label: "\\partial", detail: "Partial derivative ∂" },
+  { label: "\\nabla", detail: "Nabla ∇" },
+  { label: "\\infty", detail: "Infinity ∞" },
+  { label: "\\approx", detail: "Approximately ≈" },
+  { label: "\\equiv", detail: "Equivalent ≡" },
+  { label: "\\neq", detail: "Not equal ≠" },
+  { label: "\\leq", detail: "Less or equal ≤" },
+  { label: "\\geq", detail: "Greater or equal ≥" },
+  { label: "\\pm", detail: "Plus/minus ±" },
+  { label: "\\times", detail: "Multiply ×" },
+  { label: "\\cdot", detail: "Dot product ·" },
+  { label: "\\in", detail: "Element of ∈" },
+  { label: "\\notin", detail: "Not element of ∉" },
+  { label: "\\subset", detail: "Subset ⊂" },
+  { label: "\\subseteq", detail: "Subset or equal ⊆" },
+  { label: "\\cup", detail: "Union ∪" },
+  { label: "\\cap", detail: "Intersection ∩" },
+  { label: "\\forall", detail: "For all ∀" },
+  { label: "\\exists", detail: "Exists ∃" },
+  { label: "\\implies", detail: "Implies ⟹" },
+  { label: "\\iff", detail: "If and only if ⟺" },
+  { label: "\\to", detail: "Right arrow →" },
+  { label: "\\mapsto", detail: "Maps to ↦" },
+  { label: "\\vec", detail: "Vector arrow", template: "\\vec{#{v}}" },
+  { label: "\\hat", detail: "Hat accent", template: "\\hat{#{x}}" },
+  { label: "\\bar", detail: "Bar accent", template: "\\bar{#{x}}" },
+  { label: "\\overline", detail: "Overline", template: "\\overline{#{x}}" },
+  { label: "\\tilde", detail: "Tilde accent", template: "\\tilde{#{x}}" },
+  { label: "\\dot", detail: "Time derivative dot", template: "\\dot{#{x}}" },
+  { label: "\\text", detail: "Text in math", template: "\\text{#{label}}" },
+  { label: "\\mathbf", detail: "Bold math", template: "\\mathbf{#{X}}" },
+  { label: "\\mathrm", detail: "Roman math", template: "\\mathrm{#{d}}" },
+  { label: "\\mathcal", detail: "Calligraphic", template: "\\mathcal{#{L}}" },
+  { label: "\\mathbb", detail: "Blackboard bold", template: "\\mathbb{#{R}}" },
+  { label: "\\left", detail: "Auto-sized brackets", template: "\\left( #{expr} \\right)" },
+  {
+    label: "\\begin{bmatrix}",
+    detail: "Bracket matrix",
+    template: "\\begin{bmatrix}\n#{a} & #{b} \\\\\n#{c} & #{d}\n\\end{bmatrix}",
+  },
+  {
+    label: "\\begin{pmatrix}",
+    detail: "Paren matrix",
+    template: "\\begin{pmatrix}\n#{a} & #{b} \\\\\n#{c} & #{d}\n\\end{pmatrix}",
+  },
+  {
+    label: "\\begin{cases}",
+    detail: "Piecewise cases",
+    template: "\\begin{cases}\n#{expr1} & #{cond1} \\\\\n#{expr2} & #{cond2}\n\\end{cases}",
+  },
+  {
+    label: "\\begin{aligned}",
+    detail: "Aligned equations",
+    template: "\\begin{aligned}\n#{lhs} &= #{rhs}\n\\end{aligned}",
+  },
+  { label: "\\alpha", detail: "Greek α" },
+  { label: "\\beta", detail: "Greek β" },
+  { label: "\\gamma", detail: "Greek γ" },
+  { label: "\\delta", detail: "Greek δ" },
+  { label: "\\epsilon", detail: "Greek ϵ" },
+  { label: "\\varepsilon", detail: "Greek ε" },
+  { label: "\\zeta", detail: "Greek ζ" },
+  { label: "\\eta", detail: "Greek η" },
+  { label: "\\theta", detail: "Greek θ" },
+  { label: "\\lambda", detail: "Greek λ" },
+  { label: "\\mu", detail: "Greek μ" },
+  { label: "\\nu", detail: "Greek ν" },
+  { label: "\\xi", detail: "Greek ξ" },
+  { label: "\\pi", detail: "Greek π" },
+  { label: "\\rho", detail: "Greek ρ" },
+  { label: "\\sigma", detail: "Greek σ" },
+  { label: "\\tau", detail: "Greek τ" },
+  { label: "\\phi", detail: "Greek ϕ" },
+  { label: "\\varphi", detail: "Greek φ" },
+  { label: "\\chi", detail: "Greek χ" },
+  { label: "\\psi", detail: "Greek ψ" },
+  { label: "\\omega", detail: "Greek ω" },
+  { label: "\\Gamma", detail: "Greek Γ" },
+  { label: "\\Delta", detail: "Greek Δ" },
+  { label: "\\Theta", detail: "Greek Θ" },
+  { label: "\\Lambda", detail: "Greek Λ" },
+  { label: "\\Sigma", detail: "Greek Σ" },
+  { label: "\\Phi", detail: "Greek Φ" },
+  { label: "\\Psi", detail: "Greek Ψ" },
+  { label: "\\Omega", detail: "Greek Ω" },
+];
+
+const MATH_COMPLETIONS: Completion[] = MATH_ITEMS.map((item) =>
+  item.template
+    ? snippetCompletion(item.template, {
+        label: item.label,
+        detail: item.detail,
+        type: "function",
+      })
+    : {
+        label: item.label,
+        detail: item.detail,
+        type: "constant",
+        apply: item.label,
+      }
+);
+
+/** Same commands without the leading backslash, so `begin` matches
+ * `\begin{bmatrix}` etc. The backslash is still inserted on accept. */
+const MATH_BARE_COMPLETIONS: Completion[] = MATH_ITEMS.map((item) => {
+  const bareLabel = item.label.replace(/^\\/, "");
+  return item.template
+    ? snippetCompletion(item.template, {
+        label: bareLabel,
+        displayLabel: item.label,
+        detail: item.detail,
+        type: "function",
+      })
+    : {
+        label: bareLabel,
+        displayLabel: item.label,
+        detail: item.detail,
+        type: "constant",
+        apply: item.label,
+      };
+});
+
+const CALLOUT_TYPES = [
+  { label: "note", detail: "General note callout" },
+  { label: "tip", detail: "Helpful tip" },
+  { label: "info", detail: "Informational notice" },
+  { label: "warning", detail: "Caution or warning" },
+  { label: "danger", detail: "Critical risk or alert" },
+  { label: "important", detail: "Key highlight" },
+  { label: "example", detail: "Worked example" },
+  { label: "quote", detail: "Highlighted quotation" },
+  { label: "success", detail: "Completed or passing state" },
+  { label: "todo", detail: "Action item callout" },
+  { label: "question", detail: "Open question" },
+];
+
+const FENCE_COMPLETIONS: Completion[] = [
+  snippetCompletion("rn-component:callout-card\ntitle: #{Title}\nbadge: #{Plugin}\nbody: #{Body}\n```", {
+    label: "rn-component:callout-card",
+    detail: "RiddleNote custom plugin element",
+    type: "type",
+    boost: 10,
+  }),
+  ...["ts", "js", "rust", "sql", "python", "html", "css", "json", "bash", "markdown", "yaml"].map(
+    (lang) => ({
+      label: lang,
+      detail: `${lang} code block`,
+      type: "keyword",
+    })
+  ),
+];
+
+function slash(
+  template: string,
+  label: string,
+  detail: string,
+  type: string
+): Completion {
+  return {
+    ...snippetCompletion(template, { label, detail, type }),
+  };
+}
+
+const SLASH_COMPLETIONS: Completion[] = [
+  slash("> [!#{note}] #{Title}\n> #{Body}", "/callout", "Insert callout block", "slash-callout"),
+  slash("$$\n#{expression}\n$$", "/math", "Insert block equation", "slash-math"),
+  slash("$#{expression}$", "/inline-math", "Insert inline equation", "slash-math"),
+  slash("```#{ts}\n#{code}\n```", "/code", "Insert fenced code block", "slash-code"),
+  slash(
+    "```rn-component:callout-card\ntitle: #{Title}\nbadge: #{Plugin}\nbody: #{Body}\n```",
+    "/component",
+    "Insert custom element",
+    "slash-component"
+  ),
+  slash("| #{Column} | #{Column} |\n| --- | --- |\n| #{Cell} | #{Cell} |", "/table", "Insert table", "slash-table"),
+  slash("- [ ] #{Task}", "/todo", "Insert checklist item", "slash-task"),
+  slash("- [*] #{Highlighted task}", "/star", "Insert star task", "slash-star"),
+  slash("- [/] #{In progress}", "/progress", "Insert in-progress task", "slash-task"),
+  slash("- [-] #{Cancelled}", "/cancelled", "Insert cancelled task", "slash-task"),
+  slash("- [?] #{Question}", "/question", "Insert question task", "slash-task"),
+  slash("- [!] #{Important}", "/important", "Insert important task", "slash-task"),
+  slash("[[#{Note}]]", "/link", "Insert wikilink", "slash-link"),
+  slash("![[#{attachments/file}]]", "/embed", "Insert attachment embed", "slash-embed"),
+];
+
+function getBlockContext(context: CompletionContext): {
+  inCodeFence: boolean;
+  inDisplayMathBlock: boolean;
+  inLineMath: boolean;
+} {
+  const doc = context.state.doc;
+  const curLine = doc.lineAt(context.pos);
+  let inCodeFence = false;
+  let inDisplayMathBlock = false;
+
+  for (let i = 1; i < curLine.number; i++) {
+    const trimmed = doc.line(i).text.trim();
+    if (trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+    } else if (!inCodeFence && trimmed === "$$") {
+      inDisplayMathBlock = !inDisplayMathBlock;
+    }
+  }
+
+  if (inCodeFence) {
+    return { inCodeFence: true, inDisplayMathBlock: false, inLineMath: false };
+  }
+
+  const before = curLine.text.slice(0, context.pos - curLine.from);
+  const dblMatches = [...before.matchAll(/(?<!\\)\$\$/g)];
+  const insideInlineDisplayMath = dblMatches.length % 2 === 1;
+
+  let insideSingleMath = false;
+  if (!inDisplayMathBlock && !insideInlineDisplayMath) {
+    const singleDelims = [...before.matchAll(/(?<!\\|\$)\$(?!\$)/g)];
+    if (singleDelims.length % 2 === 1) {
+      const lastIdx = singleDelims[singleDelims.length - 1].index ?? 0;
+      const afterLast = before.slice(lastIdx + 1);
+      if (!/^\s/.test(afterLast)) {
+        insideSingleMath = true;
+      }
+    }
+  }
+
+  return {
+    inCodeFence: false,
+    inDisplayMathBlock,
+    inLineMath: insideInlineDisplayMath || insideSingleMath,
+  };
+}
+
+function extractMarkdownHeadings(markdown: string): Array<{ level: number; text: string }> {
+  const out: Array<{ level: number; text: string }> = [];
+  let inFence = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    if (line.trim().startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    if (m) {
+      out.push({ level: m[1].length, text: m[2].trim() });
+    }
+  }
+  return out;
+}
+
+function resolveNoteEntry(notes: VaultEntry[], noteRef: string): VaultEntry | undefined {
+  const norm = noteRef.replace(/\.md$/i, "").toLowerCase();
+  return (
+    notes.find((e) => e.relPath.replace(/\.md$/i, "").toLowerCase() === norm) ??
+    notes.find((e) => e.name.replace(/\.md$/i, "").toLowerCase() === norm)
+  );
+}
+
+export async function riddlenoteCompletionSource(
+  context: CompletionContext,
+  getVaultEntries: () => VaultEntry[],
+  getVaultPath: () => string = () => ""
+): Promise<CompletionResult | null> {
+  const { inCodeFence, inDisplayMathBlock, inLineMath } = getBlockContext(context);
+  const inMath = inDisplayMathBlock || inLineMath;
+
+  if (!inCodeFence && !inMath) {
+    const embedMatch = context.matchBefore(/!\[\[([^\]|\n]*)$/);
+    if (embedMatch) {
+      const after = context.state.doc.sliceString(context.pos, context.pos + 2);
+      const closing = after === "]]" ? "" : "]]";
+      const files = getVaultEntries().filter((e) => !e.isDir);
+      return {
+        from: embedMatch.from + 3,
+        validFor: /^[^\]|\n]*$/,
+        options: files.map((entry) => {
+          const folder = entry.relPath.includes("/")
+            ? entry.relPath.slice(0, entry.relPath.lastIndexOf("/"))
+            : "";
+          const extTag = entry.ext ? entry.ext.toUpperCase() : "FILE";
+          return {
+            label: entry.name,
+            detail: folder ? `${folder} · ${extTag}` : extTag,
+            type: "file",
+            boost: entry.ext === "md" ? 0 : 10,
+            apply: `${entry.relPath}${closing}`,
+          };
+        }),
+      };
+    }
+
+    const wikiMatch = context.matchBefore(/\[\[([^\]|\n]*)$/);
+    if (wikiMatch) {
+      const prevChar =
+        wikiMatch.from > 0
+          ? context.state.doc.sliceString(wikiMatch.from - 1, wikiMatch.from)
+          : "";
+      if (prevChar !== "!") {
+        const after = context.state.doc.sliceString(context.pos, context.pos + 2);
+        const closing = after === "]]" ? "" : "]]";
+        const notes = getVaultEntries().filter((e) => !e.isDir && e.ext === "md");
+        const inner = wikiMatch.text.slice(2);
+        const hashIdx = inner.indexOf("#");
+
+        if (hashIdx >= 0) {
+          const notePart = inner.slice(0, hashIdx).trim();
+          let sourceText = "";
+          if (!notePart) {
+            sourceText = context.state.doc.toString();
+          } else {
+            const targetEntry = resolveNoteEntry(notes, notePart);
+            const vp = getVaultPath();
+            if (targetEntry && vp) {
+              try {
+                sourceText = await readVaultFile(vp, targetEntry.relPath);
+              } catch {
+                sourceText = "";
+              }
+            }
+          }
+          const headings = extractMarkdownHeadings(sourceText);
+          if (headings.length === 0) return null;
+          return {
+            from: wikiMatch.from + 2 + hashIdx + 1,
+            validFor: /^[^\]|\n]*$/,
+            options: headings.map((h) => ({
+              label: h.text,
+              detail: `H${h.level}`,
+              type: "property",
+              apply: `${h.text}${closing}`,
+            })),
+          };
+        }
+
+        const nameCounts = new Map<string, number>();
+        for (const entry of notes) {
+          const short = entry.name.replace(/\.md$/i, "").toLowerCase();
+          nameCounts.set(short, (nameCounts.get(short) ?? 0) + 1);
+        }
+
+        return {
+          from: wikiMatch.from + 2,
+          validFor: /^[^\]|#\n]*$/,
+          options: notes.map((entry) => {
+            const shortName = entry.name.replace(/\.md$/i, "");
+            const fullPath = entry.relPath.replace(/\.md$/i, "");
+            const isUnique = (nameCounts.get(shortName.toLowerCase()) ?? 0) <= 1;
+            const target = isUnique ? shortName : fullPath;
+            const folder = entry.relPath.includes("/")
+              ? entry.relPath.slice(0, entry.relPath.lastIndexOf("/"))
+              : "";
+            return {
+              label: shortName,
+              detail: folder || "Note",
+              type: "class",
+              apply: `${target}${closing}`,
+            };
+          }),
+        };
+      }
+    }
+  }
+
+  const mathCmd = context.matchBefore(
+    inMath ? /\\[a-zA-Z{]*$/ : /\\[a-zA-Z{]+$/
+  );
+  if (mathCmd && !inCodeFence) {
+    return {
+      from: mathCmd.from,
+      validFor: /^\\[a-zA-Z{]*$/,
+      options: MATH_COMPLETIONS,
+    };
+  }
+
+  if (inMath && !inCodeFence) {
+    const bareCmd = context.matchBefore(/[a-zA-Z]{2,}$/);
+    const precededByBackslash =
+      bareCmd &&
+      bareCmd.from > 0 &&
+      context.state.sliceDoc(bareCmd.from - 1, bareCmd.from) === "\\";
+    if (bareCmd && !precededByBackslash) {
+      // Don't offer commands while writing prose inside \text{...}.
+      const before = context.state.sliceDoc(
+        Math.max(0, bareCmd.from - 400),
+        bareCmd.from
+      );
+      const textOpen = before.lastIndexOf("\\text{");
+      const insideText =
+        textOpen >= 0 && !before.slice(textOpen + 6).includes("}");
+      const typed = bareCmd.text.toLowerCase();
+      const options = insideText
+        ? []
+        : MATH_BARE_COMPLETIONS.filter((option) =>
+            option.label.toLowerCase().startsWith(typed)
+          );
+      if (options.length > 0) {
+        return {
+          from: bareCmd.from,
+          validFor: /^[a-zA-Z]*$/,
+          options,
+        };
+      }
+    }
+  }
+
+  if (inMath && context.explicit) {
+    return {
+      from: context.pos,
+      options: MATH_COMPLETIONS,
+    };
+  }
+
+  if (!inCodeFence && !inMath) {
+    const calloutMatch = context.matchBefore(/^>\s*\[![a-zA-Z0-9_-]*$/);
+    if (calloutMatch) {
+      const markerOffset = calloutMatch.text.indexOf("[!") + 2;
+      const after = context.state.doc.sliceString(context.pos, context.pos + 1);
+      const closing = after === "]" ? "" : "] ";
+      return {
+        from: calloutMatch.from + markerOffset,
+        validFor: /^[a-zA-Z0-9_-]*$/,
+        options: CALLOUT_TYPES.map((c) => ({
+          label: c.label,
+          detail: c.detail,
+          type: "keyword",
+          apply: `${c.label}${closing}`,
+        })),
+      };
+    }
+
+    const fenceMatch = context.matchBefore(/^```[a-zA-Z0-9:_-]*$/);
+    if (fenceMatch) {
+      return {
+        from: fenceMatch.from + 3,
+        validFor: /^[a-zA-Z0-9:_-]*$/,
+        options: FENCE_COMPLETIONS,
+      };
+    }
+
+    const slashMatch = context.matchBefore(/(?:^|\s)(\/[a-zA-Z0-9_-]*)$/);
+    if (slashMatch) {
+      const slashIdx = slashMatch.text.lastIndexOf("/");
+      return {
+        from: slashMatch.from + slashIdx,
+        validFor: /^\/[a-zA-Z0-9_-]*$/,
+        options: SLASH_COMPLETIONS,
+      };
+    }
+  }
+
+  return null;
+}
+
+const autocompleteTheme = EditorView.theme({
+  ".cm-tooltip.cm-tooltip-autocomplete": {
+    backgroundColor: "var(--rn-surface-elevated)",
+    color: "var(--ui-foreground)",
+    border: "var(--rn-hairline)",
+    borderRadius: "6px",
+    fontFamily: "var(--rn-font-mono)",
+    fontSize: "0.9rem",
+    lineHeight: "1.45",
+    overflow: "hidden",
+    minWidth: "260px",
+  },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul": {
+    fontFamily: "inherit",
+    maxHeight: "18rem",
+  },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li": {
+    padding: "0.42rem 0.75rem",
+    display: "flex",
+    alignItems: "center",
+    gap: "0.6rem",
+    color: "var(--ui-foreground)",
+  },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {
+    backgroundColor: "var(--rn-accent-soft)",
+    color: "var(--ui-foreground)",
+  },
+  ".cm-tooltip-autocomplete .cm-completionLabel": {
+    fontWeight: "500",
+    color: "inherit",
+  },
+  ".cm-tooltip-autocomplete .cm-completionMatchedText": {
+    color: "var(--rn-accent)",
+    fontWeight: "600",
+    textDecoration: "none",
+  },
+  ".cm-tooltip-autocomplete .cm-completionDetail": {
+    color: "var(--ui-muted-foreground)",
+    fontSize: "0.78rem",
+    fontStyle: "normal",
+    marginLeft: "auto",
+  },
+});
+
+export function createRiddlenoteAutocomplete(options: {
+  getVaultEntries: () => VaultEntry[];
+  getVaultPath?: () => string;
+}): Extension {
+  return [
+    autocompleteTheme,
+    autocompletion({
+      activateOnTyping: true,
+      closeOnBlur: true,
+      maxRenderedOptions: 40,
+      override: [
+        (ctx) =>
+          riddlenoteCompletionSource(
+            ctx,
+            options.getVaultEntries,
+            options.getVaultPath
+          ),
+      ],
+    }),
+    Prec.highest(
+      keymap.of([
+        {
+          key: "Tab",
+          run: (view) => acceptCompletion(view) || nextSnippetField(view),
+        },
+        {
+          key: "Shift-Tab",
+          run: prevSnippetField,
+        },
+        ...completionKeymap,
+      ])
+    ),
+  ];
+}

@@ -1,0 +1,196 @@
+import { readVaultFile } from "$lib/api/vault";
+import type { VaultEntry } from "$lib/types";
+import {
+  displayLinkTarget,
+  noteLabel,
+  parseFile,
+  resolveLink,
+  type FileMeta,
+  type LinkRef,
+} from "./links";
+
+export interface TagGroup {
+  tag: string;
+  notes: string[];
+}
+
+export interface PropertyGroup {
+  key: string;
+  values: Array<{ value: string; notes: string[] }>;
+}
+
+const TEXT_EXTS = new Set(["md", "markdown", "txt"]);
+
+export class VaultIndex {
+  files = $state<Record<string, FileMeta>>({});
+  loading = $state(false);
+  error = $state("");
+
+  private vaultPath = "";
+  private generation = 0;
+  private overrides = new Map<string, string>();
+  private signature = "";
+
+  async load(vaultPath: string, entries: VaultEntry[], force = false) {
+    const notes = entries
+      .filter((entry) => !entry.isDir && TEXT_EXTS.has(entry.ext))
+      .map((entry) => entry.relPath)
+      .sort();
+    const signature = `${vaultPath}::${notes.join("\n")}`;
+    if (!force && signature === this.signature) return;
+    this.signature = signature;
+    this.vaultPath = vaultPath;
+    const generation = ++this.generation;
+    this.loading = true;
+    this.error = "";
+
+    const next: Record<string, FileMeta> = {};
+    const existing = this.files;
+    await Promise.all(
+      notes.map(async (relPath) => {
+        const override = this.overrides.get(relPath);
+        if (override !== undefined) {
+          next[relPath] = parseFile(override);
+          return;
+        }
+        if (!force && existing[relPath]) {
+          next[relPath] = existing[relPath];
+          return;
+        }
+        try {
+          const content = await readVaultFile(vaultPath, relPath);
+          next[relPath] = parseFile(content);
+        } catch (err) {
+          this.error = String(err);
+        }
+      })
+    );
+    if (generation !== this.generation) return;
+    this.files = next;
+    this.loading = false;
+  }
+
+  setContent(relPath: string, content: string) {
+    this.overrides.set(relPath, content);
+    this.files = { ...this.files, [relPath]: parseFile(content) };
+  }
+
+  forget(relPath: string) {
+    this.overrides.delete(relPath);
+    if (this.files[relPath]) {
+      const next = { ...this.files };
+      delete next[relPath];
+      this.files = next;
+    }
+    this.signature = "";
+  }
+
+  paths(): string[] {
+    return Object.keys(this.files).sort();
+  }
+
+  labels(): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const path of this.paths()) map.set(path, noteLabel(path));
+    return map;
+  }
+
+  outgoing(relPath: string | null): LinkRef[] {
+    if (!relPath) return [];
+    const meta = this.files[relPath];
+    if (!meta) return [];
+    const files = this.paths();
+    const seen = new Set<string>();
+    const refs: LinkRef[] = [];
+    for (const target of meta.links) {
+      const resolved = resolveLink(target, files);
+      const key = `${target}::${resolved ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      refs.push({ target: displayLinkTarget(target), resolved });
+    }
+    return refs.sort((a, b) => a.target.localeCompare(b.target));
+  }
+
+  incoming(relPath: string | null): string[] {
+    if (!relPath) return [];
+    const files = this.paths();
+    const result: string[] = [];
+    for (const [path, meta] of Object.entries(this.files)) {
+      if (path === relPath) continue;
+      if (meta.links.some((target) => resolveLink(target, files) === relPath)) {
+        result.push(path);
+      }
+    }
+    return result.sort();
+  }
+
+  neighbors(relPath: string | null): string[] {
+    const set = new Set<string>();
+    for (const ref of this.outgoing(relPath)) {
+      if (ref.resolved) set.add(ref.resolved);
+    }
+    for (const path of this.incoming(relPath)) set.add(path);
+    set.delete(relPath ?? "");
+    return [...set].sort();
+  }
+
+  tags(relPath: string | null): string[] {
+    if (!relPath) return [];
+    return [...(this.files[relPath]?.tags ?? [])].sort();
+  }
+
+  tagGroups(): TagGroup[] {
+    const map = new Map<string, Set<string>>();
+    for (const [path, meta] of Object.entries(this.files)) {
+      for (const tag of meta.tags) {
+        if (!map.has(tag)) map.set(tag, new Set());
+        map.get(tag)?.add(path);
+      }
+    }
+    return [...map.entries()]
+      .map(([tag, notes]) => ({ tag, notes: [...notes].sort() }))
+      .sort((a, b) => a.tag.localeCompare(b.tag));
+  }
+
+  propertyGroups(): PropertyGroup[] {
+    const map = new Map<string, Map<string, Set<string>>>();
+    for (const [path, meta] of Object.entries(this.files)) {
+      for (const { key, value } of meta.properties) {
+        if (!map.has(key)) map.set(key, new Map());
+        const values = map.get(key)!;
+        for (const part of splitValue(value)) {
+          if (!values.has(part)) values.set(part, new Set());
+          values.get(part)?.add(path);
+        }
+      }
+    }
+    return [...map.entries()]
+      .map(([key, values]) => ({
+        key,
+        values: [...values.entries()]
+          .map(([value, notes]) => ({ value, notes: [...notes].sort() }))
+          .sort((a, b) => a.value.localeCompare(b.value)),
+      }))
+      .sort((a, b) => a.key.localeCompare(b.key));
+  }
+}
+
+export function splitValue(value: string): string[] {
+  const trimmed = value.trim();
+  if (!trimmed) return [""];
+  if (/^\[[^\]]*\]$/.test(trimmed)) {
+    return trimmed
+      .replace(/^\[|\]$/g, "")
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+  }
+  if (trimmed.includes(",")) {
+    return trimmed
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+  }
+  return [trimmed];
+}
