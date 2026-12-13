@@ -93,8 +93,8 @@
   {:else}
     <div class="rn-perm-body">
       <div class="rn-perm-card">
-        <div class="rn-row" style="justify-content: space-between;">
-          <div>
+        <div class="rn-row" style="justify-content: space-between; flex-wrap: wrap;">
+          <div style="min-width: 0; flex: 1;">
             <div class="rn-setting-title">Scope: {activeShare.scope}</div>
             <div class="rn-note-path">{activeShare.targetPath || "Whole vault"}</div>
           </div>
@@ -107,8 +107,8 @@
 
       {#if activeShare.scope === "file"}
         <div class="rn-perm-card">
-          <div class="rn-row" style="justify-content: space-between;">
-            <div>
+          <div class="rn-row" style="justify-content: space-between; flex-wrap: nowrap;">
+            <div style="min-width: 0; flex: 1;">
               <div class="rn-setting-title">Share linked media</div>
               <div class="rn-setting-desc">
                 Off: pasted images stay inline as base64.
@@ -132,8 +132,8 @@
       {:else}
         {#each activeShare.peers as peer (peer.nodeId)}
           <div class="rn-perm-card">
-            <div class="rn-row" style="justify-content: space-between;">
-              <strong>{peer.name}</strong>
+            <div class="rn-row" style="justify-content: space-between; flex-wrap: wrap;">
+              <strong style="min-width: 0; overflow-wrap: anywhere;">{peer.name}</strong>
               <span class="rn-prop-chip">{peer.role}</span>
             </div>
             <div class="rn-perm-checklist">

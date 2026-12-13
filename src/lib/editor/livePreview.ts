@@ -1224,9 +1224,12 @@ function buildDecorations(
     }
 
     // Lists + Unified Indent Guides
-    const listLineMatch = line.text.match(/^([ \t]*)(?:([-*]\s+)(\[[^\]\n]\]\s+)?|(\d+\.\s+))/);
+    const listLineMatch = line.text.match(/^([ \t]*)(?:([-*+]\s+)|(\d+[.)]\s+))/);
     if (listLineMatch) {
       const leading = listLineMatch[1];
+      const bulletMarker = listLineMatch[2];
+      const orderedMarker = listLineMatch[3];
+      const markerText = bulletMarker ?? orderedMarker ?? "";
       const expandedLen = leading.replace(/\t/g, "    ").length;
       const indentLevel = expandedLen > 0 ? Math.max(1, Math.round(expandedLen / 3)) : 0;
 
@@ -1238,19 +1241,40 @@ function buildDecorations(
         });
       }
 
-      const taskMatch = line.text.match(/^([ \t]*[-*]\s+)(\[([^\]\n])\])(\s+|$)/);
-      const taskStatus = taskMatch ? getTaskStatus(taskMatch[3]) : null;
+      const afterMarker = line.text.slice(leading.length + markerText.length);
+      const taskMatch = afterMarker.match(/^(\[([^\]\n])\])(\s+|$)/);
+      const taskStatus = taskMatch ? getTaskStatus(taskMatch[2]) : null;
       if (taskMatch && taskStatus) {
-        const prefixStart = line.from + leading.length;
-        const bracketStart = line.from + taskMatch[1].length;
+        const markerStart = line.from + leading.length;
+        const bracketStart = markerStart + markerText.length;
         const bracketEnd = bracketStart + 3;
-        const afterSpaceEnd = bracketEnd + taskMatch[4].length;
+        const afterSpaceEnd = bracketEnd + taskMatch[3].length;
+
+        if (orderedMarker) {
+          const numLabel = orderedMarker.trim();
+          if (!cursorOverlaps(markerStart, bracketStart)) {
+            items.push({
+              from: markerStart,
+              to: bracketStart,
+              deco: Decoration.replace({ widget: new OrderedNumWidget(numLabel) }),
+            });
+          } else {
+            items.push({
+              from: markerStart,
+              to: bracketStart,
+              deco: Decoration.mark({
+                class: taskStatus.done ? "cm-rn-list-num cm-rn-task-done" : "cm-rn-list-num",
+              }),
+            });
+          }
+        }
+
         // Always replace the marker: leaving it as raw text when the cursor is
         // nearby makes the markdown parser treat `[x]`, `[/]`, ... as links
         // (shortcut reference syntax) and underline them. Editing goes through
         // the right-click status picker instead.
         items.push({
-          from: prefixStart,
+          from: orderedMarker ? bracketStart : markerStart,
           to: afterSpaceEnd,
           deco: Decoration.replace({
             widget:
@@ -1279,9 +1303,9 @@ function buildDecorations(
             deco: Decoration.mark({ class: "cm-rn-task-done" }),
           });
         }
-      } else if (listLineMatch[2]) {
+      } else if (bulletMarker) {
         const bStart = line.from + leading.length;
-        const bEnd = bStart + listLineMatch[2].length;
+        const bEnd = bStart + bulletMarker.length;
         if (!cursorOverlaps(bStart, bEnd)) {
           items.push({
             from: bStart,
@@ -1295,10 +1319,10 @@ function buildDecorations(
             deco: Decoration.mark({ class: "cm-rn-syntax" }),
           });
         }
-      } else if (listLineMatch[4]) {
+      } else if (orderedMarker) {
         const oStart = line.from + leading.length;
-        const oEnd = oStart + listLineMatch[4].length;
-        const numLabel = listLineMatch[4].trim();
+        const oEnd = oStart + orderedMarker.length;
+        const numLabel = orderedMarker.trim();
         if (!cursorOverlaps(oStart, oEnd)) {
           items.push({
             from: oStart,

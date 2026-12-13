@@ -6,6 +6,7 @@
     history,
     historyKeymap,
     indentWithTab,
+    invertedEffects,
     redo,
     undo,
   } from "@codemirror/commands";
@@ -33,7 +34,7 @@
     shareRelativePath,
     shouldStoreImageAsBase64,
   } from "$lib/collab/collab.svelte";
-  import { Compartment, EditorState, type StateEffect } from "@codemirror/state";
+  import { Compartment, EditorState, StateEffect } from "@codemirror/state";
   import { EditorView, keymap } from "@codemirror/view";
   import { createRiddlenoteAutocomplete } from "$lib/editor/autocomplete";
   import { createMarkdownFoldingExtension } from "$lib/editor/folding";
@@ -90,10 +91,13 @@
     type EditorMenuItem,
   } from "$lib/editor/contextMenu";
   import { extractFrontmatter } from "$lib/markdown/renderer";
+  import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
   import ImageLightbox from "./ImageLightbox.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
+  import PropertiesPanel from "./PropertiesPanel.svelte";
+  import type { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
   import type { EditorViewMode, VaultEntry } from "$lib/types";
 
   interface Props {
@@ -108,11 +112,13 @@
     allowInlineJs?: boolean;
     deviceName?: string;
     vaultEntries?: VaultEntry[];
+    vaultIndex?: VaultIndex;
     headingTarget?: { relPath: string; heading: string; nonce: number } | null;
     rawCode?: boolean;
     onChange: (next: string) => void;
     onSave: () => void;
     onOpenWikilink: (target: string) => void;
+    onRename?: (nextTitle: string) => Promise<void> | void;
   }
 
   let {
@@ -127,40 +133,53 @@
     allowInlineJs = false,
     deviceName = "",
     vaultEntries = [],
+    vaultIndex,
     headingTarget = null,
     rawCode = false,
     onChange,
     onSave,
     onOpenWikilink,
+    onRename,
   }: Props = $props();
 
   let ext = $derived(relPath.split(".").pop()?.toLowerCase() ?? "md");
   let isMarkdown = $derived(ext === "md");
+  let isPdf = $derived(ext === "pdf");
   let isPreview = $derived(viewMode === "preview");
   let noteTitle = $derived(
     relPath.split("/").pop()?.replace(/\.md$/i, "") ?? relPath
   );
+  let titleDraft = $state("");
+  let titleInputEl = $state<HTMLInputElement | null>(null);
+
+  $effect(() => {
+    titleDraft = noteTitle;
+  });
+
+  async function commitTitleEdit() {
+    const next = titleDraft.trim();
+    if (!onRename || !next) {
+      titleDraft = noteTitle;
+      return;
+    }
+    if (next === noteTitle) return;
+    await onRename(next);
+  }
+
+  function cancelTitleEdit() {
+    titleDraft = noteTitle;
+    titleInputEl?.blur();
+  }
 
   let parsedFm = $derived(
     isMarkdown ? extractFrontmatter(content) : { entries: [], body: content }
   );
+  let noteCssClasses = $derived(extractNoteCssClasses(parsedFm.entries));
   let frontmatterPrefix = $derived.by(() => {
     if (!isMarkdown) return "";
     const m = content.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/);
     return m ? m[0] : "";
   });
-  function isListValue(value: string): boolean {
-    return /^\[[^\]]*\]$/.test(value.trim());
-  }
-
-  function parseListValue(value: string): string[] {
-    return value
-      .trim()
-      .replace(/^\[|\]$/g, "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
 
   const mobileQuery = new MediaQuery("max-width: 768px");
   const isMobile = $derived(mobileQuery.current);
@@ -168,6 +187,44 @@
   let keyboardOpen = $state(false);
   let keyboardInset = $state(0);
   let headingSheetOpen = $state(false);
+  let scrollShellEl = $state<HTMLDivElement | null>(null);
+
+  function centerCaretInMobileViewport(mode: "center" | "ensure") {
+    if (!isMobile || isPreview || !cmView || !scrollShellEl) return;
+    const head = cmView.state.selection.main.head;
+    const coords = cmView.coordsAtPos(head);
+    if (!coords) return;
+
+    const scrollRect = scrollShellEl.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const ribbonHeight = keyboardOpen ? 48 : 0;
+    const visibleTop = Math.max(scrollRect.top, vv ? vv.offsetTop : 0);
+    const visibleBottom = Math.min(
+      scrollRect.bottom,
+      (vv ? vv.offsetTop + vv.height : window.innerHeight) - ribbonHeight
+    );
+    if (visibleBottom <= visibleTop + 20) return;
+
+    if (mode === "center") {
+      const visibleCenter = (visibleTop + visibleBottom) / 2;
+      const caretCenter = (coords.top + coords.bottom) / 2;
+      const delta = caretCenter - visibleCenter;
+      if (Math.abs(delta) > 4) {
+        scrollShellEl.scrollTop = Math.max(0, scrollShellEl.scrollTop + delta);
+      }
+      return;
+    }
+
+    const margin = 24;
+    if (coords.bottom > visibleBottom - margin) {
+      scrollShellEl.scrollTop += coords.bottom - (visibleBottom - margin);
+    } else if (coords.top < visibleTop + margin) {
+      scrollShellEl.scrollTop = Math.max(
+        0,
+        scrollShellEl.scrollTop - (visibleTop + margin - coords.top)
+      );
+    }
+  }
 
   $effect(() => {
     if (!isMobile) {
@@ -183,13 +240,19 @@
     let lastHeight = viewport.height;
     const update = () => {
       const height = viewport.height;
+      const wasOpen = keyboardOpen;
       if (height < lastHeight - 80) keyboardOpen = true;
       else if (height > lastHeight + 80) keyboardOpen = false;
       lastHeight = height;
-      keyboardInset = Math.max(
+      const nextInset = Math.max(
         0,
         window.innerHeight - height - viewport.offsetTop
       );
+      const insetChanged = Math.abs(nextInset - keyboardInset) > 2;
+      keyboardInset = nextInset;
+      if (keyboardOpen && editorFocused && (!wasOpen || insetChanged)) {
+        requestAnimationFrame(() => centerCaretInMobileViewport("center"));
+      }
     };
     update();
     viewport.addEventListener("resize", update);
@@ -200,12 +263,19 @@
     };
   });
 
+  $effect(() => {
+    if (isMobile && editorFocused && keyboardOpen && !isPreview) {
+      requestAnimationFrame(() => centerCaretInMobileViewport("center"));
+    }
+  });
+
   let cmHostEl = $state<HTMLDivElement | null>(null);
   let cmView = $state.raw<EditorView | null>(null);
   let mountedKey = "";
   const modeCompartment = new Compartment();
   const themeCompartment = new Compartment();
   const collabCompartment = new Compartment();
+  const setFrontmatterEffect = StateEffect.define<{ prev: string; next: string }>();
 
   const COLLAB_PALETTE = [
     { color: "#b45309", light: "rgba(180, 83, 9, 0.22)" },
@@ -386,7 +456,13 @@
   function editorTheme(dark: boolean) {
     return EditorView.theme(
       {
-        ".cm-content": { caretColor: "var(--rn-accent)" },
+        "&": { overflow: "visible" },
+        ".cm-scroller": { overflow: "visible" },
+        ".cm-content": {
+          padding: "0 0 0 1.4rem",
+          caretColor: "var(--rn-accent)",
+        },
+        ".cm-line": { padding: "2px 0" },
         ".cm-cursor, .cm-dropCursor": {
           borderLeftColor: "var(--rn-accent)",
         },
@@ -569,28 +645,6 @@
       submenuTimer = null;
     }
   }
-  let addingProp = $state(false);
-  let newPropKey = $state("");
-  let newPropVal = $state("");
-  let editingKey = $state<string | null>(null);
-  let editKey = $state("");
-  let editValue = $state("");
-  let editFocusTarget = $state<"key" | "value">("value");
-  let editKeyInputEl = $state<HTMLInputElement | null>(null);
-  let editValueInputEl = $state<HTMLInputElement | null>(null);
-  let addKeyInputEl = $state<HTMLInputElement | null>(null);
-  let addingListItemKey = $state<string | null>(null);
-  let newListItem = $state("");
-
-  $effect(() => {
-    if (editingKey === null) return;
-    const el = editFocusTarget === "key" ? editKeyInputEl : editValueInputEl;
-    el?.focus();
-  });
-
-  $effect(() => {
-    if (addingProp) addKeyInputEl?.focus();
-  });
 
   $effect(() => {
     const host = cmHostEl;
@@ -622,6 +676,17 @@
       doc: initialDoc,
       extensions: [
         history(),
+        invertedEffects.of((tr) => {
+          const out: StateEffect<unknown>[] = [];
+          for (const e of tr.effects) {
+            if (e.is(setFrontmatterEffect)) {
+              out.push(
+                setFrontmatterEffect.of({ prev: e.value.next, next: e.value.prev })
+              );
+            }
+          }
+          return out;
+        }),
         markdown({ base: markdownLanguage, codeLanguages: languages }),
         createSyntaxHighlightExtension(),
         EditorView.lineWrapping,
@@ -697,10 +762,33 @@
             ]),
 
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          let fmEffect: { prev: string; next: string } | null = null;
+          for (const tr of update.transactions) {
+            for (const e of tr.effects) {
+              if (e.is(setFrontmatterEffect)) {
+                fmEffect = e.value;
+              }
+            }
+          }
+          if (fmEffect) {
+            if (pendingChangeTimer) {
+              clearTimeout(pendingChangeTimer);
+              pendingChangeTimer = null;
+            }
+            onChange(`${fmEffect.next}${update.state.doc.toString()}`);
+          } else if (update.docChanged) {
             const nextBody = update.state.doc.toString();
             const prefix = untrack(() => frontmatterPrefix);
             scheduleOnChange(prefix ? `${prefix}${nextBody}` : nextBody);
+          }
+          if (
+            (update.selectionSet || update.docChanged) &&
+            isMobile &&
+            editorFocused &&
+            keyboardOpen &&
+            !isPreview
+          ) {
+            requestAnimationFrame(() => centerCaretInMobileViewport("ensure"));
           }
         }),
       ],
@@ -1009,119 +1097,30 @@
     }
   });
 
-  function removeProperty(key: string) {
-    rebuildFrontmatter(parsedFm.entries.filter((e) => e.key !== key));
-  }
-
-  function removeListItem(key: string, item: string) {
-    const entry = parsedFm.entries.find((e) => e.key === key);
-    if (!entry) return;
-    const items = parseListValue(entry.value).filter((i) => i !== item);
-    const fmEntries =
-      items.length === 0
-        ? parsedFm.entries.filter((e) => e.key !== key)
-        : parsedFm.entries.map((e) =>
-            e.key === key ? { key: e.key, value: `[${items.join(", ")}]` } : e
-          );
-    rebuildFrontmatter(fmEntries);
-  }
-
-  function addListItem(key: string) {
-    const item = newListItem.trim();
-    addingListItemKey = null;
-    newListItem = "";
-    if (!item) return;
-    const entry = parsedFm.entries.find((e) => e.key === key);
-    if (!entry) return;
-    const items = parseListValue(entry.value);
-    if (items.includes(item)) return;
-    items.push(item);
-    rebuildFrontmatter(
-      parsedFm.entries.map((e) =>
-        e.key === key ? { key: e.key, value: `[${items.join(", ")}]` } : e
-      )
-    );
-  }
-
-  function startEdit(
-    prop: { key: string; value: string },
-    target: "key" | "value" = "value"
-  ) {
-    editingKey = prop.key;
-    editKey = prop.key;
-    editValue = prop.value;
-    editFocusTarget = target;
-  }
-
-  function commitEdit() {
-    const originalKey = editingKey;
-    if (originalKey === null) return;
-    const newKey = editKey.trim();
-    const value = editValue.trim();
-    editingKey = null;
-    editKey = "";
-    editValue = "";
-    if (!newKey || newKey.includes(":")) return; // invalid key: revert edit
-    const fmEntries = parsedFm.entries
-      .filter(
-        (e) =>
-          e.key === originalKey || e.key.toLowerCase() !== newKey.toLowerCase()
-      )
-      .map((e) => (e.key === originalKey ? { key: newKey, value } : e));
-    rebuildFrontmatter(fmEntries);
-  }
-
-  function handleEditKeydown(event: KeyboardEvent) {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      commitEdit();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      editingKey = null;
-      editKey = "";
-      editValue = "";
-    }
-  }
-
-  function handleEditBlur(event: FocusEvent) {
-    const next = event.relatedTarget as HTMLElement | null;
-    if (
-      next &&
-      (next.classList.contains("rn-prop-key-input") ||
-        next.classList.contains("rn-prop-edit-input"))
-    ) {
-      return; // focus moving between the key and value fields
-    }
-    commitEdit();
-  }
-
-  function addProperty() {
-    const k = newPropKey.trim();
-    const v = newPropVal.trim();
-    if (!k || k.includes(":")) return;
-    const existing = parsedFm.entries.find(
-      (e) => e.key.toLowerCase() === k.toLowerCase()
-    );
-    addingProp = false;
-    newPropKey = "";
-    newPropVal = "";
-    if (existing) {
-      startEdit(existing);
-      return;
-    }
-    rebuildFrontmatter([...parsedFm.entries, { key: k, value: v }]);
-  }
-
   function rebuildFrontmatter(entries: Array<{ key: string; value: string }>) {
-    const body = cmView ? cmView.state.doc.toString() : parsedFm.body;
-    if (entries.length === 0) {
-      onChange(body);
+    const prevPrefix = frontmatterPrefix;
+    const nextPrefix =
+      entries.length === 0
+        ? ""
+        : `---\n${entries
+            .map((e) => (e.value ? `${e.key}: ${e.value}` : `${e.key}:`))
+            .join("\n")}\n---\n\n`;
+    if (prevPrefix === nextPrefix) return;
+
+    if (!cmView) {
+      const body = parsedFm.body;
+      onChange(nextPrefix ? `${nextPrefix}${body.replace(/^\n+/, "")}` : body);
       return;
     }
-    const fmBlock = `---\n${entries
-      .map((e) => (e.value ? `${e.key}: ${e.value}` : `${e.key}:`))
-      .join("\n")}\n---\n\n`;
-    onChange(`${fmBlock}${body.replace(/^\n+/, "")}`);
+
+    const body = cmView.state.doc.toString();
+    const leadingMatch = nextPrefix ? body.match(/^\n+/) : null;
+    cmView.dispatch({
+      ...(leadingMatch
+        ? { changes: { from: 0, to: leadingMatch[0].length, insert: "" } }
+        : {}),
+      effects: setFrontmatterEffect.of({ prev: prevPrefix, next: nextPrefix }),
+    });
   }
 
   function wrapSelection(prefix: string, suffix = prefix) {
@@ -1285,8 +1284,9 @@
   id="rn-editor-surface"
   data-rn-view={viewMode}
   data-rn-format-ribbon={isMobile && editorFocused && keyboardOpen && !isPreview}
+  style={isMobile ? `--rn-keyboard-inset: ${keyboardInset}px;` : undefined}
 >
-  {#if !isMarkdown && viewMode === "preview"}
+  {#if (!isMarkdown && viewMode === "preview") || isPdf}
     <MarkdownPreview
       {vaultPath}
       {relPath}
@@ -1308,12 +1308,35 @@
     </div>
   {:else}
     <div
-      class="rn-editor-scroll-shell"
+      class={noteCssClasses ? `rn-editor-scroll-shell ${noteCssClasses}` : "rn-editor-scroll-shell"}
+      bind:this={scrollShellEl}
       data-rn-preview-readonly={isPreview ? "true" : "false"}
     >
       <header class="rn-doc-header" data-rn-doc-header="true">
         <div class="rn-doc-title-row">
-          <h1 class="rn-doc-title">{noteTitle}</h1>
+          {#if onRename}
+            <input
+              bind:this={titleInputEl}
+              bind:value={titleDraft}
+              type="text"
+              class="rn-doc-title rn-doc-title-input"
+              aria-label="Note title"
+              spellcheck="false"
+              onblur={commitTitleEdit}
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitTitleEdit();
+                  titleInputEl?.blur();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelTitleEdit();
+                }
+              }}
+            />
+          {:else}
+            <h1 class="rn-doc-title">{noteTitle}</h1>
+          {/if}
           {#if activeCollabPeers.length > 0}
             <div class="rn-collab-presence-bar" title="Editing together live">
               {#each activeCollabPeers as peer (peer.nodeId)}
@@ -1336,172 +1359,14 @@
           </div>
         {/if}
         {#if showProperties && (!isPreview || parsedFm.entries.length > 0)}
-          <div class="rn-properties-panel" data-rn-properties="true">
-            <div class="rn-properties-heading">Properties</div>
-            {#each parsedFm.entries as prop (prop.key)}
-              {@const isTags = prop.key.toLowerCase() === "tags"}
-              {@const listItems = isListValue(prop.value) ? parseListValue(prop.value) : null}
-              <div class="rn-prop-row" data-rn-prop={prop.key}>
-                <span class="rn-prop-label">
-                  {#if isTags}
-                    <Tag size={13} />
-                  {/if}
-                  {#if !isPreview && editingKey === prop.key}
-                    <input
-                      class="rn-inline-input rn-prop-key-input"
-                      aria-label={`Property name ${prop.key}`}
-                      bind:value={editKey}
-                      bind:this={editKeyInputEl}
-                      onkeydown={handleEditKeydown}
-                      onblur={handleEditBlur}
-                    />
-                  {:else if !isPreview}
-                    <button
-                      type="button"
-                      class="rn-prop-key-button"
-                      aria-label={`Rename property ${prop.key}`}
-                      onclick={() => startEdit(prop, "key")}
-                    >
-                      {prop.key}
-                    </button>
-                  {:else}
-                    <span>{prop.key}</span>
-                  {/if}
-                </span>
-
-                {#if listItems !== null}
-                  <div class="rn-tag-list">
-                    {#each listItems as item (item)}
-                      <span class="rn-tag-pill">
-                        <span>{item}</span>
-                        {#if !isPreview}
-                          <button
-                            type="button"
-                            class="rn-tag-remove"
-                            aria-label={`Remove ${item} from ${prop.key}`}
-                            onclick={() => removeListItem(prop.key, item)}
-                          >
-                            <X size={11} />
-                          </button>
-                        {/if}
-                      </span>
-                    {/each}
-                    {#if !isPreview}
-                      {#if addingListItemKey === prop.key}
-                        <input
-                          class="rn-inline-input rn-prop-list-input"
-                          placeholder="add item"
-                          aria-label={`Add item to ${prop.key}`}
-                          bind:value={newListItem}
-                          onkeydown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              addListItem(prop.key);
-                            } else if (e.key === "Escape") {
-                              addingListItemKey = null;
-                              newListItem = "";
-                            }
-                          }}
-                          onblur={() => {
-                            if (newListItem.trim()) addListItem(prop.key);
-                            else addingListItemKey = null;
-                          }}
-                        />
-                      {:else}
-                        <button
-                          type="button"
-                          class="rn-tag-add"
-                          aria-label={`Add item to ${prop.key}`}
-                          onclick={() => {
-                            addingListItemKey = prop.key;
-                            newListItem = "";
-                          }}
-                        >
-                          <Plus size={11} />
-                        </button>
-                      {/if}
-                    {/if}
-                  </div>
-                {:else if editingKey === prop.key}
-                  <input
-                    class="rn-inline-input rn-prop-edit-input"
-                    aria-label={`Edit value of ${prop.key}`}
-                    bind:value={editValue}
-                    bind:this={editValueInputEl}
-                    onkeydown={handleEditKeydown}
-                    onblur={handleEditBlur}
-                  />
-                {:else if isPreview}
-                  <span class="rn-prop-value">{prop.value}</span>
-                {:else}
-                  <button
-                    type="button"
-                    class="rn-prop-value rn-prop-value-editable"
-                    aria-label={`Edit value of ${prop.key}`}
-                    onclick={() => startEdit(prop, "value")}
-                  >
-                    {#if prop.value}
-                      {prop.value}
-                    {:else}
-                      <span class="rn-prop-value-empty">empty</span>
-                    {/if}
-                  </button>
-                {/if}
-
-                {#if !isPreview && editingKey !== prop.key}
-                  <button
-                    type="button"
-                    class="rn-prop-delete"
-                    aria-label={`Delete property ${prop.key}`}
-                    onclick={() => removeProperty(prop.key)}
-                  >
-                    <Trash size={13} />
-                  </button>
-                {/if}
-              </div>
-            {/each}
-
-            {#if !isPreview}
-              {#if addingProp}
-                <form
-                  class="rn-prop-add-form"
-                  onsubmit={(e) => {
-                    e.preventDefault();
-                    addProperty();
-                  }}
-                >
-                  <input
-                    class="rn-inline-input"
-                    placeholder="key (e.g. tags)"
-                    bind:value={newPropKey}
-                    bind:this={addKeyInputEl}
-                  />
-                  <input
-                    class="rn-inline-input"
-                    placeholder="value (e.g. [work, note])"
-                    bind:value={newPropVal}
-                  />
-                  <button type="submit" class="rn-mini-btn">Add</button>
-                  <button
-                    type="button"
-                    class="rn-mini-btn"
-                    onclick={() => (addingProp = false)}
-                  >
-                    Cancel
-                  </button>
-                </form>
-              {:else}
-                <button
-                  type="button"
-                  class="rn-add-prop-btn"
-                  onclick={() => (addingProp = true)}
-                >
-                  <Plus size={13} />
-                  <span>Add property</span>
-                </button>
-              {/if}
-            {/if}
-          </div>
+          <PropertiesPanel
+            {vaultPath}
+            entries={parsedFm.entries}
+            {isPreview}
+            isMobile={mobileQuery.current}
+            {vaultIndex}
+            onUpdateEntries={rebuildFrontmatter}
+          />
         {/if}
       </header>
 

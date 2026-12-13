@@ -1,0 +1,964 @@
+<script lang="ts">
+  import { tick } from "svelte";
+  import {
+    CalendarBlank,
+    CaretDown,
+    CaretLeft,
+    CaretRight,
+    Check,
+    CheckSquare,
+    ClipboardText,
+    Clock,
+    Copy,
+    Hash,
+    Info,
+    ListBullets,
+    Plus,
+    Scissors,
+    Tag,
+    TextAlignLeft,
+    Trash,
+    X,
+  } from "phosphor-svelte";
+  import {
+    BUILTIN_PROPERTY_SUGGESTIONS,
+    convertValueForType,
+    formatListValue,
+    inferPropertyType,
+    loadVaultPropertyTypes,
+    parseListValue,
+    PROPERTY_TYPE_OPTIONS,
+    saveVaultPropertyTypes,
+    type PropertyType,
+  } from "$lib/markdown/propertyTypes";
+  import type { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
+  import { clampAbsoluteMenu, clampFixedMenu } from "$lib/utils/clampMenu";
+
+  interface Props {
+    vaultPath: string;
+    entries: Array<{ key: string; value: string }>;
+    isPreview: boolean;
+    isMobile: boolean;
+    vaultIndex?: VaultIndex;
+    onUpdateEntries: (next: Array<{ key: string; value: string }>) => void;
+  }
+
+  let {
+    vaultPath,
+    entries,
+    isPreview,
+    isMobile,
+    vaultIndex,
+    onUpdateEntries,
+  }: Props = $props();
+
+  let propsCollapsed = $state(false);
+  let typeOverrides = $state<Record<string, PropertyType>>({});
+  $effect(() => {
+    typeOverrides = loadVaultPropertyTypes(vaultPath);
+  });
+
+  function getPropType(key: string, value: string): PropertyType {
+    const lower = key.trim().toLowerCase();
+    return typeOverrides[lower] ?? inferPropertyType(key, value);
+  }
+
+  function setPropType(key: string, value: string, nextType: PropertyType) {
+    const lower = key.trim().toLowerCase();
+    const nextOverrides = { ...typeOverrides, [lower]: nextType };
+    typeOverrides = nextOverrides;
+    saveVaultPropertyTypes(vaultPath, nextOverrides);
+
+    const converted = convertValueForType(value, nextType);
+    if (converted !== value) {
+      updateValue(key, converted);
+    }
+  }
+
+  function updateValue(key: string, nextValue: string) {
+    onUpdateEntries(
+      entries.map((e) => (e.key === key ? { key: e.key, value: nextValue } : e))
+    );
+  }
+
+  function renameKey(oldKey: string, rawNewKey: string) {
+    const newKey = rawNewKey.trim();
+    if (!newKey || newKey.includes(":") || newKey === oldKey) return;
+    const next = entries
+      .filter(
+        (e) => e.key === oldKey || e.key.toLowerCase() !== newKey.toLowerCase()
+      )
+      .map((e) => (e.key === oldKey ? { key: newKey, value: e.value } : e));
+    onUpdateEntries(next);
+  }
+
+  function removeProperty(key: string) {
+    onUpdateEntries(entries.filter((e) => e.key !== key));
+  }
+
+  function removeListItem(key: string, item: string) {
+    const entry = entries.find((e) => e.key === key);
+    if (!entry) return;
+    const items = parseListValue(entry.value).filter((i) => i !== item);
+    updateValue(key, items.length === 0 ? "[]" : formatListValue(items));
+  }
+
+  function addListItem(key: string, rawItem: string) {
+    const item = rawItem.trim();
+    if (!item) return;
+    const entry = entries.find((e) => e.key === key);
+    if (!entry) return;
+    const items = parseListValue(entry.value);
+    if (items.includes(item)) return;
+    items.push(item);
+    updateValue(key, formatListValue(items));
+  }
+
+  // Indexed key & value suggestions from VaultIndex
+  let indexedPropertyGroups = $derived(vaultIndex ? vaultIndex.propertyGroups() : []);
+
+  let allKeySuggestions = $derived.by(() => {
+    const map = new Map<string, PropertyType>();
+    for (const b of BUILTIN_PROPERTY_SUGGESTIONS) {
+      map.set(b.key.toLowerCase(), b.defaultType);
+    }
+    for (const g of indexedPropertyGroups) {
+      const lower = g.key.toLowerCase();
+      if (!map.has(lower)) {
+        const sampleVal = g.values[0]?.value ?? "";
+        map.set(lower, getPropType(g.key, sampleVal));
+      }
+    }
+    const existingKeys = new Set(entries.map((e) => e.key.toLowerCase()));
+    const result: Array<{ key: string; type: PropertyType }> = [];
+    for (const g of indexedPropertyGroups) {
+      if (!existingKeys.has(g.key.toLowerCase())) {
+        result.push({ key: g.key, type: map.get(g.key.toLowerCase()) ?? "text" });
+      }
+    }
+    for (const b of BUILTIN_PROPERTY_SUGGESTIONS) {
+      if (
+        !existingKeys.has(b.key) &&
+        !result.some((r) => r.key.toLowerCase() === b.key)
+      ) {
+        result.push({ key: b.key, type: b.defaultType });
+      }
+    }
+    return result.sort((a, b) => a.key.localeCompare(b.key));
+  });
+
+  function getValueSuggestions(key: string, query: string, exclude: string[] = []): string[] {
+    const lowerKey = key.trim().toLowerCase();
+    const group = indexedPropertyGroups.find(
+      (g) => g.key.toLowerCase() === lowerKey
+    );
+    if (!group) return [];
+    const excluded = new Set(exclude.map((x) => x.toLowerCase()));
+    const q = query.trim().toLowerCase();
+    return group.values
+      .map((v) => v.value)
+      .filter((v) => v.trim().length > 0)
+      .filter((v) => !excluded.has(v.toLowerCase()))
+      .filter((v) => (!q ? true : v.toLowerCase().includes(q)))
+      .slice(0, 12);
+  }
+
+  // Key editing state
+  let editingKeyName = $state<string | null>(null);
+  let draftKeyName = $state("");
+
+  // Textarea auto-resize action
+  function autoResize(node: HTMLTextAreaElement, _value: string) {
+    const resize = () => {
+      node.style.height = "auto";
+      node.style.height = `${node.scrollHeight}px`;
+    };
+    resize();
+    node.addEventListener("input", resize);
+    return {
+      update() {
+        resize();
+      },
+      destroy() {
+        node.removeEventListener("input", resize);
+      },
+    };
+  }
+
+  // Value & list suggestion popover state
+  let activeSuggest = $state<
+    | { kind: "value"; key: string; query: string }
+    | { kind: "list"; key: string; query: string }
+    | { kind: "addKey"; query: string }
+    | null
+  >(null);
+  let suggestIndex = $state(0);
+  let listDrafts = $state<Record<string, string>>({});
+
+  let currentValueSuggestions = $derived.by(() => {
+    const suggest = activeSuggest;
+    if (!suggest) return [];
+    if (suggest.kind === "value") {
+      return getValueSuggestions(suggest.key, suggest.query);
+    }
+    if (suggest.kind === "list") {
+      const entry = entries.find((e) => e.key === suggest.key);
+      const existing = entry ? parseListValue(entry.value) : [];
+      return getValueSuggestions(suggest.key, suggest.query, existing);
+    }
+    return [];
+  });
+
+  let currentKeySuggestions = $derived.by(() => {
+    if (!activeSuggest || activeSuggest.kind !== "addKey") return [];
+    const q = activeSuggest.query.trim().toLowerCase();
+    return allKeySuggestions
+      .filter((s) => (!q ? true : s.key.toLowerCase().includes(q)))
+      .slice(0, 12);
+  });
+
+  // Add new property row
+  let addingProp = $state(false);
+  let newPropKey = $state("");
+  let addKeyInputEl = $state<HTMLInputElement | null>(null);
+
+  async function openAddProperty() {
+    addingProp = true;
+    newPropKey = "";
+    activeSuggest = { kind: "addKey", query: "" };
+    suggestIndex = 0;
+    await tick();
+    addKeyInputEl?.focus();
+  }
+
+  function commitAddProperty(chosenKey?: string, chosenType?: PropertyType) {
+    const k = (chosenKey ?? newPropKey).trim();
+    addingProp = false;
+    newPropKey = "";
+    activeSuggest = null;
+    if (!k || k.includes(":")) return;
+    const existing = entries.find((e) => e.key.toLowerCase() === k.toLowerCase());
+    if (existing) return;
+
+    const inferred = chosenType ?? getPropType(k, "");
+    const initialVal =
+      inferred === "list" || inferred === "tags"
+        ? "[]"
+        : inferred === "checkbox"
+          ? "false"
+          : "";
+    if (chosenType) {
+      const nextOverrides = { ...typeOverrides, [k.toLowerCase()]: chosenType };
+      typeOverrides = nextOverrides;
+      saveVaultPropertyTypes(vaultPath, nextOverrides);
+    }
+    onUpdateEntries([...entries, { key: k, value: initialVal }]);
+  }
+
+  // Context menu (desktop) / Bottom sheet (mobile) for property icon
+  let propMenu = $state<{
+    key: string;
+    value: string;
+    type: PropertyType;
+    x: number;
+    y: number;
+  } | null>(null);
+  let propMenuSubmenu = $state(false);
+  let sheetView = $state<"main" | "type">("main");
+
+  function openPropMenu(
+    event: MouseEvent,
+    prop: { key: string; value: string },
+    type: PropertyType
+  ) {
+    event.stopPropagation();
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = Math.min(rect.left, window.innerWidth - 220);
+    const y = Math.min(rect.bottom + 4, window.innerHeight - 240);
+    propMenu = { key: prop.key, value: prop.value, type, x, y };
+    propMenuSubmenu = false;
+    sheetView = "main";
+  }
+
+  function closePropMenu() {
+    propMenu = null;
+    propMenuSubmenu = false;
+    sheetView = "main";
+  }
+
+  async function copyProp(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value ? `${key}: ${value}` : `${key}:`);
+    } catch {
+      // clipboard unavailable
+    }
+    closePropMenu();
+  }
+
+  async function cutProp(key: string, value: string) {
+    await copyProp(key, value);
+    removeProperty(key);
+  }
+
+  async function pasteIntoProp(key: string) {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (text) {
+        const colon = text.indexOf(":");
+        const val =
+          colon > 0 && text.slice(0, colon).trim().toLowerCase() === key.toLowerCase()
+            ? text.slice(colon + 1).trim()
+            : text;
+        updateValue(key, val);
+      }
+    } catch {
+      // clipboard unavailable
+    }
+    closePropMenu();
+  }
+
+  $effect(() => {
+    if (!propMenu || isMobile) return;
+    const onOutside = () => closePropMenu();
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closePropMenu();
+    };
+    window.addEventListener("click", onOutside);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      window.removeEventListener("click", onOutside);
+      window.removeEventListener("keydown", onEsc);
+    };
+  });
+</script>
+
+{#snippet propIcon(type: PropertyType, size = 14)}
+  {#if type === "tags"}
+    <Tag {size} />
+  {:else if type === "list"}
+    <ListBullets {size} />
+  {:else if type === "date"}
+    <CalendarBlank {size} />
+  {:else if type === "datetime"}
+    <Clock {size} />
+  {:else if type === "checkbox"}
+    <CheckSquare {size} />
+  {:else if type === "number"}
+    <Hash {size} />
+  {:else}
+    <TextAlignLeft {size} />
+  {/if}
+{/snippet}
+
+<div class="rn-properties-panel" data-rn-properties="true">
+  <button
+    type="button"
+    class="rn-properties-heading"
+    aria-expanded={!propsCollapsed}
+    onclick={() => (propsCollapsed = !propsCollapsed)}
+  >
+    {#if propsCollapsed}
+      <CaretRight size={13} />
+    {:else}
+      <CaretDown size={13} />
+    {/if}
+    <span>Properties</span>
+    {#if propsCollapsed && entries.length > 0}
+      <span class="rn-properties-count">{entries.length}</span>
+    {/if}
+  </button>
+
+  {#if !propsCollapsed}
+    <div class="rn-properties-list">
+    {#each entries as prop (prop.key)}
+      {@const propType = getPropType(prop.key, prop.value)}
+      <div class="rn-prop-row" data-rn-prop={prop.key}>
+        <div class="rn-prop-key-cell">
+          <button
+            type="button"
+            class="rn-prop-icon-btn"
+            title={`Property type: ${propType}`}
+            aria-label={`Property options for ${prop.key}`}
+            disabled={isPreview}
+            onclick={(e) => openPropMenu(e, prop, propType)}
+          >
+            {@render propIcon(propType, 14)}
+          </button>
+
+          {#if !isPreview && editingKeyName === prop.key}
+            <textarea
+              rows="1"
+              class="rn-prop-key-textarea"
+              aria-label={`Property name ${prop.key}`}
+              bind:value={draftKeyName}
+              use:autoResize={draftKeyName}
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const next = draftKeyName;
+                  editingKeyName = null;
+                  renameKey(prop.key, next);
+                } else if (e.key === "Escape") {
+                  editingKeyName = null;
+                }
+              }}
+              onblur={() => {
+                const next = draftKeyName;
+                editingKeyName = null;
+                renameKey(prop.key, next);
+              }}
+            ></textarea>
+          {:else if !isPreview}
+            <button
+              type="button"
+              class="rn-prop-key-button"
+              aria-label={`Rename property ${prop.key}`}
+              onclick={() => {
+                editingKeyName = prop.key;
+                draftKeyName = prop.key;
+              }}
+            >
+              {prop.key}
+            </button>
+          {:else}
+            <span class="rn-prop-key-text">{prop.key}</span>
+          {/if}
+        </div>
+
+        <div class="rn-prop-val-cell">
+          {#if propType === "checkbox"}
+            {@const checked = prop.value.trim().toLowerCase() === "true"}
+            <label class="rn-prop-checkbox-wrap">
+              <input
+                type="checkbox"
+                class="rn-prop-checkbox"
+                checked={checked}
+                disabled={isPreview}
+                onchange={(e) =>
+                  updateValue(prop.key, (e.currentTarget as HTMLInputElement).checked ? "true" : "false")
+                }
+              />
+            </label>
+          {:else if propType === "date"}
+            {#if isPreview}
+              <span class="rn-prop-value-text">{prop.value || ""}</span>
+            {:else}
+              <input
+                type="date"
+                class="rn-prop-native-input"
+                aria-label={`Date value of ${prop.key}`}
+                value={prop.value}
+                onchange={(e) =>
+                  updateValue(prop.key, (e.currentTarget as HTMLInputElement).value)
+                }
+              />
+            {/if}
+          {:else if propType === "datetime"}
+            {#if isPreview}
+              <span class="rn-prop-value-text">{prop.value || ""}</span>
+            {:else}
+              <input
+                type="datetime-local"
+                class="rn-prop-native-input"
+                aria-label={`Date and time value of ${prop.key}`}
+                value={prop.value}
+                onchange={(e) =>
+                  updateValue(prop.key, (e.currentTarget as HTMLInputElement).value)
+                }
+              />
+            {/if}
+          {:else if propType === "number"}
+            {#if isPreview}
+              <span class="rn-prop-value-text">{prop.value || ""}</span>
+            {:else}
+              <input
+                type="number"
+                step="any"
+                class="rn-prop-native-input"
+                placeholder="Empty"
+                aria-label={`Numeric value of ${prop.key}`}
+                value={prop.value}
+                oninput={(e) =>
+                  updateValue(prop.key, (e.currentTarget as HTMLInputElement).value)
+                }
+              />
+            {/if}
+          {:else if propType === "list" || propType === "tags"}
+            {@const items = parseListValue(prop.value)}
+            <div class="rn-prop-pills-wrap">
+              {#each items as item (item)}
+                <span class="rn-tag-pill">
+                  <span>{item}</span>
+                  {#if !isPreview}
+                    <button
+                      type="button"
+                      class="rn-tag-remove"
+                      aria-label={`Remove ${item} from ${prop.key}`}
+                      onclick={() => removeListItem(prop.key, item)}
+                    >
+                      <X size={11} />
+                    </button>
+                  {/if}
+                </span>
+              {/each}
+              {#if !isPreview}
+                <div class="rn-prop-suggest-anchor">
+                  <input
+                    class="rn-prop-list-inline-input"
+                    placeholder={items.length === 0 ? "Empty" : "+"}
+                    aria-label={`Add item to ${prop.key}`}
+                    value={listDrafts[prop.key] ?? ""}
+                    onfocus={() => {
+                      activeSuggest = {
+                        kind: "list",
+                        key: prop.key,
+                        query: listDrafts[prop.key] ?? "",
+                      };
+                      suggestIndex = 0;
+                    }}
+                    oninput={(e) => {
+                      const val = (e.currentTarget as HTMLInputElement).value;
+                      listDrafts = { ...listDrafts, [prop.key]: val };
+                      activeSuggest = { kind: "list", key: prop.key, query: val };
+                      suggestIndex = 0;
+                    }}
+                    onkeydown={(e) => {
+                      const suggestions = currentValueSuggestions;
+                      if (e.key === "ArrowDown" && suggestions.length > 0) {
+                        e.preventDefault();
+                        suggestIndex = (suggestIndex + 1) % suggestions.length;
+                      } else if (e.key === "ArrowUp" && suggestions.length > 0) {
+                        e.preventDefault();
+                        suggestIndex =
+                          (suggestIndex - 1 + suggestions.length) % suggestions.length;
+                      } else if (e.key === "Enter" || e.key === ",") {
+                        e.preventDefault();
+                        const draft = (listDrafts[prop.key] ?? "").trim();
+                        const chosen =
+                          activeSuggest?.kind === "list" &&
+                          activeSuggest.key === prop.key &&
+                          suggestions[suggestIndex] &&
+                          draft === ""
+                            ? suggestions[suggestIndex]
+                            : draft;
+                        if (chosen) {
+                          addListItem(prop.key, chosen);
+                          listDrafts = { ...listDrafts, [prop.key]: "" };
+                          activeSuggest = { kind: "list", key: prop.key, query: "" };
+                        }
+                      } else if (
+                        e.key === "Backspace" &&
+                        !(listDrafts[prop.key] ?? "") &&
+                        items.length > 0
+                      ) {
+                        removeListItem(prop.key, items[items.length - 1]);
+                      } else if (e.key === "Escape") {
+                        activeSuggest = null;
+                      }
+                    }}
+                    onblur={() => {
+                      const draft = (listDrafts[prop.key] ?? "").trim();
+                      if (draft) {
+                        addListItem(prop.key, draft);
+                        listDrafts = { ...listDrafts, [prop.key]: "" };
+                      }
+                      if (
+                        activeSuggest?.kind === "list" &&
+                        activeSuggest.key === prop.key
+                      ) {
+                        activeSuggest = null;
+                      }
+                    }}
+                  />
+                  {#if activeSuggest?.kind === "list" && activeSuggest.key === prop.key && currentValueSuggestions.length > 0}
+                    <div class="rn-prop-suggest-menu" role="listbox" use:clampAbsoluteMenu={currentValueSuggestions}>
+                      {#each currentValueSuggestions as sug, idx (sug)}
+                        <button
+                          type="button"
+                          class="rn-prop-suggest-item"
+                          class:is-active={idx === suggestIndex}
+                          onpointerdown={(e) => {
+                            e.preventDefault();
+                            addListItem(prop.key, sug);
+                            listDrafts = { ...listDrafts, [prop.key]: "" };
+                            activeSuggest = { kind: "list", key: prop.key, query: "" };
+                            suggestIndex = 0;
+                          }}
+                        >
+                          {@render propIcon(propType, 13)}
+                          <span>{sug}</span>
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {:else}
+            {#if isPreview}
+              <span class="rn-prop-value-text">{prop.value}</span>
+            {:else}
+              <div class="rn-prop-suggest-anchor is-full">
+                <textarea
+                  rows="1"
+                  class="rn-prop-textarea"
+                  placeholder="Empty"
+                  aria-label={`Value of ${prop.key}`}
+                  value={prop.value}
+                  use:autoResize={prop.value}
+                  onfocus={() => {
+                    activeSuggest = {
+                      kind: "value",
+                      key: prop.key,
+                      query: prop.value,
+                    };
+                    suggestIndex = 0;
+                  }}
+                  oninput={(e) => {
+                    const val = (e.currentTarget as HTMLTextAreaElement).value;
+                    updateValue(prop.key, val);
+                    activeSuggest = { kind: "value", key: prop.key, query: val };
+                    suggestIndex = 0;
+                  }}
+                  onkeydown={(e) => {
+                    const suggestions = currentValueSuggestions;
+                    if (
+                      activeSuggest?.kind === "value" &&
+                      activeSuggest.key === prop.key &&
+                      suggestions.length > 0
+                    ) {
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        suggestIndex = (suggestIndex + 1) % suggestions.length;
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        suggestIndex =
+                          (suggestIndex - 1 + suggestions.length) % suggestions.length;
+                      } else if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        updateValue(prop.key, suggestions[suggestIndex]);
+                        activeSuggest = null;
+                      } else if (e.key === "Escape") {
+                        activeSuggest = null;
+                      }
+                    } else if (e.key === "Escape") {
+                      (e.currentTarget as HTMLTextAreaElement).blur();
+                    }
+                  }}
+                  onblur={() => {
+                    if (
+                      activeSuggest?.kind === "value" &&
+                      activeSuggest.key === prop.key
+                    ) {
+                      activeSuggest = null;
+                    }
+                  }}
+                ></textarea>
+                {#if activeSuggest?.kind === "value" && activeSuggest.key === prop.key && currentValueSuggestions.length > 0}
+                  <div class="rn-prop-suggest-menu" role="listbox" use:clampAbsoluteMenu={currentValueSuggestions}>
+                    {#each currentValueSuggestions as sug, idx (sug)}
+                      <button
+                        type="button"
+                        class="rn-prop-suggest-item"
+                        class:is-active={idx === suggestIndex}
+                        onpointerdown={(e) => {
+                          e.preventDefault();
+                          updateValue(prop.key, sug);
+                          activeSuggest = null;
+                        }}
+                      >
+                        {@render propIcon(propType, 13)}
+                        <span>{sug}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          {/if}
+        </div>
+      </div>
+    {/each}
+  </div>
+
+  {#if !isPreview}
+    {#if addingProp}
+      <div class="rn-prop-row is-adding">
+        <div class="rn-prop-key-cell">
+          <span class="rn-prop-icon-btn is-static">
+            <TextAlignLeft size={14} />
+          </span>
+          <div class="rn-prop-suggest-anchor is-full">
+            <input
+              class="rn-prop-key-input"
+              placeholder="Property name"
+              bind:value={newPropKey}
+              bind:this={addKeyInputEl}
+              onfocus={() => {
+                activeSuggest = { kind: "addKey", query: newPropKey };
+                suggestIndex = 0;
+              }}
+              oninput={() => {
+                activeSuggest = { kind: "addKey", query: newPropKey };
+                suggestIndex = 0;
+              }}
+              onkeydown={(e) => {
+                const sugs = currentKeySuggestions;
+                if (e.key === "ArrowDown" && sugs.length > 0) {
+                  e.preventDefault();
+                  suggestIndex = (suggestIndex + 1) % sugs.length;
+                } else if (e.key === "ArrowUp" && sugs.length > 0) {
+                  e.preventDefault();
+                  suggestIndex = (suggestIndex - 1 + sugs.length) % sugs.length;
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (sugs[suggestIndex] && !newPropKey.trim()) {
+                    commitAddProperty(sugs[suggestIndex].key, sugs[suggestIndex].type);
+                  } else {
+                    commitAddProperty();
+                  }
+                } else if (e.key === "Escape") {
+                  addingProp = false;
+                  newPropKey = "";
+                  activeSuggest = null;
+                }
+              }}
+              onblur={() => {
+                if (newPropKey.trim()) {
+                  commitAddProperty();
+                } else {
+                  addingProp = false;
+                  activeSuggest = null;
+                }
+              }}
+            />
+            {#if activeSuggest?.kind === "addKey" && currentKeySuggestions.length > 0}
+              <div class="rn-prop-suggest-menu" role="listbox" use:clampAbsoluteMenu={currentKeySuggestions}>
+                {#each currentKeySuggestions as sug, idx (sug.key)}
+                  <button
+                    type="button"
+                    class="rn-prop-suggest-item"
+                    class:is-active={idx === suggestIndex}
+                    onpointerdown={(e) => {
+                      e.preventDefault();
+                      commitAddProperty(sug.key, sug.type);
+                    }}
+                  >
+                    {@render propIcon(sug.type, 13)}
+                    <span>{sug.key}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </div>
+        <div class="rn-prop-val-cell">
+          <span class="rn-prop-value-empty">Enter key name…</span>
+        </div>
+      </div>
+    {:else}
+      <button type="button" class="rn-add-prop-btn" onclick={openAddProperty}>
+        <Plus size={13} />
+        <span>Add property</span>
+      </button>
+    {/if}
+  {/if}
+  {/if}
+</div>
+
+{#if propMenu && !isMobile}
+  <div
+    class="rn-context-menu rn-prop-menu"
+    style={`left: ${propMenu.x}px; top: ${propMenu.y}px;`}
+    use:clampFixedMenu={propMenu}
+    role="menu"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => {
+      if (e.key === "Escape") closePropMenu();
+    }}
+  >
+    <div
+      class="rn-prop-submenu-wrap"
+      role="none"
+      onmouseenter={() => (propMenuSubmenu = true)}
+      onmouseleave={() => (propMenuSubmenu = false)}
+    >
+      <button
+        type="button"
+        class="rn-ctx-item"
+        class:is-open={propMenuSubmenu}
+        onclick={() => (propMenuSubmenu = true)}
+      >
+        <Info size={15} />
+        <span>Property type</span>
+        <CaretRight size={12} class="rn-ctx-chevron" />
+      </button>
+      {#if propMenuSubmenu}
+        <div class="rn-context-menu rn-prop-flyout" role="menu" use:clampAbsoluteMenu={propMenuSubmenu}>
+          {#each PROPERTY_TYPE_OPTIONS as opt (opt.type)}
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                setPropType(propMenu!.key, propMenu!.value, opt.type);
+                closePropMenu();
+              }}
+            >
+              {@render propIcon(opt.type, 15)}
+              <span>{opt.label}</span>
+              {#if propMenu.type === opt.type}
+                <Check size={14} class="rn-ctx-chevron" />
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <button
+      type="button"
+      class="rn-ctx-item"
+      onclick={() => cutProp(propMenu!.key, propMenu!.value)}
+    >
+      <Scissors size={15} />
+      <span>Cut</span>
+    </button>
+    <button
+      type="button"
+      class="rn-ctx-item"
+      onclick={() => copyProp(propMenu!.key, propMenu!.value)}
+    >
+      <Copy size={15} />
+      <span>Copy</span>
+    </button>
+    <button
+      type="button"
+      class="rn-ctx-item"
+      onclick={() => pasteIntoProp(propMenu!.key)}
+    >
+      <ClipboardText size={15} />
+      <span>Paste</span>
+    </button>
+
+    <div class="rn-ctx-sep"></div>
+    <button
+      type="button"
+      class="rn-ctx-item is-danger"
+      onclick={() => {
+        removeProperty(propMenu!.key);
+        closePropMenu();
+      }}
+    >
+      <Trash size={15} />
+      <span>Remove</span>
+    </button>
+  </div>
+{/if}
+
+{#if propMenu && isMobile}
+  <div
+    class="rn-prop-sheet-backdrop"
+    role="presentation"
+    onclick={closePropMenu}
+  >
+    <div
+      class="rn-prop-sheet"
+      role="dialog"
+      aria-label={`Options for ${propMenu.key}`}
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") closePropMenu();
+      }}
+    >
+      <div class="rn-prop-sheet-handle"></div>
+      <div class="rn-prop-sheet-header">
+        {#if sheetView === "type"}
+          <button
+            type="button"
+            class="rn-prop-sheet-back"
+            onclick={() => (sheetView = "main")}
+          >
+            <CaretLeft size={16} />
+            <span>Property type</span>
+          </button>
+        {:else}
+          <span class="rn-prop-sheet-title">
+            {@render propIcon(propMenu.type, 16)}
+            <span>{propMenu.key}</span>
+          </span>
+        {/if}
+      </div>
+
+      {#if sheetView === "type"}
+        <div class="rn-prop-sheet-list">
+          {#each PROPERTY_TYPE_OPTIONS as opt (opt.type)}
+            <button
+              type="button"
+              class="rn-prop-sheet-item"
+              onclick={() => {
+                setPropType(propMenu!.key, propMenu!.value, opt.type);
+                closePropMenu();
+              }}
+            >
+              {@render propIcon(opt.type, 17)}
+              <span>{opt.label}</span>
+              {#if propMenu.type === opt.type}
+                <Check size={16} class="rn-ctx-chevron" />
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <div class="rn-prop-sheet-list">
+          <button
+            type="button"
+            class="rn-prop-sheet-item"
+            onclick={() => (sheetView = "type")}
+          >
+            <Info size={17} />
+            <span>Property type</span>
+            <CaretRight size={15} class="rn-ctx-chevron" />
+          </button>
+          <button
+            type="button"
+            class="rn-prop-sheet-item"
+            onclick={() => cutProp(propMenu!.key, propMenu!.value)}
+          >
+            <Scissors size={17} />
+            <span>Cut</span>
+          </button>
+          <button
+            type="button"
+            class="rn-prop-sheet-item"
+            onclick={() => copyProp(propMenu!.key, propMenu!.value)}
+          >
+            <Copy size={17} />
+            <span>Copy</span>
+          </button>
+          <button
+            type="button"
+            class="rn-prop-sheet-item"
+            onclick={() => pasteIntoProp(propMenu!.key)}
+          >
+            <ClipboardText size={17} />
+            <span>Paste</span>
+          </button>
+          <div class="rn-ctx-sep"></div>
+          <button
+            type="button"
+            class="rn-prop-sheet-item is-danger"
+            onclick={() => {
+              removeProperty(propMenu!.key);
+              closePropMenu();
+            }}
+          >
+            <Trash size={17} />
+            <span>Remove</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}

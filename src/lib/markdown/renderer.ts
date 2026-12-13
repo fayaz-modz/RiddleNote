@@ -331,6 +331,10 @@ export function renderMarkdownToHtml(
   });
 
   let html = marked.parse(processed) as string;
+  html = html.replace(
+    /<table\b[\s\S]*?<\/table>/g,
+    (tableHtml) => `<div class="rn-table-scroll" tabindex="0">${tableHtml}</div>`
+  );
   let cbIndex = 0;
   html = html.replace(
     /<li>\s*<input\b([^>]*?)type="checkbox"([^>]*?)>\s*([\s\S]*?)(?=<(?:ul|ol)\b|<\/li>)/gi,

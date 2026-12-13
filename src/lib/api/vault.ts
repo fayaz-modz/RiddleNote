@@ -11,6 +11,9 @@ export async function getDefaultVaultParent(): Promise<string> {
 }
 
 export async function pickDirectory(title = "Select Vault Folder"): Promise<string | null> {
+  if (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent)) {
+    return invoke<string | null>("pick_android_directory");
+  }
   const selected = await open({
     directory: true,
     multiple: false,

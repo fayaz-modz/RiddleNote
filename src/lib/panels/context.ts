@@ -39,6 +39,7 @@ export interface DockContext {
   closeTab: (tab: DockTab) => void;
   showTabMenu: (event: MouseEvent, paneId: string, tabId: string) => void;
   renameFile: (relPath: string) => void;
+  renameNoteTitle: (relPath: string, nextTitle: string) => Promise<void>;
   deleteFile: (relPath: string) => void;
 }
 

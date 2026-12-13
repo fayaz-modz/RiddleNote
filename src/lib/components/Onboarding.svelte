@@ -43,6 +43,12 @@
   let inviteTicket = $state("");
   let qrDataUrl = $state("");
 
+  // On Android we use the native folder picker (pick_android_directory) with
+  // MANAGE_EXTERNAL_STORAGE; iOS remains restricted to app-data storage.
+  const folderPickerAvailable = !/iPhone|iPad|iPod/i.test(
+    typeof navigator === "undefined" ? "" : navigator.userAgent
+  );
+
   let busy = $state(false);
   let error = $state("");
   let workingConfig = $state<AppConfig>(untrack(() => config));
@@ -74,7 +80,7 @@
       const picked = await pickDirectory("Choose Parent Folder for New Vault");
       if (picked) parentDir = picked;
     } catch (e) {
-      error = `Folder picker unavailable on this device: ${String(e)}`;
+      error = `Couldn't open the folder picker: ${String(e)}`;
     }
   }
 
@@ -106,7 +112,7 @@
       if (!picked) return;
       await handleOpenPath(picked);
     } catch (e) {
-      error = `Folder picker unavailable on this device: ${String(e)}`;
+      error = `Couldn't open the folder picker: ${String(e)}`;
     }
   }
 
@@ -199,10 +205,14 @@
               readonly
               aria-label="Vault parent directory"
             />
-            <Button onclick={chooseParentDir} disabled={busy}>Browse…</Button>
+            {#if folderPickerAvailable}
+              <Button onclick={chooseParentDir} disabled={busy}>Browse…</Button>
+            {/if}
           </div>
           <FieldDescription>
-            Leave default for cross-platform app storage (recommended on Android).
+            {folderPickerAvailable
+              ? "Leave default for cross-platform app storage (recommended on Android)."
+              : "On mobile, vaults are stored in the app's private storage."}
           </FieldDescription>
         </Field>
 
@@ -218,10 +228,16 @@
         </div>
       {:else}
         <div class="rn-row-between">
-          <span class="rn-note-path">Select any folder on this device as your vault.</span>
-          <Button class="rn-button-accent" onclick={handlePickExistingVault} disabled={busy}>
-            Choose Folder…
-          </Button>
+          <span class="rn-note-path">
+            {folderPickerAvailable
+              ? "Select any folder on this device as your vault."
+              : "Folder browsing isn't available on mobile. Open a recent vault below."}
+          </span>
+          {#if folderPickerAvailable}
+            <Button class="rn-button-accent" onclick={handlePickExistingVault} disabled={busy}>
+              Choose Folder…
+            </Button>
+          {/if}
         </div>
 
         {#if workingConfig.recentVaults.length > 0}
@@ -276,7 +292,7 @@
               <span class="rn-note-path">QR</span>
             {/if}
           </div>
-          <div style="display: flex; flex-direction: column; gap: 0.5rem;">
+          <div style="display: flex; flex-direction: column; gap: 0.5rem; min-width: 0;">
             <div class="rn-note-path">Persistent Node ID</div>
             <code class="rn-mono" style="font-size: 0.74rem; word-break: break-all;">
               {workingConfig.sync.localNodeId}

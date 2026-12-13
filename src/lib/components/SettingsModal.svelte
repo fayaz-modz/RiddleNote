@@ -19,8 +19,8 @@
   import {
     ArrowLeft,
     ArrowsClockwise,
-    Camera,
     CaretRight,
+    Check,
     Copy,
     Folder,
     FolderPlus,
@@ -32,15 +32,14 @@
     X,
   } from "phosphor-svelte";
   import { configureSyncOnboarding } from "$lib/api/vault";
-  import {
-    buildInviteLink,
-    collabStore,
-    openShareDialog,
-  } from "$lib/collab/collab.svelte";
-  import type { AppConfig, LayoutPreset, VaultSettings } from "$lib/types";
+  import { collabStore } from "$lib/collab/collab.svelte";
+  import SharePanel from "./SharePanel.svelte";
+  import type { AppConfig, LayoutPreset, VaultEntry, VaultSettings } from "$lib/types";
 
   interface Props {
     open: boolean;
+    vaultPath: string;
+    entries: VaultEntry[];
     settings: VaultSettings;
     config: AppConfig;
     onUpdateSettings: (next: VaultSettings) => void;
@@ -56,6 +55,8 @@
 
   let {
     open = $bindable(),
+    vaultPath,
+    entries,
     settings,
     config,
     onUpdateSettings,
@@ -69,7 +70,7 @@
     onMobileSectionChange,
   }: Props = $props();
 
-  let syncLinkCopied = $state(false);
+  let nodeIdCopied = $state(false);
 
   type SectionId = "appearance" | "editor" | "files" | "layout" | "security" | "sync";
   let activeSection = $state<SectionId>("appearance");
@@ -603,11 +604,36 @@
                       <span class="rn-note-path">QR</span>
                     {/if}
                   </div>
-                  <div style="display: flex; flex-direction: column; gap: 0.5rem;">
+                  <div style="display: flex; flex-direction: column; gap: 0.5rem; min-width: 0;">
                     <div class="rn-setting-title">Persistent Iroh Node ID</div>
-                    <code class="rn-mono" style="font-size: 0.74rem; word-break: break-all;">
-                      {config.sync.localNodeId}
-                    </code>
+                    <div class="rn-row" style="gap: 0.35rem; align-items: center;">
+                      <code class="rn-mono" style="font-size: 0.74rem; word-break: break-all; flex: 1; min-width: 0;">
+                        {collabStore.localNodeId || config.sync.localNodeId}
+                      </code>
+                      <button
+                        type="button"
+                        class="rn-icon-btn"
+                        aria-label={nodeIdCopied ? "Copied Node ID" : "Copy Node ID"}
+                        title={nodeIdCopied ? "Copied!" : "Copy Node ID"}
+                        onclick={async () => {
+                          const id = collabStore.localNodeId || config.sync.localNodeId;
+                          if (!id) return;
+                          try {
+                            await navigator.clipboard.writeText(id);
+                            nodeIdCopied = true;
+                            setTimeout(() => (nodeIdCopied = false), 1500);
+                          } catch {
+                            // Ignore clipboard failure.
+                          }
+                        }}
+                      >
+                        {#if nodeIdCopied}
+                          <Check size={14} />
+                        {:else}
+                          <Copy size={14} />
+                        {/if}
+                      </button>
+                    </div>
                     <div class="rn-row">
                       <Input bind:value={deviceName} aria-label="Device name" />
                       <Button class="rn-button-accent" onclick={saveSyncConfig}>
@@ -619,72 +645,23 @@
               </div>
 
               <div class="rn-setting-row rn-setting-col">
-                <div class="rn-setting-title">Vault Sync &amp; Quick Connect</div>
-                <div class="rn-setting-desc">
-                  Scan a QR code with your camera, copy a direct vault sync link, or choose which vault/folder to sync.
+                <div class="rn-setting-title">Vault Sync</div>
+                <div class="rn-share-embedded">
+                  <SharePanel
+                    {vaultPath}
+                    {entries}
+                    deviceName={config.sync.deviceName || "Peer"}
+                    req={{ scope: "vault", targetPath: "" }}
+                  />
                 </div>
-                <div class="rn-row" style="width: 100%; flex-wrap: wrap; gap: 0.45rem;">
-                  <Button
-                    class="rn-button-accent"
-                    onclick={() => {
-                      open = false;
-                      openShareDialog({ scope: "vault", targetPath: "", initialTab: "join" });
-                    }}
-                  >
-                    <Camera size={14} />
-                    <span>Scan QR</span>
-                  </Button>
-                  <Button
-                    onclick={async () => {
-                      const vaultShare = collabStore.shares.find((s) => s.scope === "vault");
-                      const link = vaultShare
-                        ? buildInviteLink(vaultShare)
-                        : `riddlenote://invite?node=${encodeURIComponent(collabStore.localNodeId || config.sync.localNodeId)}`;
-                      try {
-                        await navigator.clipboard.writeText(link);
-                        syncLinkCopied = true;
-                        setTimeout(() => (syncLinkCopied = false), 1500);
-                      } catch {
-                        // Ignore clipboard failure.
-                      }
-                    }}
-                  >
-                    <Copy size={14} />
-                    <span>{syncLinkCopied ? "Copied!" : "Copy Vault Link"}</span>
-                  </Button>
-                  <Button
-                    onclick={() => {
-                      open = false;
-                      openShareDialog({ scope: "vault", targetPath: "" });
-                    }}
-                  >
-                    <ArrowsClockwise size={14} />
-                    <span>Sync Current Vault</span>
-                  </Button>
-                  {#if onOpenVaultManager}
-                    <Button
-                      onclick={() => {
-                        open = false;
-                        onOpenVaultManager();
-                      }}
-                    >
+                {#if onOpenVaultManager}
+                  <div class="rn-row" style="width: 100%; justify-content: flex-start;">
+                    <Button onclick={() => onOpenVaultManager()}>
                       <FolderPlus size={14} />
                       <span>Other Vault / New Folder</span>
                     </Button>
-                  {/if}
-                </div>
-              </div>
-
-              <div class="rn-setting-row rn-setting-col">
-                <div class="rn-setting-title">Pair a new device or headless sync engine</div>
-                <div class="rn-row" style="width: 100%;">
-                  <Input
-                    bind:value={inviteTicket}
-                    placeholder="Paste iroh invite ticket…"
-                    aria-label="Invite ticket"
-                  />
-                  <Button onclick={saveSyncConfig}>Add Peer</Button>
-                </div>
+                  </div>
+                {/if}
               </div>
 
               {#if config.sync.pairedDevices.length > 0}

@@ -1,3 +1,4 @@
+mod android_storage;
 mod collab;
 mod vault;
 
@@ -7,10 +8,12 @@ pub fn run() {
     tauri::Builder::default()
         .manage(vault::VaultWatcher::default())
         .manage(collab::CollabEngine::default())
+        .plugin(android_storage::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .invoke_handler(tauri::generate_handler![
+            android_storage::pick_android_directory,
             vault::get_app_config,
             vault::get_default_vault_parent,
             vault::create_vault,

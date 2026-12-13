@@ -26,11 +26,13 @@
     ResizablePanel,
   } from "@ui-sdk/svelte/resizable";
   import {
+    ArrowsClockwise,
     ArrowsLeftRight,
     CalendarBlank,
     CaretDown,
     CaretRight,
     CirclesThreePlus,
+    CloudCheck,
     Copy,
     FileCode,
     FileHtml,
@@ -69,6 +71,7 @@
     upsertPresence,
   } from "$lib/collab/collab.svelte";
   import ShareModal from "./ShareModal.svelte";
+  import { clampFixedMenu } from "$lib/utils/clampMenu";
   import {
     closeVault,
     createVaultEntry,
@@ -206,47 +209,89 @@
   let navIndex = $state(-1);
   let navExpected: string | null = null;
 
-  let modalHistoryActive = false;
-  let ignoreNextPop = false;
+  let pushedDepth = 0;
+  let ignorePopCount = 0;
+
+  let stackDepth = $derived.by(() => {
+    let depth = 0;
+    if (settingsOpen) depth += 1;
+    if (settingsOpen && isMobile && settingsSection) depth += 1;
+    if (vaultManagerOpen) depth += 1;
+    if (paletteOpen) depth += 1;
+    if (presetDialogOpen) depth += 1;
+    if (collabStore.dialogRequest) depth += 1;
+    return depth;
+  });
+
+  function popTopModalLayer(): boolean {
+    if (leftDrawerOpen || rightDrawerOpen || vaultMenuOpen) {
+      leftDrawerOpen = false;
+      rightDrawerOpen = false;
+      vaultMenuOpen = false;
+      return true;
+    }
+    if (collabStore.dialogRequest) {
+      closeShareDialog();
+      return true;
+    }
+    if (vaultManagerOpen) {
+      vaultManagerOpen = false;
+      return true;
+    }
+    if (presetDialogOpen) {
+      presetDialogOpen = false;
+      return true;
+    }
+    if (paletteOpen) {
+      paletteOpen = false;
+      return true;
+    }
+    if (settingsOpen && isMobile && settingsSection) {
+      settingsSection = null;
+      return true;
+    }
+    if (settingsOpen) {
+      settingsOpen = false;
+      return true;
+    }
+    return false;
+  }
 
   $effect(() => {
     if (!settingsOpen) settingsSection = null;
   });
 
   $effect(() => {
-    const open =
-      settingsOpen || vaultManagerOpen || paletteOpen || presetDialogOpen;
-    if (open && !modalHistoryActive) {
-      modalHistoryActive = true;
+    const target = stackDepth;
+    while (pushedDepth < target) {
+      pushedDepth += 1;
       try {
-        history.pushState({ rnModal: true }, "");
+        history.pushState({ rnStack: pushedDepth }, "");
       } catch {
-        modalHistoryActive = false;
+        pushedDepth -= 1;
+        break;
       }
-    } else if (!open && modalHistoryActive) {
-      modalHistoryActive = false;
-      if (history.state?.rnModal) {
-        ignoreNextPop = true;
-        try {
-          history.back();
-        } catch {
-          ignoreNextPop = false;
-        }
+    }
+    while (pushedDepth > target) {
+      pushedDepth -= 1;
+      ignorePopCount += 1;
+      try {
+        history.back();
+      } catch {
+        ignorePopCount = Math.max(0, ignorePopCount - 1);
+        break;
       }
     }
   });
 
   $effect(() => {
     const onPop = () => {
-      if (ignoreNextPop) {
-        ignoreNextPop = false;
+      if (ignorePopCount > 0) {
+        ignorePopCount -= 1;
         return;
       }
-      modalHistoryActive = false;
-      settingsOpen = false;
-      vaultManagerOpen = false;
-      paletteOpen = false;
-      presetDialogOpen = false;
+      if (pushedDepth > 0) pushedDepth -= 1;
+      popTopModalLayer();
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -349,21 +394,33 @@
     activeTabId: null,
   };
 
-  function withoutViewPanes(node: LayoutNode): LayoutNode | null {
+  const rawPanes = $derived(collectPanes(layout.root));
+  const primaryPaneId = $derived(rawPanes[0]?.id ?? null);
+
+  // The sidebar is the last view pane; never mistake a view opened in the
+  // central pane (e.g. the global graph) for the sidebar.
+  const sidebarPane = $derived.by(() => {
+    for (let index = rawPanes.length - 1; index >= 0; index -= 1) {
+      const pane = rawPanes[index];
+      if (pane.id === primaryPaneId) continue;
+      if (pane.tabs.some((tab) => tab.kind === "view" && tab.view !== "global-graph")) {
+        return pane;
+      }
+    }
+    return null;
+  });
+
+  function withoutSidebarPane(
+    node: LayoutNode,
+    sidebarId: string | null
+  ): LayoutNode | null {
+    if (!sidebarId) return node;
     if (node.type === "pane") {
-      const tabs = node.tabs.filter((tab) => tab.kind !== "view");
-      if (tabs.length === 0) return null;
-      return {
-        ...node,
-        tabs,
-        activeTabId: tabs.some((tab) => tab.id === node.activeTabId)
-          ? node.activeTabId
-          : tabs[0].id,
-      };
+      return node.id === sidebarId ? null : node;
     }
     const mapped = node.children
       .map((child, index) => ({
-        child: withoutViewPanes(child),
+        child: withoutSidebarPane(child, sidebarId),
         size: node.sizes[index] ?? 100 / node.children.length,
       }))
       .filter(
@@ -380,7 +437,9 @@
   }
 
   let mobileRoot = $derived(
-    isMobile ? (withoutViewPanes(layout.root) ?? emptyMobilePane) : layout.root
+    isMobile
+      ? (withoutSidebarPane(layout.root, sidebarPane?.id ?? null) ?? emptyMobilePane)
+      : layout.root
   );
 
   let paletteNotes = $derived(
@@ -392,34 +451,109 @@
   const shellPaneId = $derived(
     collectPanes(isMobile ? mobileRoot : layout.root)[0]?.id ?? null
   );
-  // The sidebar is the last view pane; never mistake a view opened in the
-  // central pane (e.g. the global graph) for the sidebar.
-  const sidebarPane = $derived.by(() => {
-    const panes = layout.panes();
-    for (let index = panes.length - 1; index >= 0; index -= 1) {
-      const pane = panes[index];
-      if (pane.id === shellPaneId) continue;
-      if (pane.tabs.some((tab) => tab.kind === "view")) return pane;
-    }
-    return null;
-  });
   const rightSidebarOpen = $derived(
     isMobile ? rightDrawerOpen : sidebarPane !== null
   );
   const layoutPresets = $derived<LayoutPreset[]>(settings.layoutPresets ?? []);
 
+  function parseHexRgb(hex: string): [number, number, number] {
+    const clean = hex.trim().replace(/^#/, "");
+    const full =
+      clean.length === 3
+        ? clean
+            .split("")
+            .map((c) => c + c)
+            .join("")
+        : clean;
+    if (!/^[0-9a-fA-F]{6}$/.test(full)) return [180, 83, 9];
+    return [
+      parseInt(full.slice(0, 2), 16),
+      parseInt(full.slice(2, 4), 16),
+      parseInt(full.slice(4, 6), 16),
+    ];
+  }
+
+  function mixRgb(
+    base: [number, number, number],
+    tint: [number, number, number],
+    weight: number
+  ): string {
+    const r = Math.round(base[0] * (1 - weight) + tint[0] * weight);
+    const g = Math.round(base[1] * (1 - weight) + tint[1] * weight);
+    const b = Math.round(base[2] * (1 - weight) + tint[2] * weight);
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+
   function applyVaultSettings(s: VaultSettings) {
     const root = document.documentElement;
+    let resolvedScheme: "light" | "dark";
     if (s.colorScheme === "system") {
       root.removeAttribute("data-color-scheme");
       const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-      colorScheme = prefersDark ? "dark" : "light";
+      resolvedScheme = prefersDark ? "dark" : "light";
     } else {
       root.setAttribute("data-color-scheme", s.colorScheme);
-      colorScheme = s.colorScheme;
+      resolvedScheme = s.colorScheme;
     }
+    colorScheme = resolvedScheme;
+
+    const accent = parseHexRgb(s.accentColor);
+    const isDark = resolvedScheme === "dark";
+    const bg = isDark
+      ? mixRgb([20, 19, 17], accent, 0.12)
+      : mixRgb([250, 248, 245], accent, 0.1);
+    const fg = isDark
+      ? mixRgb([237, 233, 226], accent, 0.06)
+      : mixRgb([28, 25, 23], accent, 0.08);
 
     root.style.setProperty("--rn-accent", s.accentColor);
+    root.style.setProperty(
+      "--rn-accent-soft",
+      `rgba(${accent[0]}, ${accent[1]}, ${accent[2]}, ${isDark ? 0.18 : 0.14})`
+    );
+    root.style.setProperty("--ui-ring", s.accentColor);
+    root.style.setProperty("--ui-ring-border", s.accentColor);
+    root.style.setProperty("--ui-background", bg);
+    root.style.setProperty("--ui-foreground", fg);
+    root.style.setProperty("--ui-primary", fg);
+    root.style.setProperty("--ui-primary-foreground", bg);
+    root.style.setProperty(
+      "--rn-surface-elevated",
+      isDark
+        ? mixRgb([27, 25, 22], accent, 0.15)
+        : mixRgb([255, 255, 255], accent, 0.06)
+    );
+    root.style.setProperty(
+      "--rn-surface-sunken",
+      isDark
+        ? mixRgb([15, 14, 13], accent, 0.1)
+        : mixRgb([241, 238, 232], accent, 0.16)
+    );
+    root.style.setProperty(
+      "--ui-muted",
+      isDark
+        ? mixRgb([34, 31, 28], accent, 0.18)
+        : mixRgb([236, 232, 224], accent, 0.18)
+    );
+    root.style.setProperty(
+      "--ui-muted-foreground",
+      isDark
+        ? mixRgb([156, 149, 139], accent, 0.16)
+        : mixRgb([107, 101, 94], accent, 0.18)
+    );
+    root.style.setProperty(
+      "--ui-border",
+      isDark
+        ? mixRgb([46, 42, 37], accent, 0.22)
+        : mixRgb([222, 217, 208], accent, 0.24)
+    );
+    root.style.setProperty(
+      "--ui-input",
+      isDark
+        ? mixRgb([58, 53, 47], accent, 0.24)
+        : mixRgb([210, 204, 194], accent, 0.26)
+    );
+
     root.style.setProperty("--rn-font-sans", s.fontFamily);
     root.style.setProperty("--rn-font-serif", s.fontFamily);
     root.style.setProperty("--rn-font-mono", s.fontFamily);
@@ -485,16 +619,21 @@
   $effect(() => {
     // Flush the debounced layout save when the window goes away.
     const flush = () => saveLayoutToBrowser();
-    const onHidden = () => {
-      if (document.visibilityState === "hidden") flush();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flush();
+      } else if (document.visibilityState === "visible" && vaultPath) {
+        scheduleTreeRefresh();
+        scheduleTabReload();
+      }
     };
     window.addEventListener("beforeunload", flush);
     window.addEventListener("pagehide", flush);
-    document.addEventListener("visibilitychange", onHidden);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("beforeunload", flush);
       window.removeEventListener("pagehide", flush);
-      document.removeEventListener("visibilitychange", onHidden);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   });
 
@@ -710,6 +849,13 @@
     const onScroll = (event: Event) => {
       const el = event.target;
       if (!(el instanceof HTMLElement)) return;
+      if (!el.matches(".rn-editor-scroll-shell, .rn-preview-pane, .rn-pane-body")) {
+        return;
+      }
+      if (el.scrollHeight <= el.clientHeight + 24) {
+        mobileChromeHidden = false;
+        return;
+      }
       const top = el.scrollTop;
       const last = lastTops.get(el) ?? top;
       lastTops.set(el, top);
@@ -737,33 +883,17 @@
           vaultMenuOpen = false;
           return;
         }
-        if (settingsOpen && isMobile && settingsSection) {
-          settingsSection = null;
-          return;
-        }
-        if (collabStore.dialogRequest) {
-          closeShareDialog();
-          return;
-        }
-        if (
-          settingsOpen ||
-          vaultManagerOpen ||
-          paletteOpen ||
-          presetDialogOpen
-        ) {
-          if (history.state?.rnModal && canGoBack) {
-            ignoreNextPop = true;
+        if (stackDepth > 0) {
+          if (pushedDepth > 0 && canGoBack) {
+            pushedDepth -= 1;
+            ignorePopCount += 1;
             try {
               history.back();
             } catch {
-              ignoreNextPop = false;
+              ignorePopCount = Math.max(0, ignorePopCount - 1);
             }
           }
-          modalHistoryActive = false;
-          settingsOpen = false;
-          vaultManagerOpen = false;
-          paletteOpen = false;
-          presetDialogOpen = false;
+          popTopModalLayer();
           return;
         }
         if (canGoBack) {
@@ -925,6 +1055,7 @@
         );
         if (liveWithPeer) continue;
       }
+      if (tab.relPath.toLowerCase().endsWith(".pdf")) continue;
       try {
         const content = await readVaultFile(vaultPath, tab.relPath);
         if (content !== tab.content) {
@@ -993,19 +1124,22 @@
   async function openFile(relPath: string, paneId = layout.focusedPaneId) {
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
     const textExts = ["md", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
-    if (!textExts.includes(ext)) {
+    const isPdf = ext === "pdf";
+    if (!textExts.includes(ext) && !isPdf) {
       statusMsg = `Binary asset: ${relPath} (embed via ![[${relPath}]])`;
       return;
     }
 
     if (!tabs.some((tab) => tab.relPath === relPath)) {
-      const content = await readVaultFile(vaultPath, relPath);
+      const content = isPdf ? "" : await readVaultFile(vaultPath, relPath);
       const name = relPath.split("/").pop() ?? relPath;
       tabs = [
         ...tabs,
         { relPath, name, content, savedContent: content, dirty: false },
       ];
-      index.setContent(relPath, content);
+      if (!isPdf) {
+        index.setContent(relPath, content);
+      }
     }
 
     let pane = layout.pane(paneId) ?? layout.panes()[0];
@@ -1024,6 +1158,9 @@
       layout.addTab(pane.id, makeNoteTab(relPath));
     }
     activeNotePath = relPath;
+    if (ext !== "md") {
+      viewMode = "preview";
+    }
     if (isMobile) {
       leftDrawerOpen = false;
       rightDrawerOpen = false;
@@ -1032,6 +1169,7 @@
   }
 
   async function persistTab(relPath: string) {
+    if (relPath.toLowerCase().endsWith(".pdf")) return;
     const timer = saveTimers.get(relPath);
     if (timer) {
       clearTimeout(timer);
@@ -1273,9 +1411,29 @@
     await openFile(rel, layout.focusedPaneId);
   }
 
-  function createNote(paneId: string) {
+  function nextAvailableNotebookPath(): string {
+    const existing = new Set(entries.map((e) => e.relPath.toLowerCase()));
+    const base = "New Notebook";
+    if (!existing.has(`${base.toLowerCase()}.md`)) {
+      return `${base}.md`;
+    }
+    let idx = 0;
+    while (existing.has(`${base.toLowerCase()} (${idx}).md`)) {
+      idx += 1;
+    }
+    return `${base} (${idx}).md`;
+  }
+
+  async function createNote(paneId: string) {
     layout.setFocused(paneId);
-    startCreateEntry("note");
+    const rel = nextAvailableNotebookPath();
+    try {
+      await createVaultEntry(vaultPath, rel, false);
+      await refreshTree();
+      await openFile(rel, paneId);
+    } catch (e) {
+      statusMsg = `Create failed: ${String(e)}`;
+    }
   }
 
   const dockContext: DockContext = {
@@ -1336,6 +1494,7 @@
     closeTab,
     showTabMenu,
     renameFile: requestRenameFile,
+    renameNoteTitle,
     deleteFile: requestDeleteFile,
   };
 
@@ -1946,6 +2105,26 @@
     statusMsg = `Renamed to ${newRel}`;
   }
 
+  async function renameNoteTitle(oldRel: string, nextTitle: string) {
+    const cleaned = nextTitle.trim().replace(/[/\\]/g, "");
+    if (!cleaned) return;
+    const isMd = /\.md$/i.test(oldRel);
+    const fileName =
+      isMd && !/\.md$/i.test(cleaned) ? `${cleaned}.md` : cleaned;
+    const parts = oldRel.split("/");
+    parts[parts.length - 1] = fileName;
+    const newRel = parts.join("/");
+    if (newRel === oldRel) return;
+    try {
+      await renameVaultEntry(vaultPath, oldRel, newRel);
+      applyPathRemapping([{ oldRel, newRel }]);
+      await refreshTree();
+      statusMsg = `Renamed to ${newRel}`;
+    } catch (e) {
+      statusMsg = `Rename failed: ${String(e)}`;
+    }
+  }
+
   function requestDeleteFile(relPath: string) {
     const entry = entries.find((item) => item.relPath === relPath);
     if (entry) requestDeleteEntry(entry);
@@ -2095,20 +2274,19 @@
 
 {#snippet shellHeaderLead(paneId: string)}
   {#if paneId === shellPaneId}
-    <button
-      type="button"
-      class="rn-icon-btn"
-      data-rn-active={isMobile ? leftDrawerOpen : sidebarOpen}
-      aria-label="Toggle files panel"
-      aria-pressed={isMobile ? leftDrawerOpen : sidebarOpen}
-      title="Toggle files panel"
-      onclick={() => {
-        if (isMobile) leftDrawerOpen = !leftDrawerOpen;
-        else sidebarOpen = !sidebarOpen;
-      }}
-    >
-      <SidebarSimple size={15} />
-    </button>
+    {#if isMobile}
+      <button
+        type="button"
+        class="rn-icon-btn"
+        data-rn-active={leftDrawerOpen}
+        aria-label="Toggle files panel"
+        aria-pressed={leftDrawerOpen}
+        title="Toggle files panel"
+        onclick={() => (leftDrawerOpen = !leftDrawerOpen)}
+      >
+        <SidebarSimple size={15} />
+      </button>
+    {/if}
     <button
       type="button"
       class="rn-icon-btn"
@@ -2203,6 +2381,17 @@
 
   <aside id="rn-ribbon" aria-label="Tools">
     <div class="rn-ribbon-group">
+      <button
+        type="button"
+        class="rn-icon-btn"
+        data-rn-active={sidebarOpen}
+        aria-label="Toggle left sidebar"
+        aria-pressed={sidebarOpen}
+        title="Toggle left sidebar"
+        onclick={() => (sidebarOpen = !sidebarOpen)}
+      >
+        <SidebarSimple size={15} />
+      </button>
       <button
         type="button"
         class="rn-icon-btn"
@@ -2472,7 +2661,7 @@
 
               {#if renamingEntry?.relPath === entry.relPath}
                 <form
-                  style="flex: 1;"
+                  style="flex: 1; min-width: 0;"
                   onsubmit={(e) => {
                     e.preventDefault();
                     confirmRename();
@@ -2873,19 +3062,38 @@
 />
 
 <footer id="rn-statusbar" data-rn-chrome-hidden={mobileChromeHidden}>
-  <span>{statusMsg}</span>
-  <div class="rn-row">
+  <span class="rn-status-msg" title={statusMsg}>{statusMsg}</span>
+  <div class="rn-row rn-status-meta">
     <span>{wordCount} words</span>
     <span>•</span>
-    <span>
-      {#if totalKnownPeers() > 0}
-        Iroh: {onlinePeerCount()}/{totalKnownPeers()} online
-      {:else if collabStore.localNodeId}
-        Iroh: Ready (0 peers)
-      {:else}
-        Iroh: Connecting…
-      {/if}
-    </span>
+    {#if totalKnownPeers() > 0}
+      {@const online = onlinePeerCount()}
+      {@const total = totalKnownPeers()}
+      <span
+        class="rn-status-sync"
+        title={`Iroh: ${online}/${total} online`}
+        aria-label={`Iroh: ${online}/${total} online`}
+      >
+        <UsersThree size={12} />
+        <span>{online}/{total}</span>
+      </span>
+    {:else if collabStore.localNodeId}
+      <span
+        class="rn-status-sync"
+        title="Iroh: Ready (0 peers)"
+        aria-label="Iroh: Ready (0 peers)"
+      >
+        <CloudCheck size={12} />
+      </span>
+    {:else}
+      <span
+        class="rn-status-sync"
+        title="Iroh: Connecting…"
+        aria-label="Iroh: Connecting…"
+      >
+        <ArrowsClockwise size={12} class="rn-spin" />
+      </span>
+    {/if}
   </div>
 </footer>
 
@@ -2937,6 +3145,7 @@
   <div
     class={isMobile ? "rn-context-menu rn-ctx-bottom-sheet" : "rn-context-menu"}
     style={isMobile ? "" : `left: ${fileCtxMenu.x}px; top: ${fileCtxMenu.y}px;`}
+    use:clampFixedMenu={fileCtxMenu}
     role="menu"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
@@ -3067,6 +3276,7 @@
   <div
     class="rn-context-menu"
     style={`left: ${tabCtxMenu.x}px; top: ${tabCtxMenu.y}px;`}
+    use:clampFixedMenu={tabCtxMenu}
     role="menu"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
@@ -3129,6 +3339,7 @@
   <div
     class="rn-context-menu"
     style={`left: ${emptyExplorerCtxMenu.x}px; top: ${emptyExplorerCtxMenu.y}px;`}
+    use:clampFixedMenu={emptyExplorerCtxMenu}
     role="menu"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
@@ -3183,13 +3394,6 @@
     </button>
   </div>
 {/if}
-
-<ShareModal
-  {vaultPath}
-  {entries}
-  deviceName={config.sync.deviceName}
-  onClose={closeShareDialog}
-/>
 
 <AlertDialog bind:open={deleteDialogOpen}>
   <AlertDialogBackdrop />
@@ -3274,6 +3478,23 @@
   </DialogContent>
 </Dialog>
 
+<SettingsModal
+  bind:open={settingsOpen}
+  {vaultPath}
+  {entries}
+  {settings}
+  {config}
+  onUpdateSettings={handleUpdateSettings}
+  onUpdateConfig={onConfigChange}
+  onSaveLayoutPreset={(name: string) => void saveLayoutPreset(name)}
+  onApplyLayoutPreset={(preset: LayoutPreset) => void applyLayoutPreset(preset)}
+  onDeleteLayoutPreset={(name: string) => void deleteLayoutPreset(name)}
+  onOpenVaultManager={() => (vaultManagerOpen = true)}
+  mobile={isMobile}
+  mobileSection={settingsSection}
+  onMobileSectionChange={(section) => (settingsSection = section)}
+/>
+
 <Dialog bind:open={vaultManagerOpen}>
   <DialogBackdrop />
   <DialogContent class="rn-vaults-dialog" aria-label="Manage vaults">
@@ -3332,17 +3553,9 @@
   </DialogContent>
 </Dialog>
 
-<SettingsModal
-  bind:open={settingsOpen}
-  {settings}
-  {config}
-  onUpdateSettings={handleUpdateSettings}
-  onUpdateConfig={onConfigChange}
-  onSaveLayoutPreset={(name: string) => void saveLayoutPreset(name)}
-  onApplyLayoutPreset={(preset: LayoutPreset) => void applyLayoutPreset(preset)}
-  onDeleteLayoutPreset={(name: string) => void deleteLayoutPreset(name)}
-  onOpenVaultManager={() => (vaultManagerOpen = true)}
-  mobile={isMobile}
-  mobileSection={settingsSection}
-  onMobileSectionChange={(section) => (settingsSection = section)}
+<ShareModal
+  {vaultPath}
+  {entries}
+  deviceName={config.sync.deviceName}
+  onClose={closeShareDialog}
 />

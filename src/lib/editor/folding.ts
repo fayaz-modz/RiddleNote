@@ -15,7 +15,7 @@ interface FoldSpan {
 }
 
 const HEADING_RE = /^(#{1,6})\s+/;
-const LIST_RE = /^([ \t]*)(?:[-*]\s+(?:\[[ xX*]\]\s+)?|\d+\.\s+)/;
+const LIST_RE = /^([ \t]*)(?:[-*+]\s+(?:\[.\]\s+)?|\d+[.)]\s+)/;
 
 function expandedIndent(leading: string): number {
   return leading.replace(/\t/g, "    ").length;
@@ -111,8 +111,8 @@ class FoldToggleWidget extends WidgetType {
     btn.setAttribute("aria-label", this.folded ? "Expand section" : "Collapse section");
     btn.tabIndex = -1;
     btn.innerHTML = this.folded
-      ? '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M6 4l4 4-4 4z"/></svg>'
-      : '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M4 6l4 4 4-4z"/></svg>';
+      ? '<svg viewBox="0 0 256 256" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z"/></svg>'
+      : '<svg viewBox="0 0 256 256" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></svg>';
 
     btn.addEventListener("mousedown", (e) => {
       e.preventDefault();

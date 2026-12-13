@@ -476,11 +476,13 @@
         allowInlineJs={ctx.settings.allowInlineJs}
         deviceName={ctx.deviceName}
         vaultEntries={ctx.entries}
+        vaultIndex={ctx.index}
         headingTarget={ctx.headingTarget}
         rawCode={rawCode}
         onChange={(next) => ctx.updateContent(activeDocument.relPath, next)}
         onSave={() => ctx.saveTab(activeDocument.relPath)}
         onOpenWikilink={(target) => ctx.openWikilink(target, pane.id)}
+        onRename={(nextTitle) => ctx.renameNoteTitle(activeDocument.relPath, nextTitle)}
       />
     </div>
   {:else if activeTab?.kind === "view" && activeTab.view}

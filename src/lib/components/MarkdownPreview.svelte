@@ -11,6 +11,7 @@
     resolveVaultRelPath,
   } from "$lib/markdown/htmlUtils";
   import { renderMarkdownToHtml } from "$lib/markdown/renderer";
+  import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
 
   interface Props {
     vaultPath: string;
@@ -36,12 +37,35 @@
   );
   let isHtmlFile = $derived(ext === "html" || ext === "htm");
   let isSvgFile = $derived(ext === "svg");
+  let isPdfFile = $derived(ext === "pdf");
+  let pdfDataUrl = $state("");
+  let pdfError = $state("");
   let containerEl = $state<HTMLElement | null>(null);
   let parsed = $derived(
-    isHtmlFile || isSvgFile
+    isHtmlFile || isSvgFile || isPdfFile
       ? { frontmatter: [], html: "" }
       : renderMarkdownToHtml(content, { allowInlineJs })
   );
+
+  $effect(() => {
+    if (!isPdfFile || !vaultPath || !relPath) {
+      pdfDataUrl = "";
+      pdfError = "";
+      return;
+    }
+    let cancelled = false;
+    pdfError = "";
+    void readVaultBinaryDataUrl(vaultPath, relPath)
+      .then((url) => {
+        if (!cancelled) pdfDataUrl = url;
+      })
+      .catch((err) => {
+        if (!cancelled) pdfError = `Could not load PDF: ${String(err)}`;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
   let htmlFileFrameId = $derived(`rn-html-file-${relPath || "root"}`);
   let htmlFileDoc = $derived.by(() => {
     if (!isHtmlFile) return "";
@@ -204,6 +228,20 @@
       title={relPath || "HTML Preview"}
     ></iframe>
   </div>
+{:else if isPdfFile}
+  <div class="rn-html-preview-wrap" data-rn-preview="pdf">
+    {#if pdfError}
+      <div class="rn-collab-alert is-error" style="margin: 1rem;">{pdfError}</div>
+    {:else if pdfDataUrl}
+      <iframe
+        class="rn-html-frame"
+        title={relPath}
+        src={pdfDataUrl}
+      ></iframe>
+    {:else}
+      <div class="rn-note-path" style="padding: 1rem;">Loading PDF…</div>
+    {/if}
+  </div>
 {:else if isSvgFile}
   <div class="rn-preview-pane" data-rn-preview="svg">
     <div class="rn-prose">
@@ -211,9 +249,13 @@
     </div>
   </div>
 {:else}
+  {@const noteCssClasses = extractNoteCssClasses(parsed.frontmatter)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="rn-preview-pane" onclick={handleContainerClick}>
+  <div
+    class={noteCssClasses ? `rn-preview-pane ${noteCssClasses}` : "rn-preview-pane"}
+    onclick={handleContainerClick}
+  >
     <article class="rn-prose" bind:this={containerEl}>
       {#if noteTitle}
         <header class="rn-doc-header rn-doc-header-preview">

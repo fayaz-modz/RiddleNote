@@ -24,6 +24,7 @@
     syncCollabShare,
   } from "$lib/collab/collab.svelte";
   import { getDockContext } from "$lib/panels/context";
+  import { clampFixedMenu } from "$lib/utils/clampMenu";
   import type { ShareEntry } from "$lib/types";
 
   const ctx = getDockContext();
@@ -227,6 +228,7 @@
   <div
     class="rn-context-menu"
     style={`left: ${fm.x}px; top: ${fm.y}px; width: 220px;`}
+    use:clampFixedMenu={folderMenu}
     role="menu"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
