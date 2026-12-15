@@ -11,6 +11,16 @@
   } from "@ui-sdk/svelte/dialog";
   import { Input } from "@ui-sdk/svelte/input";
   import {
+    ColorPicker,
+    ColorPickerArea,
+    ColorPickerAreaThumb,
+    ColorPickerInput,
+    ColorPickerSlider,
+    ColorPickerSliderThumb,
+    ColorPickerSwatch,
+  } from "@ui-sdk/svelte/color-picker";
+  import { Popover, PopoverContent, PopoverTrigger } from "@ui-sdk/svelte/popover";
+  import {
     SegmentedControl,
     SegmentedControlIndicator,
     SegmentedControlItem,
@@ -19,6 +29,7 @@
   import {
     ArrowLeft,
     ArrowsClockwise,
+    CaretLeft,
     CaretRight,
     Check,
     Copy,
@@ -27,6 +38,8 @@
     MagnifyingGlass,
     Palette,
     PencilSimple,
+    Plus,
+    PuzzlePiece,
     ShieldCheck,
     SquaresFour,
     Trash,
@@ -37,7 +50,19 @@
   import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
   import { collabStore, refreshCollabState } from "$lib/collab/collab.svelte";
   import { deleteVaultFontFile, uploadVaultFontFiles } from "$lib/styles/vaultFonts";
+  import {
+    deleteVaultSnippetFile,
+    deleteVaultThemeFile,
+    saveVaultSnippetText,
+    THEME_TEMPLATE_CSS,
+    uploadVaultSnippetFiles,
+    uploadVaultThemeFiles,
+    type VaultSnippet,
+    type VaultTheme,
+  } from "$lib/styles/vaultThemes";
   import SharePanel from "./SharePanel.svelte";
+  import { loadPluginSettings, savePluginSettings, getPluginSettingsRegistrations, type PluginSettingsRegistration } from "$lib/settings/pluginSettings";
+  import type { SettingsDeviceId } from "$lib/settings/layeredSettings";
   import type {
     AppConfig,
     LayoutPreset,
@@ -52,16 +77,20 @@
     entries: VaultEntry[];
     vaultFonts?: VaultFontEntry[];
     vaultFontFamilies?: string[];
+    vaultThemes?: VaultTheme[];
+    vaultSnippets?: VaultSnippet[];
     settings: VaultSettings;
     config: AppConfig;
     onUpdateSettings: (next: VaultSettings) => void;
     onUpdateConfig: (next: AppConfig) => void;
     onReloadFonts?: () => Promise<void>;
+    onReloadThemesAndSnippets?: () => Promise<void>;
     onSaveLayoutPreset: (name: string) => void;
     onApplyLayoutPreset: (preset: LayoutPreset) => void;
     onDeleteLayoutPreset: (name: string) => void;
     onOpenVaultManager?: () => void;
     mobile?: boolean;
+    settingsDevice?: SettingsDeviceId;
     mobileSection?: string | null;
     onMobileSectionChange?: (section: string | null) => void;
   }
@@ -72,25 +101,60 @@
     entries,
     vaultFonts = [],
     vaultFontFamilies = [],
+    vaultThemes = [],
+    vaultSnippets = [],
     settings,
     config,
     onUpdateSettings,
     onUpdateConfig,
     onReloadFonts,
+    onReloadThemesAndSnippets,
     onSaveLayoutPreset,
     onApplyLayoutPreset,
     onDeleteLayoutPreset,
     onOpenVaultManager,
     mobile = false,
+    settingsDevice = "desktop",
     mobileSection = null,
     onMobileSectionChange,
   }: Props = $props();
 
   let nodeIdCopied = $state(false);
 
-  type SectionId = "appearance" | "editor" | "files" | "layout" | "security" | "sync";
+  type SectionId =
+    | "appearance"
+    | "editor"
+    | "files"
+    | "layout"
+    | "security"
+    | "sync"
+    | "community-plugins";
   let activeSection = $state<SectionId>("appearance");
   let searchQuery = $state("");
+  /** Drill-in subpage within the current section (fonts/themes/snippets). */
+  let activePage = $state<string | null>(null);
+  let pendingPage = $state<string | null>(null);
+  let fontFilter = $state("");
+  let searchOpen = $state(false);
+  let searchIndex = $state(0);
+  /** Snapshot of registered plugin settings UIs (see pluginSettings.ts);
+   *  the Community plugins section only exists when this is non-empty. */
+  let pluginRegistrations = $state<PluginSettingsRegistration[]>([]);
+  $effect(() => {
+    if (open) pluginRegistrations = getPluginSettingsRegistrations();
+  });
+  // Always reopen at the section level (no stale subpage from last visit),
+  // which previously made the first mobile back tap look like a no-op.
+  $effect(() => {
+    if (open) {
+      activePage = null;
+      pendingPage = null;
+    }
+  });
+  let accentPickerValue = $state("#2563eb");
+  $effect(() => {
+    accentPickerValue = settings.accentColor || "#2563eb";
+  });
   let presetName = $state("");
   const layoutPresets = $derived(settings.layoutPresets ?? []);
 
@@ -103,26 +167,49 @@
   let fontStatus = $state("");
   let fontError = $state("");
 
+  let themeFileInputEl = $state<HTMLInputElement | null>(null);
+  let themeDragOver = $state(false);
+  let themeStatus = $state("");
+  let themeError = $state("");
+  let templateCopied = $state(false);
+
+  let snippetFileInputEl = $state<HTMLInputElement | null>(null);
+  let snippetDragOver = $state(false);
+  let snippetStatus = $state("");
+  let snippetError = $state("");
+  let editingSnippet = $state<{ fileName: string; css: string; isNew: boolean } | null>(null);
+
   $effect(() => {
     deviceName = config.sync.deviceName;
     avatarId =
-      config.sync.avatarId || resolveAvatar(undefined, config.sync.localNodeId).id;
+      config.sync.avatarId ||
+      resolveAvatar(undefined, collabStore.localNodeId || config.sync.localNodeId).id;
   });
 
-  onMount(async () => {
-    try {
-      const payload = JSON.stringify({
-        nodeId: config.sync.localNodeId,
-        device: config.sync.deviceName,
-        protocol: "riddlenote-iroh-v1",
-      });
-      qrDataUrl = await QRCode.toDataURL(payload, { width: 220, margin: 1 });
-    } catch {
+  $effect(() => {
+    const nodeId = collabStore.localNodeId || config.sync.localNodeId;
+    const device = config.sync.deviceName;
+    if (!nodeId) {
       qrDataUrl = "";
+      return;
     }
+    const payload = JSON.stringify({
+      nodeId,
+      device,
+      protocol: "riddlenote-iroh-v1",
+    });
+    void QRCode.toDataURL(payload, { width: 220, margin: 1 })
+      .then((url) => (qrDataUrl = url))
+      .catch(() => (qrDataUrl = ""));
   });
 
-  const sections: Array<{ id: SectionId; label: string; keywords: string }> = [
+  interface SettingsSectionDef {
+    id: SectionId;
+    label: string;
+    keywords: string;
+  }
+
+  const BASE_SECTIONS: SettingsSectionDef[] = [
     {
       id: "appearance",
       label: "Appearance",
@@ -155,13 +242,18 @@
     },
   ];
 
-  let filteredSections = $derived(
-    sections.filter((s) => {
-      const q = searchQuery.trim().toLowerCase();
-      if (!q) return true;
-      return s.label.toLowerCase().includes(q) || s.keywords.includes(q);
-    })
-  );
+  const sections = $derived<SettingsSectionDef[]>([
+    ...BASE_SECTIONS,
+    ...(pluginRegistrations.length > 0
+      ? [
+          {
+            id: "community-plugins" as SectionId,
+            label: "Community plugins",
+            keywords: "plugins community extensions third-party",
+          },
+        ]
+      : []),
+  ]);
 
   const displaySection = $derived<SectionId>(
     mobile && mobileSection
@@ -170,6 +262,182 @@
           : "appearance") as SectionId)
       : activeSection
   );
+
+  const displaySectionLabel = $derived(
+    sections.find((s) => s.id === displaySection)?.label ?? "Settings"
+  );
+
+  const PAGE_LABELS: Record<string, string> = {
+    "fonts-ui": "Interface font",
+    "fonts-text": "Text font",
+    "fonts-mono": "Monospace font",
+    "fonts-manage": "Custom fonts",
+    themes: "Themes",
+    snippets: "CSS snippets",
+  };
+
+  // Changing section resets the subpage — unless a search jump just
+  // requested one (pendingPage), applied when the section flips.
+  let lastDisplaySection: SectionId | null = null;
+  $effect(() => {
+    const sec = displaySection;
+    if (lastDisplaySection !== null && sec !== lastDisplaySection) {
+      activePage = pendingPage;
+      pendingPage = null;
+    }
+    lastDisplaySection = sec;
+  });
+
+  $effect(() => {
+    void activePage;
+    fontFilter = "";
+  });
+
+  let lastSettingsBackAt = 0;
+  function handleSettingsBack(source: "pointer" | "click" = "click") {
+    // The button listens on both pointerdown and click; ignore the click
+    // that belongs to a tap already handled on pointerdown.
+    const now = Date.now();
+    if (source === "click" && now - lastSettingsBackAt < 600) return;
+    lastSettingsBackAt = now;
+    if (activePage) {
+      activePage = null;
+      pendingPage = null;
+    } else if (mobile) {
+      onMobileSectionChange?.(null);
+    }
+  }
+
+  interface SettingSearchItem {
+    id: string;
+    label: string;
+    section: SectionId;
+    page?: string | null;
+    anchor?: string;
+    keywords: string;
+    isSection?: boolean;
+  }
+
+
+  const STATIC_SETTING_SEARCH_ITEMS: SettingSearchItem[] = [
+    { id: "color-scheme", label: "Base color scheme", section: "appearance", anchor: "color-scheme", keywords: "dark light system palette mode" },
+    { id: "accent-color", label: "Accent color override", section: "appearance", anchor: "accent-color", keywords: "primary color picker accent" },
+    { id: "font-ui", label: "Interface font", section: "appearance", page: "fonts-ui", keywords: "font ui sans chrome sidebar monospace" },
+    { id: "font-text", label: "Text font", section: "appearance", page: "fonts-text", keywords: "font text serif reading editing prose" },
+    { id: "font-mono", label: "Monospace font", section: "appearance", page: "fonts-mono", keywords: "font mono monospace code editor" },
+    { id: "font-ui-size", label: "Interface font size", section: "appearance", anchor: "ui-font-size", keywords: "font size ui scale chrome zoom" },
+    { id: "font-size", label: "Note font size", section: "appearance", anchor: "font-size", keywords: "font size editor reading zoom text" },
+    { id: "custom-fonts", label: "Custom fonts", section: "appearance", page: "fonts-manage", keywords: "upload vault fonts ttf otf woff css files" },
+    { id: "themes", label: "Themes", section: "appearance", page: "themes", anchor: "themes", keywords: "theme css import upload manage default" },
+    { id: "snippets", label: "CSS snippets", section: "appearance", page: "snippets", keywords: "custom css snippets overrides tweaks user" },
+    { id: "custom-css", label: "Inline CSS", section: "appearance", page: "snippets", anchor: "custom-css", keywords: "custom css inline overrides rn-user" },
+    { id: "default-view-mode", label: "Default view mode", section: "editor", anchor: "default-view-mode", keywords: "edit preview live mode opening notes" },
+    { id: "show-properties", label: "Show document properties", section: "editor", anchor: "show-properties", keywords: "properties frontmatter header yaml tags" },
+    { id: "tab-size", label: "Tab size", section: "editor", anchor: "tab-size", keywords: "indent spaces tab editor" },
+    { id: "confirm-delete", label: "Confirm file deletion", section: "files", anchor: "confirm-delete", keywords: "delete confirm prompt remove files" },
+    { id: "attachments-folder", label: "Attachments folder", section: "files", anchor: "attachments-folder", keywords: "attachments folder embedded html media pdf" },
+    { id: "image-paste-location", label: "Pasted image location", section: "files", anchor: "image-paste-location", keywords: "paste image attachments folder clipboard" },
+    { id: "layout-presets", label: "Layout presets", section: "layout", anchor: "layout-presets", keywords: "layout panels dock tabs preset workspace save restore split" },
+    { id: "allow-js", label: "Enable JavaScript in notes", section: "security", anchor: "allow-js", keywords: "javascript js html script iframe sandbox security inline" },
+    { id: "node-id", label: "Persistent Iroh Node ID", section: "sync", anchor: "node-id", keywords: "iroh node id qr code pair device ticket" },
+    { id: "device-name", label: "Device name", section: "sync", anchor: "node-id", keywords: "device name avatar profile" },
+    { id: "vault-sync", label: "Vault Sync", section: "sync", anchor: "vault-sync", keywords: "sync share devices peers vault folder" },
+    { id: "paired-devices", label: "Paired devices", section: "sync", anchor: "paired-devices", keywords: "paired devices peers trusted" },
+  ];
+
+  const settingSearchItems = $derived<SettingSearchItem[]>([
+    ...sections.map((s) => ({
+      id: `section-${s.id}`,
+      label: s.label,
+      section: s.id,
+      keywords: s.keywords,
+      isSection: true,
+    })),
+    ...STATIC_SETTING_SEARCH_ITEMS,
+    ...pluginRegistrations.flatMap((reg) =>
+      (reg.searchItems ?? []).map((si) => ({
+        id: `plugin-search-${reg.id}-${si.label}`,
+        label: si.label,
+        section: "community-plugins" as SectionId,
+        page: `plugin:${reg.id}`,
+        keywords: si.keywords,
+      }))
+    ),
+  ]);
+
+  const activePageLabel = $derived.by(() => {
+    if (!activePage) return displaySectionLabel;
+    if (activePage.startsWith("plugin:")) {
+      return (
+        pluginRegistrations.find((r) => r.id === activePage!.slice("plugin:".length))?.name ??
+        "Community plugins"
+      );
+    }
+    return PAGE_LABELS[activePage] ?? displaySectionLabel;
+  });
+
+  const searchResults = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [] as SettingSearchItem[];
+    const tokens = q.split(/\s+/);
+    return settingSearchItems
+      .map((item) => {
+        const hay = `${item.label} ${item.keywords}`.toLowerCase();
+        if (!tokens.every((t) => hay.includes(t))) return null;
+        const labelL = item.label.toLowerCase();
+        let score = tokens.every((t) => labelL.includes(t)) ? 2 : 0;
+        if (labelL.startsWith(q)) score += 2;
+        return { item, score };
+      })
+      .filter((r): r is { item: SettingSearchItem; score: number } => r !== null)
+      .sort((a, b) => b.score - a.score || a.item.label.localeCompare(b.item.label))
+      .slice(0, 8)
+      .map((r) => r.item);
+  });
+
+  $effect(() => {
+    void searchQuery;
+    searchIndex = 0;
+  });
+
+  function jumpToSetting(item: SettingSearchItem) {
+    searchOpen = false;
+    searchQuery = "";
+    pendingPage = item.page ?? null;
+    activePage = item.page ?? null;
+    if (mobile) {
+      onMobileSectionChange?.(item.section);
+    } else {
+      activeSection = item.section;
+    }
+    if (item.anchor) {
+      const anchor = item.anchor;
+      setTimeout(() => {
+        const el = document.querySelector<HTMLElement>(`[data-setting-id="${anchor}"]`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.add("rn-setting-flash");
+        setTimeout(() => el.classList.remove("rn-setting-flash"), 1800);
+      }, 90);
+    }
+  }
+
+  function onSearchKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      searchOpen = false;
+      (e.currentTarget as HTMLInputElement).blur();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      searchOpen = true;
+      searchIndex = Math.min(searchIndex + 1, Math.max(0, searchResults.length - 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      searchIndex = Math.max(0, searchIndex - 1);
+    } else if (e.key === "Enter") {
+      const item = searchResults[searchIndex];
+      if (item) jumpToSetting(item);
+    }
+  }
 
   function patchSettings(partial: Partial<VaultSettings>) {
     onUpdateSettings({ ...settings, ...partial });
@@ -201,28 +469,172 @@
     return Array.from(list);
   });
 
-  const THEME_PRESETS: Array<{
-    name: string;
-    colorScheme: "system" | "light" | "dark";
-    accentColor: string;
-  }> = [
-    { name: "Atelier", colorScheme: "system", accentColor: "#b45309" },
-    { name: "Catppuccin Mocha", colorScheme: "dark", accentColor: "#cba6f7" },
-    { name: "Catppuccin Latte", colorScheme: "light", accentColor: "#8839ef" },
-    { name: "Dracula", colorScheme: "dark", accentColor: "#bd93f9" },
-    { name: "Tokyo Night", colorScheme: "dark", accentColor: "#7aa2f7" },
-    { name: "Nord", colorScheme: "dark", accentColor: "#88c0d0" },
-    { name: "Gruvbox Dark", colorScheme: "dark", accentColor: "#fe8019" },
-    { name: "Rosé Pine", colorScheme: "dark", accentColor: "#ebbcba" },
-    { name: "One Dark", colorScheme: "dark", accentColor: "#61afef" },
-    { name: "Solarized Light", colorScheme: "light", accentColor: "#268bd2" },
-  ];
+  type FontSlot = "ui" | "text" | "mono";
+  const FONT_SLOT_DEFS: Record<
+    FontSlot,
+    { key: "uiFontFamily" | "textFontFamily" | "monoFontFamily"; label: string }
+  > = {
+    ui: { key: "uiFontFamily", label: "Interface font" },
+    text: { key: "textFontFamily", label: "Text font" },
+    mono: { key: "monoFontFamily", label: "Monospace font" },
+  };
 
-  function applyFontPreset(family: string) {
+  function fontSlotSpecific(slot: FontSlot): string {
+    return settings[FONT_SLOT_DEFS[slot].key]?.trim() || "";
+  }
+
+  function fontSlotEffective(slot: FontSlot): string {
+    return fontSlotSpecific(slot) || settings.fontFamily || "";
+  }
+
+  function fontSlotDisplay(slot: FontSlot): string {
+    const eff = fontSlotEffective(slot);
+    if (!eff) return "JetBrains Mono";
+    return eff.split(",")[0].trim().replace(/^["']|["']$/g, "") || "JetBrains Mono";
+  }
+
+  function applyFontSlot(slot: FontSlot, family: string | null) {
+    const key = FONT_SLOT_DEFS[slot].key;
+    if (family === null) {
+      patchSettings({ [key]: "" } as Partial<VaultSettings>);
+      return;
+    }
     const quoted = /\s/.test(family) ? `"${family}"` : family;
     patchSettings({
-      fontFamily: `${quoted}, "JetBrains Mono", ui-monospace, monospace`,
-    });
+      [key]: `${quoted}, "JetBrains Mono", ui-monospace, monospace`,
+    } as Partial<VaultSettings>);
+  }
+
+  function currentThemeLabel(): string {
+    if (!settings.activeTheme) return "RiddleNote Default";
+    const found = vaultThemes.find(
+      (t) => t.fileName === settings.activeTheme || t.meta.id === settings.activeTheme
+    );
+    return found ? found.meta.name : settings.activeTheme;
+  }
+
+  async function handleThemeFilesSelected(files: FileList | File[] | null) {
+    if (!files || files.length === 0 || !vaultPath) return;
+    themeStatus = "";
+    themeError = "";
+    try {
+      const { uploaded, rejected } = await uploadVaultThemeFiles(vaultPath, files);
+      await onReloadThemesAndSnippets?.();
+      if (uploaded.length > 0) {
+        if (uploaded.length === 1) {
+          patchSettings({ activeTheme: uploaded[0].fileName });
+        }
+        themeStatus = `Installed theme: ${uploaded.map((u) => u.name).join(", ")}`;
+      }
+      if (rejected.length > 0) {
+        themeError = rejected.map((r) => `${r.fileName}: ${r.reason}`).join(" • ");
+      }
+    } catch (e) {
+      themeError = `Theme import failed: ${String(e)}`;
+    } finally {
+      if (themeFileInputEl) themeFileInputEl.value = "";
+    }
+  }
+
+  async function removeVaultTheme(theme: VaultTheme) {
+    if (!vaultPath) return;
+    themeStatus = "";
+    themeError = "";
+    try {
+      await deleteVaultThemeFile(vaultPath, theme.relPath);
+      if (
+        settings.activeTheme === theme.fileName ||
+        settings.activeTheme === theme.meta.id
+      ) {
+        patchSettings({ activeTheme: "" });
+      }
+      await onReloadThemesAndSnippets?.();
+      themeStatus = `Removed ${theme.meta.name}`;
+    } catch (e) {
+      themeError = `Could not remove ${theme.fileName}: ${String(e)}`;
+    }
+  }
+
+  async function copyThemeTemplate() {
+    try {
+      await navigator.clipboard.writeText(THEME_TEMPLATE_CSS);
+      templateCopied = true;
+      setTimeout(() => (templateCopied = false), 1800);
+    } catch {
+      // Ignore clipboard failure.
+    }
+  }
+
+  async function handleSnippetFilesSelected(files: FileList | File[] | null) {
+    if (!files || files.length === 0 || !vaultPath) return;
+    snippetStatus = "";
+    snippetError = "";
+    try {
+      const { uploaded, rejected } = await uploadVaultSnippetFiles(vaultPath, files);
+      await onReloadThemesAndSnippets?.();
+      if (uploaded.length > 0) {
+        const current = new Set(settings.enabledSnippets ?? []);
+        for (const name of uploaded) current.add(name);
+        patchSettings({ enabledSnippets: Array.from(current) });
+        snippetStatus = `Added snippet(s): ${uploaded.join(", ")}`;
+      }
+      if (rejected.length > 0) {
+        snippetError = rejected.map((r) => `${r.fileName}: ${r.reason}`).join(" • ");
+      }
+    } catch (e) {
+      snippetError = `Snippet import failed: ${String(e)}`;
+    } finally {
+      if (snippetFileInputEl) snippetFileInputEl.value = "";
+    }
+  }
+
+  function toggleSnippetEnabled(fileName: string, enabled: boolean) {
+    const next = new Set(settings.enabledSnippets ?? []);
+    if (enabled) next.add(fileName);
+    else next.delete(fileName);
+    patchSettings({ enabledSnippets: Array.from(next) });
+  }
+
+  async function saveEditedSnippet() {
+    if (!vaultPath || !editingSnippet) return;
+    snippetStatus = "";
+    snippetError = "";
+    try {
+      const savedName = await saveVaultSnippetText(
+        vaultPath,
+        editingSnippet.fileName,
+        editingSnippet.css
+      );
+      await onReloadThemesAndSnippets?.();
+      if (editingSnippet.isNew) {
+        const next = new Set(settings.enabledSnippets ?? []);
+        next.add(savedName);
+        patchSettings({ enabledSnippets: Array.from(next) });
+      }
+      snippetStatus = `Saved ${savedName}`;
+      editingSnippet = null;
+    } catch (e) {
+      snippetError = String(e);
+    }
+  }
+
+  async function removeVaultSnippet(snippet: VaultSnippet) {
+    if (!vaultPath) return;
+    snippetStatus = "";
+    snippetError = "";
+    try {
+      await deleteVaultSnippetFile(vaultPath, snippet.relPath);
+      const next = (settings.enabledSnippets ?? []).filter(
+        (name) => name !== snippet.fileName
+      );
+      if (next.length !== (settings.enabledSnippets ?? []).length) {
+        patchSettings({ enabledSnippets: next });
+      }
+      await onReloadThemesAndSnippets?.();
+      snippetStatus = `Removed ${snippet.fileName}`;
+    } catch (e) {
+      snippetError = `Could not remove ${snippet.fileName}: ${String(e)}`;
+    }
   }
 
   async function handleFontFilesSelected(files: FileList | null) {
@@ -272,14 +684,127 @@
     <SquaresFour size={15} />
   {:else if id === "security"}
     <ShieldCheck size={15} />
+  {:else if id === "community-plugins"}
+    <PuzzlePiece size={15} />
   {:else}
     <ArrowsClockwise size={15} />
   {/if}
 {/snippet}
 
+{#snippet settingsNavRow(title: string, desc: string, value: string, page: string)}
+  <button
+    type="button"
+    class="rn-setting-row rn-setting-navrow"
+    onclick={() => (activePage = page)}
+  >
+    <span class="rn-setting-navrow-text">
+      <span class="rn-setting-title">{title}</span>
+      <span class="rn-setting-desc">{desc}</span>
+    </span>
+    <span class="rn-setting-navrow-value">
+      <span class="rn-note-path">{value}</span>
+    </span>
+    <CaretRight size={14} class="rn-setting-navrow-icon" />
+  </button>
+{/snippet}
+
+{#snippet fontPickerPage(slot: FontSlot)}
+  {@const def = FONT_SLOT_DEFS[slot]}
+  {@const specific = fontSlotSpecific(slot)}
+  {@const display = fontSlotDisplay(slot)}
+  <div class="rn-settings-group">
+    <p class="rn-setting-desc rn-font-picker-status">
+      {#if specific}
+        Custom font applied: <strong style={`font-family: ${fontSlotEffective(slot)}`}>{display}</strong>
+      {:else}
+        No custom font is applied right now. Add one below.
+      {/if}
+    </p>
+    <div class="rn-font-picker">
+      <div class="rn-font-picker-search">
+        <MagnifyingGlass size={14} />
+        <input
+          class="rn-font-picker-input"
+          placeholder="Enter font name..."
+          aria-label={`Filter ${def.label} fonts`}
+          bind:value={fontFilter}
+        />
+      </div>
+      {#if fontFilter.trim() && !fontPresetOptions.some((f) => f.toLowerCase() === fontFilter.trim().toLowerCase())}
+        <button
+          type="button"
+          class="rn-font-picker-item"
+          style={`font-family: "${fontFilter.trim().replace(/"/g, "")}"`}
+          onclick={() => applyFontSlot(slot, fontFilter.trim())}
+        >
+          <span>Use “{fontFilter.trim()}”</span>
+        </button>
+      {/if}
+      {#each fontPresetOptions.filter((f) => !fontFilter.trim() || f.toLowerCase().includes(fontFilter.trim().toLowerCase())) as family (family)}
+        <button
+          type="button"
+          class="rn-font-picker-item"
+          class:is-active={display === family}
+          style={`font-family: "${family}"`}
+          onclick={() => applyFontSlot(slot, family)}
+        >
+          <span>{family}</span>
+          {#if display === family}<Check size={14} />{/if}
+        </button>
+      {/each}
+      {#if specific}
+        <button
+          type="button"
+          class="rn-font-picker-item rn-font-picker-reset"
+          onclick={() => applyFontSlot(slot, null)}
+        >
+          <span>Reset to default (JetBrains Mono)</span>
+        </button>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet searchResultsList(inline: boolean)}
+  {#if searchOpen && searchQuery.trim()}
+    <div
+      class="rn-settings-search-results"
+      class:is-inline={inline}
+      role="listbox"
+      aria-label="Setting search results"
+    >
+      {#if searchResults.length === 0}
+        <div class="rn-settings-search-empty">No settings match “{searchQuery.trim()}”</div>
+      {:else}
+        {#each searchResults as item, idx (item.id)}
+          <button
+            type="button"
+            class="rn-settings-search-result"
+            class:is-active={idx === searchIndex}
+            role="option"
+            aria-selected={idx === searchIndex}
+            onmouseenter={() => (searchIndex = idx)}
+            onclick={() => jumpToSetting(item)}
+          >
+            <span class="rn-settings-search-result-icon">{@render sectionIcon(item.section)}</span>
+            <span class="rn-settings-search-result-text">
+              <span class="rn-settings-search-result-label">{item.label}</span>
+              {#if !item.isSection}
+                <span class="rn-settings-search-result-section">
+                  {sections.find((s) => s.id === item.section)?.label}
+                </span>
+              {/if}
+            </span>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <Dialog bind:open>
   <DialogBackdrop />
-  <DialogContent class="rn-settings-dialog" aria-label="Vault Settings">
+  <DialogContent class="rn-settings-dialog" data-rn-modal="settings" aria-label="Vault Settings">
     {#if mobile && !mobileSection}
       <div class="rn-settings-mobile-index">
         <header class="rn-settings-header">
@@ -288,20 +813,45 @@
             <X size={16} />
           </DialogClose>
         </header>
+        <div class="rn-settings-mobile-search">
+          <div class="rn-settings-search">
+            <MagnifyingGlass size={14} />
+            <input
+              class="rn-settings-search-input"
+              placeholder="Search settings…"
+              bind:value={searchQuery}
+              aria-label="Search settings"
+              onfocus={() => (searchOpen = true)}
+              oninput={() => (searchOpen = true)}
+              onkeydown={onSearchKeydown}
+            />
+          </div>
+        </div>
         <div class="rn-settings-scroll">
-          {#each sections as sec (sec.id)}
-            <button
-              type="button"
-              class="rn-settings-index-item"
-              onclick={() => onMobileSectionChange?.(sec.id)}
-            >
-              <span class="rn-row">
-                {@render sectionIcon(sec.id)}
-                <span>{sec.label}</span>
-              </span>
-              <CaretRight size={14} />
-            </button>
-          {/each}
+          {#if searchQuery.trim()}
+            {@render searchResultsList(true)}
+          {:else}
+            {#each sections as sec (sec.id)}
+              {#if sec.id === "community-plugins"}
+                <div class="rn-settings-nav-group">Community plugins</div>
+              {/if}
+              <button
+                type="button"
+                class="rn-settings-index-item"
+                onclick={() => {
+                  activePage = null;
+                  pendingPage = null;
+                  onMobileSectionChange?.(sec.id);
+                }}
+              >
+                <span class="rn-row">
+                  {@render sectionIcon(sec.id)}
+                  <span>{sec.label}</span>
+                </span>
+                <CaretRight size={14} />
+              </button>
+            {/each}
+          {/if}
         </div>
       </div>
     {:else}
@@ -315,16 +865,27 @@
             placeholder="Search settings…"
             bind:value={searchQuery}
             aria-label="Search settings"
+            onfocus={() => (searchOpen = true)}
+            oninput={() => (searchOpen = true)}
+            onkeydown={onSearchKeydown}
           />
+          {@render searchResultsList(false)}
         </div>
 
         <div class="rn-settings-nav-group">Options</div>
-        {#each filteredSections as sec (sec.id)}
+        {#each sections as sec (sec.id)}
+          {#if sec.id === "community-plugins"}
+            <div class="rn-settings-nav-group">Community plugins</div>
+          {/if}
           <button
             type="button"
             class="rn-settings-nav-item"
             data-rn-active={activeSection === sec.id}
-            onclick={() => (activeSection = sec.id)}
+            onclick={() => {
+              activeSection = sec.id;
+              activePage = null;
+              pendingPage = null;
+            }}
           >
             {@render sectionIcon(sec.id)}
             <span>{sec.label}</span>
@@ -336,22 +897,27 @@
       <div class="rn-settings-body">
         <header class="rn-settings-header">
           <div class="rn-row">
-            {#if mobile}
+            {#if activePage || mobile}
               <button
                 type="button"
                 class="rn-icon-btn"
-                aria-label="Back to settings"
+                aria-label={activePage ? `Back to ${displaySectionLabel}` : "Back to settings"}
                 title="Back"
-                onclick={() => onMobileSectionChange?.(null)}
+                onpointerdown={() => handleSettingsBack("pointer")}
+                onclick={() => handleSettingsBack("click")}
               >
-                <ArrowLeft size={16} />
+                {#if activePage}
+                  <CaretLeft size={16} />
+                {:else}
+                  <ArrowLeft size={16} />
+                {/if}
               </button>
             {/if}
             <div>
-              <DialogTitle>
-                {sections.find((s) => s.id === displaySection)?.label ?? "Settings"}
-              </DialogTitle>
-              <span class="rn-note-path">Synced via .riddlenote/settings.json</span>
+              <DialogTitle>{activePageLabel}</DialogTitle>
+              {#if !activePage}
+                <span class="rn-note-path">Synced via .riddlenote/settings.json</span>
+              {/if}
             </div>
           </div>
           <DialogClose class="rn-icon-btn" aria-label="Close settings">
@@ -360,169 +926,15 @@
         </header>
 
         <div class="rn-settings-scroll">
-          {#if displaySection === "appearance"}
+{#if displaySection === "appearance"}
+          {#if activePage === "fonts-ui"}
+            {@render fontPickerPage("ui")}
+          {:else if activePage === "fonts-text"}
+            {@render fontPickerPage("text")}
+          {:else if activePage === "fonts-mono"}
+            {@render fontPickerPage("mono")}
+          {:else if activePage === "fonts-manage"}
             <div class="rn-settings-group">
-              <div class="rn-setting-row">
-                <div>
-                  <div class="rn-setting-title">Base color scheme</div>
-                  <div class="rn-setting-desc">
-                    Choose RiddleNote's default light or dark palette.
-                  </div>
-                </div>
-                <SegmentedControl
-                  aria-label="Color scheme"
-                  value={settings.colorScheme}
-                  onValueChange={(val) => {
-                    if (val === "system" || val === "light" || val === "dark") {
-                      patchSettings({ colorScheme: val });
-                    }
-                  }}
-                >
-                  <SegmentedControlIndicator />
-                  <SegmentedControlItem value="system">System</SegmentedControlItem>
-                  <SegmentedControlItem value="light">Light</SegmentedControlItem>
-                  <SegmentedControlItem value="dark">Dark</SegmentedControlItem>
-                </SegmentedControl>
-              </div>
-
-              <div class="rn-setting-row">
-                <div>
-                  <div class="rn-setting-title">Accent color</div>
-                  <div class="rn-setting-desc">
-                    Primary accent used across active states, links, and checkboxes.
-                  </div>
-                </div>
-                <div class="rn-row">
-                  <input
-                    type="color"
-                    class="rn-color-swatch"
-                    aria-label="Accent color picker"
-                    value={settings.accentColor}
-                    oninput={(e) =>
-                      patchSettings({
-                        accentColor: (e.currentTarget as HTMLInputElement).value,
-                      })
-                    }
-                  />
-                  <code class="rn-mono">{settings.accentColor}</code>
-                </div>
-              </div>
-
-              <div class="rn-setting-row rn-setting-col">
-                <div>
-                  <div class="rn-setting-title">Theme presets</div>
-                  <div class="rn-setting-desc">
-                    Quick-apply popular color schemes and accent palettes.
-                  </div>
-                </div>
-                <div class="rn-theme-preset-grid">
-                  {#each THEME_PRESETS as preset (preset.name)}
-                    {@const active =
-                      settings.colorScheme === preset.colorScheme &&
-                      settings.accentColor.toLowerCase() === preset.accentColor.toLowerCase()}
-                    <button
-                      type="button"
-                      class="rn-theme-preset-btn"
-                      class:is-active={active}
-                      onclick={() =>
-                        patchSettings({
-                          colorScheme: preset.colorScheme,
-                          accentColor: preset.accentColor,
-                        })}
-                    >
-                      <span
-                        class="rn-theme-preset-dot"
-                        style={`background: ${preset.accentColor};`}
-                      ></span>
-                      <span>{preset.name}</span>
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            </div>
-
-            <div class="rn-settings-group-title">Typography &amp; CSS</div>
-            <div class="rn-settings-group">
-              <div class="rn-setting-row">
-                <div>
-                  <div class="rn-setting-title">
-                    Interface font size ({settings.uiFontSize}px)
-                  </div>
-                  <div class="rn-setting-desc">
-                    Scales the app chrome, menus and sidebars.
-                  </div>
-                </div>
-                <input
-                  type="range"
-                  min="12"
-                  max="20"
-                  step="1"
-                  aria-label="Interface font size"
-                  value={settings.uiFontSize}
-                  oninput={(e) =>
-                    patchSettings({
-                      uiFontSize: Number((e.currentTarget as HTMLInputElement).value),
-                    })
-                  }
-                />
-              </div>
-
-              <div class="rn-setting-row">
-                <div>
-                  <div class="rn-setting-title">Note font size ({settings.fontSize}px)</div>
-                  <div class="rn-setting-desc">
-                    Controls editing and reading view font size.
-                  </div>
-                </div>
-                <input
-                  type="range"
-                  min="12"
-                  max="22"
-                  step="1"
-                  aria-label="Note font size"
-                  value={settings.fontSize}
-                  oninput={(e) =>
-                    patchSettings({
-                      fontSize: Number((e.currentTarget as HTMLInputElement).value),
-                    })
-                  }
-                />
-              </div>
-
-              <div class="rn-setting-row rn-setting-col">
-                <div class="rn-row-between" style="flex-wrap: wrap; gap: 0.75rem;">
-                  <div>
-                    <div class="rn-setting-title">Font family</div>
-                    <div class="rn-setting-desc">
-                      Unified font stack for interface, editor, and preview.
-                    </div>
-                  </div>
-                  <Input
-                    style="max-width: 280px;"
-                    value={settings.fontFamily}
-                    onchange={(e) =>
-                      patchSettings({
-                        fontFamily: (e.currentTarget as HTMLInputElement).value,
-                      })
-                    }
-                    aria-label="Font family"
-                  />
-                </div>
-                {#if fontPresetOptions.length > 0}
-                  <div class="rn-row" style="flex-wrap: wrap; gap: 0.35rem;">
-                    {#each fontPresetOptions as family (family)}
-                      <button
-                        type="button"
-                        class="rn-sel-btn"
-                        onclick={() => applyFontPreset(family)}
-                      >
-                        {family}
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-              </div>
-
               <div class="rn-setting-row rn-setting-col">
                 <div class="rn-row-between" style="flex-wrap: wrap; gap: 0.75rem;">
                   <div style="min-width: 0; flex: 1 1 180px;">
@@ -579,18 +991,356 @@
                   </div>
                 {/if}
               </div>
+            </div>
+          {:else if activePage === "themes"}
+            <div class="rn-settings-group">
+              <div class="rn-setting-row rn-setting-col">
+                <div
+                  class="rn-theme-dropzone"
+                  class:is-dragover={themeDragOver}
+                  role="region"
+                  aria-label="Themes (.riddlenote/themes/)"
+                  ondragover={(e) => {
+                    e.preventDefault();
+                    themeDragOver = true;
+                  }}
+                  ondragleave={() => (themeDragOver = false)}
+                  ondrop={(e) => {
+                    e.preventDefault();
+                    themeDragOver = false;
+                    void handleThemeFilesSelected(e.dataTransfer?.files ?? null);
+                  }}
+                >
+                  <div class="rn-theme-dropzone-head">
+                    <div style="min-width: 0; flex: 1 1 200px;">
+                      <div class="rn-setting-title">Themes (.riddlenote/themes/)</div>
+                      <div class="rn-setting-desc">
+                        Drag &amp; drop a single .css theme file with a top multiline YAML comment (/* name: ... */).
+                      </div>
+                    </div>
+                    <div class="rn-row" style="flex-wrap: wrap; gap: 0.35rem;">
+                      <input
+                        bind:this={themeFileInputEl}
+                        type="file"
+                        multiple
+                        accept=".css"
+                        hidden
+                        onchange={(e) =>
+                          void handleThemeFilesSelected((e.currentTarget as HTMLInputElement).files)
+                        }
+                      />
+                      <Button
+                        class="rn-btn-neutral"
+                        data-rn-variant="neutral"
+                        onclick={() => themeFileInputEl?.click()}
+                      >
+                        <UploadSimple size={14} />
+                        <span>Import theme</span>
+                      </Button>
+                      <Button onclick={() => void copyThemeTemplate()}>
+                        {#if templateCopied}
+                          <Check size={14} />
+                          <span>Copied template</span>
+                        {:else}
+                          <Copy size={14} />
+                          <span>Template</span>
+                        {/if}
+                      </Button>
+                      <button
+                        type="button"
+                        class="rn-icon-btn"
+                        title="Reload themes"
+                        aria-label="Reload themes"
+                        onclick={() => void onReloadThemesAndSnippets?.()}
+                      >
+                        <ArrowsClockwise size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {#if themeError}
+                    <div class="rn-collab-alert is-error" style="margin-bottom: 0;">{themeError}</div>
+                  {/if}
+                  {#if themeStatus}
+                    <div class="rn-collab-alert is-ok" style="margin-bottom: 0;">{themeStatus}</div>
+                  {/if}
+
+                  <div class="rn-theme-list">
+                    <div class="rn-theme-card" class:is-active={!settings.activeTheme}>
+                      <div class="rn-theme-card-top">
+                        <span class="rn-theme-card-title">RiddleNote Default</span>
+                        {#if !settings.activeTheme}
+                          <span class="rn-theme-badge is-active">Active</span>
+                        {:else}
+                          <span class="rn-theme-badge">Built-in</span>
+                        {/if}
+                      </div>
+                      <div class="rn-theme-meta">
+                        Neutral whites, grays, and blacks with semantic element colors.
+                      </div>
+                      <div class="rn-theme-card-actions">
+                        <span class="rn-note-path">Light &amp; Dark</span>
+                        {#if settings.activeTheme}
+                          <Button
+                            class="rn-btn-neutral"
+                            data-rn-variant="neutral"
+                            onclick={() => patchSettings({ activeTheme: "" })}
+                          >
+                            Apply
+                          </Button>
+                        {/if}
+                      </div>
+                    </div>
+
+                    {#each vaultThemes as theme (theme.relPath)}
+                      {@const isActive =
+                        theme.valid &&
+                        (settings.activeTheme === theme.fileName ||
+                          settings.activeTheme === theme.meta.id)}
+                      <div
+                        class="rn-theme-card"
+                        class:is-active={isActive}
+                        class:is-invalid={!theme.valid}
+                      >
+                        <div class="rn-theme-card-top">
+                          <span class="rn-theme-card-title" title={theme.meta.name}>
+                            {theme.meta.name}
+                          </span>
+                          {#if isActive}
+                            <span class="rn-theme-badge is-active">Active</span>
+                          {:else if theme.meta.version}
+                            <span class="rn-theme-badge">v{theme.meta.version}</span>
+                          {/if}
+                        </div>
+                        {#if theme.valid}
+                          <div class="rn-theme-meta">
+                            {#if theme.meta.description}
+                              {theme.meta.description}
+                            {:else}
+                              {theme.fileName}
+                            {/if}
+                          </div>
+                        {:else}
+                          <div class="rn-theme-meta" style="color: var(--rn-red);">
+                            {theme.error}
+                          </div>
+                        {/if}
+                        <div class="rn-theme-card-actions">
+                          <span class="rn-note-path">
+                            {theme.meta.author ? `${theme.meta.author} • ` : ""}{theme.meta.mode === "light" ? "Light" : theme.meta.mode === "dark" ? "Dark" : "Light & Dark"}
+                          </span>
+                          <div class="rn-row" style="gap: 0.25rem;">
+                            {#if theme.valid && !isActive}
+                              <Button
+                                class="rn-btn-neutral"
+                                data-rn-variant="neutral"
+                                onclick={() => patchSettings({ activeTheme: theme.fileName })}
+                              >
+                                Apply
+                              </Button>
+                            {/if}
+                            <button
+                              type="button"
+                              class="rn-icon-btn"
+                              title={`Delete ${theme.fileName}`}
+                              aria-label={`Delete ${theme.fileName}`}
+                              onclick={() => void removeVaultTheme(theme)}
+                            >
+                              <Trash size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              </div>            </div>
+          {:else if activePage === "snippets"}
+            <div class="rn-settings-group">
+              <div class="rn-setting-row rn-setting-col">
+                <div
+                  class="rn-theme-dropzone"
+                  class:is-dragover={snippetDragOver}
+                  role="region"
+                  aria-label="Custom CSS snippets (.riddlenote/snippets/)"
+                  ondragover={(e) => {
+                    e.preventDefault();
+                    snippetDragOver = true;
+                  }}
+                  ondragleave={() => (snippetDragOver = false)}
+                  ondrop={(e) => {
+                    e.preventDefault();
+                    snippetDragOver = false;
+                    void handleSnippetFilesSelected(e.dataTransfer?.files ?? null);
+                  }}
+                >
+                  <div class="rn-theme-dropzone-head">
+                    <div style="min-width: 0; flex: 1 1 200px;">
+                      <div class="rn-setting-title">Custom CSS snippets (.riddlenote/snippets/)</div>
+                      <div class="rn-setting-desc">
+                        Add or drop .css snippet files to toggle individual overrides above themes and plugins (@layer rn-user).
+                      </div>
+                    </div>
+                    <div class="rn-row" style="flex-wrap: wrap; gap: 0.35rem;">
+                      <input
+                        bind:this={snippetFileInputEl}
+                        type="file"
+                        multiple
+                        accept=".css"
+                        hidden
+                        onchange={(e) =>
+                          void handleSnippetFilesSelected((e.currentTarget as HTMLInputElement).files)
+                        }
+                      />
+                      <Button
+                        class="rn-btn-neutral"
+                        data-rn-variant="neutral"
+                        onclick={() => snippetFileInputEl?.click()}
+                      >
+                        <UploadSimple size={14} />
+                        <span>Add CSS file</span>
+                      </Button>
+                      <Button
+                        onclick={() =>
+                          (editingSnippet = {
+                            fileName: `snippet-${vaultSnippets.length + 1}.css`,
+                            css: "/* Custom CSS snippet */\n",
+                            isNew: true,
+                          })
+                        }
+                      >
+                        <Plus size={14} />
+                        <span>New snippet</span>
+                      </Button>
+                      <button
+                        type="button"
+                        class="rn-icon-btn"
+                        title="Reload snippets"
+                        aria-label="Reload snippets"
+                        onclick={() => void onReloadThemesAndSnippets?.()}
+                      >
+                        <ArrowsClockwise size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {#if snippetError}
+                    <div class="rn-collab-alert is-error" style="margin-bottom: 0;">{snippetError}</div>
+                  {/if}
+                  {#if snippetStatus}
+                    <div class="rn-collab-alert is-ok" style="margin-bottom: 0;">{snippetStatus}</div>
+                  {/if}
+
+                  {#if editingSnippet}
+                    <div class="rn-theme-card" style="gap: 0.5rem;">
+                      <div class="rn-row-between" style="flex-wrap: wrap; gap: 0.4rem;">
+                        <Input
+                          class="rn-setting-control"
+                          value={editingSnippet.fileName}
+                          readonly={!editingSnippet.isNew}
+                          aria-label="Snippet filename"
+                          onchange={(e) => {
+                            if (editingSnippet) {
+                              editingSnippet = {
+                                ...editingSnippet,
+                                fileName: (e.currentTarget as HTMLInputElement).value,
+                              };
+                            }
+                          }}
+                        />
+                        <div class="rn-row" style="gap: 0.35rem;">
+                          <Button
+                            class="rn-btn-cancel"
+                            data-rn-variant="cancel"
+                            onclick={() => (editingSnippet = null)}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            class="rn-btn-done"
+                            data-rn-variant="neutral"
+                            onclick={() => void saveEditedSnippet()}
+                          >
+                            Save
+                          </Button>
+                        </div>
+                      </div>
+                      <textarea
+                        class="rn-settings-css-box"
+                        rows="5"
+                        aria-label="Snippet CSS editor"
+                        bind:value={editingSnippet.css}
+                      ></textarea>
+                    </div>
+                  {/if}
+
+                  {#if vaultSnippets.length > 0}
+                    <div class="rn-snippet-list">
+                      {#each vaultSnippets as snippet (snippet.relPath)}
+                        {@const enabled = (settings.enabledSnippets ?? []).includes(snippet.fileName)}
+                        <div class="rn-snippet-row">
+                          <div class="rn-snippet-info">
+                            <span class="rn-snippet-name">{snippet.name}</span>
+                            <span class="rn-snippet-file">
+                              {snippet.fileName} • {formatFontBytes(snippet.size)}
+                              {snippet.description ? ` — ${snippet.description}` : ""}
+                            </span>
+                          </div>
+                          <div class="rn-snippet-actions">
+                            <button
+                              type="button"
+                              class="rn-icon-btn"
+                              title={`Edit ${snippet.fileName}`}
+                              aria-label={`Edit ${snippet.fileName}`}
+                              onclick={() =>
+                                (editingSnippet = {
+                                  fileName: snippet.fileName,
+                                  css: snippet.css,
+                                  isNew: false,
+                                })
+                              }
+                            >
+                              <PencilSimple size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              class="rn-icon-btn"
+                              title={`Delete ${snippet.fileName}`}
+                              aria-label={`Delete ${snippet.fileName}`}
+                              onclick={() => void removeVaultSnippet(snippet)}
+                            >
+                              <Trash size={13} />
+                            </button>
+                            <Switch
+                              aria-label={`Toggle ${snippet.fileName}`}
+                              checked={enabled}
+                              onCheckedChange={(checked) =>
+                                toggleSnippetEnabled(snippet.fileName, checked)
+                              }
+                            >
+                              <SwitchThumb />
+                            </Switch>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {:else if !editingSnippet}
+                    <span class="rn-note-path">No CSS snippets in .riddlenote/snippets/ yet.</span>
+                  {/if}
+                </div>
+              </div>
 
               <div class="rn-setting-row rn-setting-col">
                 <div>
-                  <div class="rn-setting-title">Custom CSS snippet (@layer rn-user)</div>
+                  <div class="rn-setting-title">Inline CSS (@layer rn-user)</div>
                   <div class="rn-setting-desc">
-                    Applied above base, plugin, and theme layers. Syncs with your vault.
+                    Quick inline overrides applied after themes and snippet files. Syncs with your vault.
                   </div>
                 </div>
                 <textarea
                   class="rn-settings-css-box"
                   rows="4"
-                  placeholder="/* e.g. .cm-rn-h1 &#123; color: var(--rn-accent); &#125; */"
+                  placeholder="/* e.g. .cm-rn-h1 &#123; color: var(--rn-blue); &#125; */"
                   value={settings.customCss}
                   onchange={(e) =>
                     patchSettings({
@@ -598,11 +1348,168 @@
                     })
                   }
                 ></textarea>
+              </div>            </div>
+          {:else}
+            <div class="rn-settings-group">
+              <div data-setting-id="color-scheme" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Base color scheme</div>
+                  <div class="rn-setting-desc">
+                    Choose RiddleNote's default light or dark palette.
+                  </div>
+                </div>
+                <SegmentedControl
+                  aria-label="Color scheme"
+                  value={settings.colorScheme}
+                  onValueChange={(val) => {
+                    if (val === "system" || val === "light" || val === "dark") {
+                      patchSettings({ colorScheme: val });
+                    }
+                  }}
+                >
+                  <SegmentedControlIndicator />
+                  <SegmentedControlItem value="system">System</SegmentedControlItem>
+                  <SegmentedControlItem value="light">Light</SegmentedControlItem>
+                  <SegmentedControlItem value="dark">Dark</SegmentedControlItem>
+                </SegmentedControl>
               </div>
+
+              <div data-setting-id="accent-color" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Accent color override</div>
+                  <div class="rn-setting-desc">
+                    Optional primary accent override (used rarely for primary CTAs and focus rings).
+                  </div>
+                </div>
+                <div class="rn-row rn-accent-control">
+                  <ColorPicker
+                    class="rn-accent-color-picker"
+                    aria-label="Accent color"
+                    space="hsv"
+                    format="hex"
+                    bind:value={accentPickerValue}
+                    onValueCommit={(value) => patchSettings({ accentColor: value })}
+                  >
+                    <Popover>
+                      <PopoverTrigger aria-label="Open accent color picker" class="rn-accent-swatch-trigger">
+                        <ColorPickerSwatch />
+                      </PopoverTrigger>
+                      <PopoverContent class="rn-accent-picker-popover">
+                        <ColorPickerArea class="rn-accent-picker-area">
+                          <ColorPickerAreaThumb class="rn-accent-picker-thumb" />
+                        </ColorPickerArea>
+                        <ColorPickerSlider channel="hue" class="rn-accent-picker-slider">
+                          <ColorPickerSliderThumb class="rn-accent-picker-thumb" />
+                        </ColorPickerSlider>
+                        <ColorPickerInput aria-label="Accent color hex" class="rn-accent-picker-input" />
+                      </PopoverContent>
+                    </Popover>
+                  </ColorPicker>
+                  {#if settings.accentColor}
+                    <code class="rn-mono">{settings.accentColor}</code>
+                    <Button
+                      class="rn-btn-cancel"
+                      data-rn-variant="cancel"
+                      onclick={() => patchSettings({ accentColor: "" })}
+                    >
+                      Reset
+                    </Button>
+                  {:else}
+                    <span class="rn-note-path">Theme default</span>
+                  {/if}
+                </div>
+              </div>
+
+
+              <button
+                type="button"
+                class="rn-setting-row rn-setting-navrow"
+                data-setting-id="themes-nav"
+                onclick={() => (activePage = "themes")}
+              >
+                <span class="rn-setting-navrow-text">
+                  <span class="rn-setting-title">Themes</span>
+                  <span class="rn-setting-desc">Manage installed themes and browse community themes.</span>
+                </span>
+                <span class="rn-setting-navrow-value">
+                  <span class="rn-note-path">{currentThemeLabel()}</span>
+                  <CaretRight size={14} />
+                </span>
+              </button>
+              <button
+                type="button"
+                class="rn-setting-row rn-setting-navrow"
+                onclick={() => (activePage = "snippets")}
+              >
+                <span class="rn-setting-navrow-text">
+                  <span class="rn-setting-title">CSS snippets</span>
+                  <span class="rn-setting-desc">Manage your collection of CSS files for tweaking the app's appearance.</span>
+                </span>
+                <span class="rn-setting-navrow-value">
+                  <span class="rn-note-path">{(settings.enabledSnippets ?? []).length} enabled</span>
+                  <CaretRight size={14} />
+                </span>
+              </button>
             </div>
+
+            <div class="rn-settings-group-title">Font</div>
+            <div class="rn-settings-group">
+              {@render settingsNavRow("Interface font", "Set base font for all of RiddleNote.", fontSlotDisplay("ui"), "fonts-ui")}
+              {@render settingsNavRow("Text font", "Set font for editing and reading views.", fontSlotDisplay("text"), "fonts-text")}
+              {@render settingsNavRow("Monospace font", "Set font for places like code blocks and frontmatter.", fontSlotDisplay("mono"), "fonts-mono")}
+              <div data-setting-id="ui-font-size" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">
+                    Interface font size ({settings.uiFontSize}px)
+                  </div>
+                  <div class="rn-setting-desc">
+                    Scales the app chrome, menus and sidebars.
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min="12"
+                  max="20"
+                  step="1"
+                  aria-label="Interface font size"
+                  value={settings.uiFontSize}
+                  oninput={(e) =>
+                    patchSettings({
+                      uiFontSize: Number((e.currentTarget as HTMLInputElement).value),
+                    })
+                  }
+                />
+              </div>
+
+              <div data-setting-id="font-size" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Note font size ({settings.fontSize}px)</div>
+                  <div class="rn-setting-desc">
+                    Controls editing and reading view font size.
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min="12"
+                  max="22"
+                  step="1"
+                  aria-label="Note font size"
+                  value={settings.fontSize}
+                  oninput={(e) =>
+                    patchSettings({
+                      fontSize: Number((e.currentTarget as HTMLInputElement).value),
+                    })
+                  }
+                />
+              </div>
+
+              {@render settingsNavRow("Custom fonts", "Upload font files and CSS to load across devices.", `${vaultFonts.length} installed`, "fonts-manage")}
+            </div>
+          {/if}
+
           {:else if displaySection === "editor"}
             <div class="rn-settings-group">
-              <div class="rn-setting-row">
+              <div data-setting-id="default-view-mode" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Default view mode</div>
                   <div class="rn-setting-desc">
@@ -624,7 +1531,7 @@
                 </SegmentedControl>
               </div>
 
-              <div class="rn-setting-row">
+              <div data-setting-id="show-properties" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Show document properties</div>
                   <div class="rn-setting-desc">
@@ -642,7 +1549,7 @@
                 </Switch>
               </div>
 
-              <div class="rn-setting-row">
+              <div data-setting-id="tab-size" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Tab size</div>
                   <div class="rn-setting-desc">Spaces inserted on Tab key.</div>
@@ -664,7 +1571,7 @@
             </div>
           {:else if displaySection === "files"}
             <div class="rn-settings-group">
-              <div class="rn-setting-row">
+              <div data-setting-id="confirm-delete" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Confirm file deletion</div>
                   <div class="rn-setting-desc">
@@ -682,7 +1589,7 @@
                 </Switch>
               </div>
 
-              <div class="rn-setting-row">
+              <div data-setting-id="attachments-folder" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Attachments folder</div>
                   <div class="rn-setting-desc">
@@ -690,7 +1597,7 @@
                   </div>
                 </div>
                 <Input
-                  style="max-width: 220px;"
+                  class="rn-setting-control"
                   value={settings.attachmentsFolder}
                   onchange={(e) =>
                     patchSettings({
@@ -701,7 +1608,7 @@
                 />
               </div>
 
-              <div class="rn-setting-row">
+              <div data-setting-id="image-paste-location" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Pasted image location</div>
                   <div class="rn-setting-desc">
@@ -725,7 +1632,7 @@
             </div>
           {:else if displaySection === "layout"}
             <div class="rn-settings-group">
-              <div class="rn-setting-row rn-setting-col">
+              <div data-setting-id="layout-presets" class="rn-setting-row rn-setting-col">
                 <div>
                   <div class="rn-setting-title">Current layout</div>
                   <div class="rn-setting-desc">
@@ -741,7 +1648,8 @@
                     aria-label="Layout preset name"
                   />
                   <Button
-                    class="rn-button-accent"
+                    class="rn-btn-done"
+                    data-rn-variant="neutral"
                     onclick={() => {
                       if (!presetName.trim()) return;
                       onSaveLayoutPreset(presetName);
@@ -766,7 +1674,8 @@
                   <div class="rn-row">
                     <Button onclick={() => onApplyLayoutPreset(preset)}>Apply</Button>
                     <Button
-                      class="rn-ctx-danger"
+                      class="rn-btn-cancel"
+                      data-rn-variant="cancel"
                       onclick={() => onDeleteLayoutPreset(preset.name)}
                     >
                       Delete
@@ -777,7 +1686,7 @@
             </div>
           {:else if displaySection === "security"}
             <div class="rn-settings-group">
-              <div class="rn-setting-row">
+              <div data-setting-id="allow-js" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Enable JavaScript in notes</div>
                   <div class="rn-setting-desc">
@@ -795,6 +1704,37 @@
                 </Switch>
               </div>
             </div>
+          {:else if displaySection === "community-plugins"}
+            {#if activePage?.startsWith("plugin:")}
+              {@const reg = pluginRegistrations.find((r) => r.id === activePage!.slice("plugin:".length))}
+              <div class="rn-settings-group">
+                <div class="rn-setting-row rn-setting-col">
+                  {#if reg?.component}
+                    {@const PluginSettingsComponent = reg.component}
+                    <PluginSettingsComponent
+                      vaultPath={vaultPath}
+                      device={settingsDevice}
+                      pluginId={reg.id}
+                      storage={{
+                        load: () => loadPluginSettings(vaultPath, reg.id, settingsDevice),
+                        save: (partial: Record<string, unknown>) =>
+                          savePluginSettings(vaultPath, reg.id, settingsDevice, partial),
+                      }}
+                    />
+                  {:else if reg}
+                    <p class="rn-setting-desc">{reg.name} has no settings UI.</p>
+                  {:else}
+                    <p class="rn-setting-desc">Plugin not found.</p>
+                  {/if}
+                </div>
+              </div>
+            {:else}
+              <div class="rn-settings-group">
+                {#each pluginRegistrations as reg (reg.id)}
+                  {@render settingsNavRow(reg.name, reg.description ?? "Plugin settings", "", `plugin:${reg.id}`)}
+                {/each}
+              </div>
+            {/if}
           {:else}
             <div class="rn-settings-group">
               <div class="rn-setting-row rn-setting-col">
@@ -807,7 +1747,7 @@
                     {/if}
                   </div>
                   <div style="display: flex; flex-direction: column; gap: 0.5rem; min-width: 0;">
-                    <div class="rn-setting-title">Persistent Iroh Node ID</div>
+                    <div class="rn-setting-title" data-setting-id="node-id">Persistent Iroh Node ID</div>
                     <div class="rn-row" style="gap: 0.35rem; align-items: center;">
                       <code class="rn-mono" style="font-size: 0.74rem; word-break: break-all; flex: 1; min-width: 0;">
                         {collabStore.localNodeId || config.sync.localNodeId}
@@ -838,7 +1778,7 @@
                     </div>
                     <div class="rn-row">
                       <Input bind:value={deviceName} aria-label="Device name" />
-                      <Button class="rn-button-accent" onclick={saveSyncConfig}>
+                      <Button class="rn-btn-done" data-rn-variant="neutral" onclick={saveSyncConfig}>
                         Save
                       </Button>
                     </div>
@@ -849,7 +1789,7 @@
                     <span class="rn-note-path">Your Avatar</span>
                     <img
                       class="rn-avatar-preview"
-                      src={avatarDataUrl(avatarId, config.sync.localNodeId)}
+                      src={avatarDataUrl(avatarId, collabStore.localNodeId || config.sync.localNodeId)}
                       alt="Selected avatar"
                     />
                   </div>
@@ -876,7 +1816,7 @@
               </div>
 
               <div class="rn-setting-row rn-setting-col">
-                <div class="rn-setting-title">Vault Sync</div>
+                <div class="rn-setting-title" data-setting-id="vault-sync">Vault Sync</div>
                 <div class="rn-share-embedded">
                   <SharePanel
                     {vaultPath}
@@ -897,7 +1837,7 @@
 
               {#if config.sync.pairedDevices.length > 0}
                 <div class="rn-setting-row rn-setting-col">
-                  <div class="rn-setting-title">
+                  <div class="rn-setting-title" data-setting-id="paired-devices">
                     Paired devices ({config.sync.pairedDevices.length})
                   </div>
                   {#each config.sync.pairedDevices as dev (dev.id)}

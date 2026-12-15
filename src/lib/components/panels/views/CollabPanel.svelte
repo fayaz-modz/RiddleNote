@@ -104,7 +104,8 @@
             <Check size={13} />
           </Button>
           <Button
-            class="rn-ctx-danger"
+            class="rn-btn-cancel"
+            data-rn-variant="cancel"
             onclick={() => void respondCollabJoin(ctx.vaultPath, request.id, false)}
           >
             <X size={13} />

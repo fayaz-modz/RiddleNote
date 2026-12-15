@@ -82,7 +82,8 @@
     <div class="rn-side-empty">
       <p>This file is private (not shared).</p>
       <Button
-        class="rn-button-accent"
+        class="rn-btn-neutral"
+        data-rn-variant="neutral"
         onclick={() =>
           openShareDialog({ scope: "file", targetPath: activePath })}
       >

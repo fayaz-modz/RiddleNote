@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { AppConfig, MovedEntry, VaultEntry, VaultFontEntry } from "$lib/types";
+import type {
+  AppConfig,
+  MovedEntry,
+  VaultCssEntry,
+  VaultEntry,
+  VaultFontEntry,
+} from "$lib/types";
 
 export async function getAppConfig(): Promise<AppConfig> {
   return invoke<AppConfig>("get_app_config");
@@ -22,10 +28,15 @@ export async function pickDirectory(title = "Select Vault Folder"): Promise<stri
   return typeof selected === "string" ? selected : null;
 }
 
-export async function createVault(name: string, parentDir?: string | null): Promise<AppConfig> {
+export async function createVault(
+  name: string,
+  parentDir?: string | null,
+  seedDefaults = true
+): Promise<AppConfig> {
   return invoke<AppConfig>("create_vault", {
     name,
     parentDir: parentDir || null,
+    seedDefaults,
   });
 }
 
@@ -37,8 +48,11 @@ export async function closeVault(): Promise<AppConfig> {
   return invoke<AppConfig>("close_vault");
 }
 
-export async function forgetVault(path: string): Promise<AppConfig> {
-  return invoke<AppConfig>("forget_vault", { path });
+export async function forgetVault(
+  path: string,
+  deleteFiles = false
+): Promise<AppConfig> {
+  return invoke<AppConfig>("forget_vault", { path, deleteFiles });
 }
 
 export async function configureSyncOnboarding(params: {
@@ -61,6 +75,14 @@ export async function listVaultTree(vaultPath: string): Promise<VaultEntry[]> {
 
 export async function listVaultFonts(vaultPath: string): Promise<VaultFontEntry[]> {
   return invoke<VaultFontEntry[]>("list_vault_fonts", { vaultPath });
+}
+
+export async function listVaultThemes(vaultPath: string): Promise<VaultCssEntry[]> {
+  return invoke<VaultCssEntry[]>("list_vault_themes", { vaultPath });
+}
+
+export async function listVaultSnippets(vaultPath: string): Promise<VaultCssEntry[]> {
+  return invoke<VaultCssEntry[]>("list_vault_snippets", { vaultPath });
 }
 
 export async function readVaultFile(vaultPath: string, relPath: string): Promise<string> {
@@ -114,12 +136,131 @@ export async function renameVaultEntry(
   return invoke<void>("rename_vault_entry", { vaultPath, oldRel, newRel });
 }
 
+/* PDF commands (hayro rendering/search, lopdf annotations — see pdf.rs). */
+
+export interface PdfInfo {
+  pageCount: number;
+  title: string | null;
+}
+
+export interface PdfPageImage {
+  widthPts: number;
+  heightPts: number;
+  pngBase64: string;
+}
+
+export interface PdfTextMatch {
+  page: number;
+  text: string;
+  rects: [number, number, number, number][];
+}
+
+export interface PdfAnnotation {
+  id: string;
+  page: number;
+  rects: [number, number, number, number][];
+  color: [number, number, number];
+  contents: string | null;
+}
+
+export async function pdfInfo(vaultPath: string, relPath: string): Promise<PdfInfo> {
+  return invoke<PdfInfo>("pdf_info", { vaultPath, relPath });
+}
+
+export async function pdfRenderPage(
+  vaultPath: string,
+  relPath: string,
+  page: number,
+  scale: number
+): Promise<PdfPageImage> {
+  return invoke<PdfPageImage>("pdf_render_page", { vaultPath, relPath, page, scale });
+}
+
+export async function pdfSearch(
+  vaultPath: string,
+  relPath: string,
+  query: string
+): Promise<PdfTextMatch[]> {
+  return invoke<PdfTextMatch[]>("pdf_search", { vaultPath, relPath, query });
+}
+
+export async function pdfListAnnotations(
+  vaultPath: string,
+  relPath: string
+): Promise<PdfAnnotation[]> {
+  return invoke<PdfAnnotation[]>("pdf_list_annotations", { vaultPath, relPath });
+}
+
+export async function pdfAddHighlight(
+  vaultPath: string,
+  relPath: string,
+  page: number,
+  rects: [number, number, number, number][],
+  color: [number, number, number]
+): Promise<PdfAnnotation> {
+  return invoke<PdfAnnotation>("pdf_add_highlight", { vaultPath, relPath, page, rects, color });
+}
+
+export async function pdfDeleteAnnotation(
+  vaultPath: string,
+  relPath: string,
+  annotationId: string
+): Promise<void> {
+  return invoke<void>("pdf_delete_annotation", { vaultPath, relPath, annotationId });
+}
+
+/** Open the native file picker for importing files into the vault. */
+export async function pickImportPaths(): Promise<string[]> {
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title: "Import files into vault",
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+/** Write one picked file's bytes into a vault folder (mobile picker path).
+ *  Returns the new vault-relative path. */
+export async function importFileBytes(
+  vaultPath: string,
+  destDir: string,
+  name: string,
+  bytes: ArrayBuffer
+): Promise<string> {
+  return invoke<string>("import_file_bytes", {
+    vaultPath,
+    destDir,
+    name,
+    bytes: Array.from(new Uint8Array(bytes)),
+  });
+}
+
+/** Copy externally dropped files/folders into a vault folder. Returns new vault-relative paths. */
+export async function copyExternalFilesToVault(
+  vaultPath: string,
+  sources: string[],
+  destDir: string
+): Promise<string[]> {
+  return invoke<string[]>("copy_external_files", { vaultPath, sources, destDir });
+}
+
 export async function moveVaultEntries(
   vaultPath: string,
   sources: string[],
   destDir: string
 ): Promise<MovedEntry[]> {
   return invoke<MovedEntry[]>("move_vault_entries", { vaultPath, sources, destDir });
+}
+
+/** Sync Android status/navigation bar icon appearance with the resolved
+ *  color scheme (no-op on desktop). Fire-and-forget from theme applies. */
+export async function setStatusBarAppearance(dark: boolean): Promise<void> {
+  try {
+    await invoke("set_status_bar_appearance", { dark });
+  } catch {
+    // Android-only command; ignore elsewhere / if plugin unavailable.
+  }
 }
 
 export async function readVaultSettings(vaultPath: string) {

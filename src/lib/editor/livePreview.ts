@@ -8,43 +8,70 @@ import {
 import {
   Decoration,
   EditorView,
+  ViewPlugin,
   WidgetType,
   keymap,
   type DecorationSet,
 } from "@codemirror/view";
 import katex from "katex";
-import { readVaultBinaryDataUrl, readVaultFile } from "$lib/api/vault";
 import {
+  attachCodeCopyButtons,
   buildSandboxedHtmlSrcdoc,
+  createCodeCopyButton,
   findInlineHtmlSpans,
   installIframeHeightListener,
   nextIframeId,
   registerIframeContext,
   resolveDomVaultAssets,
   resolveHtmlStringAssets,
-  resolveVaultRelPath,
   sanitizeHtmlForNoJs,
   scanHtmlBlock,
 } from "$lib/markdown/htmlUtils";
 import {
+  CALLOUT_FOLD_SVG,
+  calloutIconSvg,
+  defaultCalloutTitle,
+  resolveCalloutSpec,
+} from "$lib/markdown/calloutTypes";
+import { classifyEmbed, embedPathKey, hydrateEmbeds } from "$lib/markdown/embeds";
+import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
+import {
   findInlineMathMatches,
+  parseImageSizeAlias,
+  parseObsidianOpenUri,
   renderCustomComponentBlock,
+  renderInlineMarkdownToHtml,
   renderMarkdownToHtml,
 } from "$lib/markdown/renderer";
 import { getTaskStatus, type TaskStatus } from "$lib/markdown/taskStatus";
+import type { VaultEntry } from "$lib/types";
 import { focusTableFromOutside, TableWidget } from "./tableWidget";
+
+export interface PreviewFootnoteItem {
+  id: string;
+  num: number;
+  rawMarkdown: string;
+  refPos: number;
+}
 
 export interface LivePreviewCallbacks {
   getVaultPath: () => string;
   getRelPath?: () => string;
+  getVaultEntries?: () => VaultEntry[];
   isPreview: () => boolean;
   getAllowInlineJs?: () => boolean;
   onOpenWikilink: (target: string) => void;
   onToggleReadOnlyCheckbox: (bracketFrom: number, nextChar: string) => void;
   onPasteImage?: (file: File) => Promise<string | null>;
+  onJumpToFootnote?: (id: string) => void;
+  onFootnotesChange?: (footnotes: PreviewFootnoteItem[]) => void;
 }
 
 export const refreshPreviewEffect = StateEffect.define<null>();
+export const highlightFootnoteLineEffect = StateEffect.define<{
+  pos: number;
+  key: number;
+} | null>();
 
 /** Order shown in the right-click status picker. */
 const STATUS_PICKER_ORDER = [
@@ -394,6 +421,8 @@ class CalloutWidget extends WidgetType {
     readonly title: string,
     readonly body: string,
     readonly sourcePos: number,
+    readonly endPos: number,
+    readonly fold: string,
     readonly allowInlineJs: boolean,
     readonly vaultPath: string,
     readonly relPath: string,
@@ -408,6 +437,8 @@ class CalloutWidget extends WidgetType {
       other.title === this.title &&
       other.body === this.body &&
       other.sourcePos === this.sourcePos &&
+      other.endPos === this.endPos &&
+      other.fold === this.fold &&
       other.allowInlineJs === this.allowInlineJs &&
       other.vaultPath === this.vaultPath &&
       other.relPath === this.relPath
@@ -415,14 +446,20 @@ class CalloutWidget extends WidgetType {
   }
 
   toDOM(view: EditorView) {
+    const spec = resolveCalloutSpec(this.kind);
     const wrap = document.createElement("div");
     wrap.className = "cm-rn-block-wrap cm-rn-callout-wrap";
-    const card = document.createElement("div");
+    const isFoldable = this.fold === "+" || this.fold === "-";
+    const card = document.createElement(isFoldable ? "details" : "div");
     card.className = "rn-callout cm-rn-callout-widget";
-    card.setAttribute("data-rn-callout", this.kind);
-    const titleEl = document.createElement("div");
+    card.setAttribute("data-rn-callout", spec.canonical);
+    card.setAttribute("data-rn-callout-raw", this.kind);
+    if (isFoldable && this.fold === "+") {
+      (card as HTMLDetailsElement).open = true;
+    }
+    const titleEl = document.createElement(isFoldable ? "summary" : "div");
     titleEl.className = "rn-callout-title";
-    titleEl.textContent = this.title;
+    titleEl.innerHTML = `${calloutIconSvg(this.kind)}<span class="rn-callout-title-text">${renderInlineMarkdownToHtml(this.title)}</span>${isFoldable ? CALLOUT_FOLD_SVG : ""}`;
     const bodyEl = document.createElement("div");
     bodyEl.className = "rn-callout-body";
     if (this.body.trim()) {
@@ -435,8 +472,27 @@ class CalloutWidget extends WidgetType {
     }
     card.append(titleEl, bodyEl);
     wrap.appendChild(card);
+    let downX = 0;
+    let downY = 0;
     wrap.addEventListener("mousedown", (e) => {
+      downX = e.clientX;
+      downY = e.clientY;
       const target = e.target instanceof HTMLElement ? e.target : null;
+      if (isFoldable && e.button === 0 && target?.closest(".rn-callout-fold")) {
+        return;
+      }
+      if (e.button === 2) {
+        if (!view.state.readOnly) {
+          e.preventDefault();
+          e.stopPropagation();
+          view.dispatch({
+            selection: { anchor: this.endPos },
+            scrollIntoView: true,
+          });
+          view.focus();
+        }
+        return;
+      }
       const wikilink = target?.closest<HTMLElement>("[data-rn-wikilink]");
       if (wikilink) {
         e.preventDefault();
@@ -445,25 +501,39 @@ class CalloutWidget extends WidgetType {
         if (dest) this.onOpenWikilink(dest);
         return;
       }
-      if (target?.closest("a[href]")) {
-        e.stopPropagation();
-        return;
-      }
-      if (!view.state.readOnly) {
+      const vaultAnchor = target?.closest<HTMLAnchorElement>("a[data-rn-vault-href]");
+      if (vaultAnchor?.dataset.rnVaultHref) {
         e.preventDefault();
         e.stopPropagation();
-        view.dispatch({
-          selection: { anchor: this.sourcePos },
-          scrollIntoView: true,
-        });
-        view.focus();
+        this.onOpenWikilink(vaultAnchor.dataset.rnVaultHref);
+        return;
       }
+      if (target?.closest("a[href]")) {
+        e.stopPropagation();
+      }
+    });
+    wrap.addEventListener("click", (e) => {
+      if (view.state.readOnly) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest("[data-rn-wikilink], a[href], summary")) return;
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 4) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({
+        selection: { anchor: this.sourcePos },
+        scrollIntoView: true,
+      });
+      view.focus();
     });
     return wrap;
   }
 
-  ignoreEvent() {
-    return false;
+  ignoreEvent(event: Event) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("summary")) return true;
+    return event.type === "mousedown" || event.type === "mousemove" || event.type === "mouseup";
   }
 }
 
@@ -507,6 +577,308 @@ class CustomComponentWidget extends WidgetType {
   }
 }
 
+class MermaidWidget extends WidgetType {
+  constructor(
+    readonly code: string,
+    readonly sourcePos: number,
+    readonly onOpenWikilink: (target: string) => void
+  ) {
+    super();
+  }
+
+  eq(other: MermaidWidget) {
+    return other.code === this.code && other.sourcePos === this.sourcePos;
+  }
+
+  toDOM(view: EditorView) {
+    const wrap = document.createElement("div");
+    wrap.className = "cm-rn-block-wrap cm-rn-mermaid-wrap";
+    const box = document.createElement("div");
+    box.className = "rn-mermaid";
+    wrap.appendChild(box);
+    void renderMermaidInto(box, this.code, this.onOpenWikilink).then(() => {
+      view.requestMeasure();
+    });
+    wrap.addEventListener("mousedown", (e) => {
+      if (view.state.readOnly) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest(".node.internal-link")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({
+        selection: { anchor: this.sourcePos },
+        scrollIntoView: true,
+      });
+      view.focus();
+    });
+    return wrap;
+  }
+
+  ignoreEvent(event: Event) {
+    const target = event.target as HTMLElement | null;
+    return Boolean(target?.closest(".node.internal-link"));
+  }
+}
+
+let activeFnPopover: HTMLElement | null = null;
+let fnPopoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showEditorFootnotePopover(
+  anchor: HTMLElement,
+  mdText: string,
+  allowInlineJs = false
+) {
+  if (fnPopoverHideTimer) {
+    clearTimeout(fnPopoverHideTimer);
+    fnPopoverHideTimer = null;
+  }
+  activeFnPopover?.remove();
+  const pop = document.createElement("div");
+  pop.className = "rn-footnote-popover rn-prose";
+  pop.innerHTML = renderMarkdownToHtml(mdText, {
+    allowInlineJs,
+    _calloutDepth: 1,
+  }).html;
+  const rect = anchor.getBoundingClientRect();
+  pop.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - 360))}px`;
+  pop.style.top = `${rect.bottom + 6}px`;
+  pop.addEventListener("mouseenter", () => {
+    if (fnPopoverHideTimer) {
+      clearTimeout(fnPopoverHideTimer);
+      fnPopoverHideTimer = null;
+    }
+  });
+  pop.addEventListener("mouseleave", () => {
+    pop.remove();
+    if (activeFnPopover === pop) activeFnPopover = null;
+  });
+  document.body.appendChild(pop);
+  activeFnPopover = pop;
+}
+
+function scheduleHideEditorFootnotePopover() {
+  if (fnPopoverHideTimer) clearTimeout(fnPopoverHideTimer);
+  fnPopoverHideTimer = setTimeout(() => {
+    activeFnPopover?.remove();
+    activeFnPopover = null;
+    fnPopoverHideTimer = null;
+  }, 180);
+}
+
+/** Smoothly scroll a container so the target element sits centered vertically. */
+export function scrollElementToCenter(scroller: HTMLElement | null, el: HTMLElement) {
+  if (!scroller) {
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  const scrollerRect = scroller.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  const visibleH = scroller.clientHeight;
+  const offset =
+    elRect.height <= visibleH * 0.6
+      ? (visibleH - elRect.height) / 2
+      : visibleH * 0.25;
+  const targetTop = scroller.scrollTop + (elRect.top - scrollerRect.top) - offset;
+  scroller.scrollTo({
+    top: Math.max(0, targetTop),
+    behavior: "smooth",
+  });
+}
+
+/** Smoothly scroll the editor's scroll container so `pos` sits centered vertically. */
+export function scrollEditorPosToCenter(view: EditorView, pos: number) {
+  const clamped = Math.max(0, Math.min(pos, view.state.doc.length));
+  const scroller = view.dom.closest<HTMLElement>(".rn-editor-scroll-shell");
+  if (!scroller) {
+    view.dispatch({ effects: EditorView.scrollIntoView(clamped, { y: "center" }) });
+    return;
+  }
+  const coords = view.coordsAtPos(clamped);
+  const block = view.lineBlockAt(clamped);
+  const elemTop = coords ? coords.top : view.documentTop + block.top;
+  const elemHeight = coords ? Math.max(1, coords.bottom - coords.top) : block.height;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const visibleH = scroller.clientHeight;
+  const offset =
+    elemHeight <= visibleH * 0.6
+      ? (visibleH - elemHeight) / 2
+      : visibleH * 0.25;
+  const targetTop = scroller.scrollTop + (elemTop - scrollerRect.top) - offset;
+  scroller.scrollTo({
+    top: Math.max(0, targetTop),
+    behavior: "smooth",
+  });
+  if (!coords) {
+    setTimeout(() => {
+      const settled = view.coordsAtPos(clamped);
+      if (!settled) return;
+      const sr = scroller.getBoundingClientRect();
+      const ch = scroller.clientHeight;
+      const h = Math.max(1, settled.bottom - settled.top);
+      const desiredOffset = h <= ch * 0.6 ? (ch - h) / 2 : ch * 0.25;
+      const delta = settled.top - sr.top - desiredOffset;
+      if (Math.abs(delta) > 24) {
+        scroller.scrollTo({
+          top: Math.max(0, scroller.scrollTop + delta),
+          behavior: "smooth",
+        });
+      }
+    }, 450);
+  }
+}
+
+const editorHighlightState = new WeakMap<
+  EditorView,
+  { timer: ReturnType<typeof setTimeout>; seq: number }
+>();
+
+/** Highlight the line at `pos` with a CSS fade transition managed through CodeMirror state. */
+export function highlightEditorPos(view: EditorView, pos: number) {
+  const prev = editorHighlightState.get(view);
+  const seq = (prev?.seq ?? 0) + 1;
+  if (prev) {
+    clearTimeout(prev.timer);
+    view.dispatch({ effects: highlightFootnoteLineEffect.of(null) });
+  }
+  const clamped = Math.max(0, Math.min(pos, view.state.doc.length));
+  const apply = () => {
+    view.dispatch({ effects: highlightFootnoteLineEffect.of({ pos: clamped, key: seq }) });
+  };
+  if (prev) {
+    requestAnimationFrame(apply);
+  } else {
+    apply();
+  }
+  const timer = setTimeout(() => {
+    editorHighlightState.delete(view);
+    view.dispatch({ effects: highlightFootnoteLineEffect.of(null) });
+  }, 2300);
+  editorHighlightState.set(view, { timer, seq });
+}
+
+function jumpAndHighlightEditorPos(
+  view: EditorView,
+  pos: number,
+  opts?: { moveSelection?: boolean; focus?: boolean }
+) {
+  const clamped = Math.max(0, Math.min(pos, view.state.doc.length));
+  if (opts?.moveSelection) {
+    view.dispatch({ selection: { anchor: clamped } });
+  }
+  if (opts?.focus) {
+    view.focus();
+  }
+  scrollEditorPosToCenter(view, clamped);
+  highlightEditorPos(view, clamped);
+}
+
+class HiddenBlockWidget extends WidgetType {
+  get estimatedHeight() {
+    return 0;
+  }
+
+  eq() {
+    return true;
+  }
+
+  toDOM() {
+    const div = document.createElement("div");
+    div.className = "cm-rn-hidden-block";
+    div.setAttribute("aria-hidden", "true");
+    return div;
+  }
+}
+
+class FootnoteRefWidget extends WidgetType {
+  constructor(
+    readonly label: string,
+    readonly sourcePos: number,
+    readonly targetPos: number | null = null,
+    readonly defText = "",
+    readonly fnId = "",
+    readonly isFirstRef = false,
+    readonly isPreviewMode = false,
+    readonly allowJs = false,
+    readonly onJumpToFootnote?: (id: string) => void
+  ) {
+    super();
+  }
+
+  eq(other: FootnoteRefWidget) {
+    return (
+      other.label === this.label &&
+      other.sourcePos === this.sourcePos &&
+      other.targetPos === this.targetPos &&
+      other.defText === this.defText &&
+      other.fnId === this.fnId &&
+      other.isFirstRef === this.isFirstRef &&
+      other.isPreviewMode === this.isPreviewMode &&
+      other.allowJs === this.allowJs
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const sup = document.createElement("sup");
+    sup.className = "cm-rn-footnote-ref";
+    if (this.fnId) {
+      sup.dataset.rnFnId = this.fnId;
+      if (this.isFirstRef) sup.id = `rn-fnref-${this.fnId}`;
+    }
+    sup.textContent = `[${this.label}]`;
+    if (this.defText) {
+      sup.addEventListener("mouseenter", () =>
+        showEditorFootnotePopover(sup, this.defText, this.allowJs)
+      );
+      sup.addEventListener("mouseleave", scheduleHideEditorFootnotePopover);
+    }
+    sup.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    sup.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      activeFnPopover?.remove();
+      activeFnPopover = null;
+      if (this.isPreviewMode && this.fnId && this.onJumpToFootnote) {
+        this.onJumpToFootnote(this.fnId);
+        return;
+      }
+      const dest = this.targetPos ?? (view.state.readOnly ? null : this.sourcePos);
+      if (dest === null) return;
+      jumpAndHighlightEditorPos(view, dest, {
+        moveSelection: !view.state.readOnly,
+        focus: !view.state.readOnly,
+      });
+    });
+    return sup;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class CodeCopyWidget extends WidgetType {
+  constructor(readonly code: string) {
+    super();
+  }
+
+  eq(other: CodeCopyWidget) {
+    return other.code === this.code;
+  }
+
+  toDOM() {
+    const btn = createCodeCopyButton(() => this.code);
+    btn.classList.add("cm-rn-code-copy-btn");
+    return btn;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
 class HrWidget extends WidgetType {
   toDOM() {
     const wrap = document.createElement("div");
@@ -514,6 +886,55 @@ class HrWidget extends WidgetType {
     const hr = document.createElement("div");
     hr.className = "cm-rn-hr";
     wrap.appendChild(hr);
+    return wrap;
+  }
+}
+
+class ExternalImageWidget extends WidgetType {
+  constructor(
+    readonly src: string,
+    readonly alt: string,
+    readonly sourcePos: number
+  ) {
+    super();
+  }
+
+  eq(other: ExternalImageWidget) {
+    return (
+      other.src === this.src &&
+      other.alt === this.alt &&
+      other.sourcePos === this.sourcePos
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const wrap = document.createElement("div");
+    wrap.className = "cm-rn-block-wrap cm-rn-embed-wrap";
+    const img = document.createElement("img");
+    img.src = this.src;
+    const sizeInfo = parseImageSizeAlias(this.alt);
+    img.alt = sizeInfo.label;
+    if (sizeInfo.width) {
+      img.width = sizeInfo.width;
+      img.style.width = `${sizeInfo.width}px`;
+      if (!sizeInfo.height) img.style.height = "auto";
+    }
+    if (sizeInfo.height) {
+      img.height = sizeInfo.height;
+      img.style.height = `${sizeInfo.height}px`;
+    }
+    img.addEventListener("load", () => view.requestMeasure());
+    wrap.appendChild(img);
+    wrap.addEventListener("mousedown", (e) => {
+      if (view.state.readOnly) return;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({
+        selection: { anchor: this.sourcePos },
+        scrollIntoView: true,
+      });
+      view.focus();
+    });
     return wrap;
   }
 }
@@ -685,7 +1106,9 @@ class EmbedWidget extends WidgetType {
     readonly vaultPath: string,
     readonly sourcePos: number,
     readonly allowJs: boolean,
-    readonly relPath = ""
+    readonly relPath = "",
+    readonly alias = "",
+    readonly vaultFiles: string[] = []
   ) {
     super();
   }
@@ -696,7 +1119,8 @@ class EmbedWidget extends WidgetType {
       other.vaultPath === this.vaultPath &&
       other.sourcePos === this.sourcePos &&
       other.allowJs === this.allowJs &&
-      other.relPath === this.relPath
+      other.relPath === this.relPath &&
+      other.alias === this.alias
     );
   }
 
@@ -704,7 +1128,7 @@ class EmbedWidget extends WidgetType {
     const wrap = document.createElement("div");
     wrap.className = "cm-rn-block-wrap cm-rn-embed-wrap";
     const widget = document.createElement("div");
-    widget.className = "rn-embed cm-rn-embed-widget";
+    widget.className = `rn-embed rn-embed-${classifyEmbed(this.src)} cm-rn-embed-widget`;
 
     const body = document.createElement("div");
     body.className = "rn-embed-body";
@@ -725,83 +1149,22 @@ class EmbedWidget extends WidgetType {
       view.focus();
     });
 
-    const ext = this.src.split(".").pop()?.toLowerCase() ?? "";
-    const vp = this.vaultPath;
-    const src = this.src;
-
-    (async () => {
-      try {
-        if (ext === "html" || ext === "htm") {
-          const resolvedSrc = resolveVaultRelPath(this.relPath, src) ?? src;
-          const rawHtml = await readVaultFile(vp, resolvedSrc);
-          const frameId = nextIframeId("rn-cm-embed");
-          registerIframeContext(frameId, vp, resolvedSrc);
-          const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(
-            rawHtml,
-            this.allowJs,
-            frameId
-          );
-          const finalDoc = this.allowJs
-            ? srcdoc
-            : await resolveHtmlStringAssets(srcdoc, vp, resolvedSrc);
-          const iframe = document.createElement("iframe");
-          iframe.setAttribute("sandbox", this.allowJs ? "allow-scripts" : "");
-          iframe.setAttribute("data-rn-iframe-id", frameId);
-          iframe.setAttribute("title", src);
-          iframe.srcdoc = finalDoc;
-          iframe.addEventListener("load", () => view.requestMeasure());
-          if (hadBlockedJs) {
-            const notice = document.createElement("div");
-            notice.className = "rn-js-blocked";
-            notice.textContent = "JavaScript is disabled (enable in Settings → Security)";
-            body.replaceChildren(notice, iframe);
-          } else {
-            body.replaceChildren(iframe);
-          }
-        } else if (ext === "svg") {
-          const rawSvg = await readVaultFile(vp, src);
-          body.innerHTML = rawSvg;
-        } else if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const img = document.createElement("img");
-          img.src = dataUrl;
-          img.alt = src;
-          img.addEventListener("load", () => view.requestMeasure());
-          body.replaceChildren(img);
-        } else if (["mp4", "webm", "mov"].includes(ext)) {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const video = document.createElement("video");
-          video.src = dataUrl;
-          video.controls = true;
-          video.addEventListener("loadedmetadata", () => view.requestMeasure());
-          body.replaceChildren(video);
-        } else if (["mp3", "wav", "ogg", "m4a"].includes(ext)) {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const audio = document.createElement("audio");
-          audio.src = dataUrl;
-          audio.controls = true;
-          body.replaceChildren(audio);
-        } else if (ext === "pdf") {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const frame = document.createElement("iframe");
-          frame.src = dataUrl;
-          frame.title = src;
-          body.replaceChildren(frame);
-        } else {
-          const notePath = src.endsWith(".md") ? src : `${src}.md`;
-          const rawMd = await readVaultFile(vp, notePath);
-          const sub = renderMarkdownToHtml(rawMd);
-          const div = document.createElement("div");
-          div.style.padding = "0.75rem 1rem";
-          div.innerHTML = sub.html;
-          body.replaceChildren(div);
-        }
-      } catch (err) {
-        body.textContent = `Could not load "${src}": ${String(err)}`;
-      } finally {
-        view.requestMeasure();
-      }
-    })();
+    // Delegate loading (all kinds, plus embeds nested inside embedded
+    // notes) to the shared recursive hydrator used by the reading preview.
+    // The widget element doubles as the renderer's embed placeholder.
+    widget.dataset.rnEmbed = classifyEmbed(this.src);
+    widget.dataset.rnSrc = this.src;
+    const sizeInfo = parseImageSizeAlias(this.alias);
+    if (sizeInfo.width) widget.dataset.rnWidth = String(sizeInfo.width);
+    if (sizeInfo.height) widget.dataset.rnHeight = String(sizeInfo.height);
+    void hydrateEmbeds(widget, {
+      vaultPath: this.vaultPath,
+      relPath: this.relPath,
+      vaultFiles: this.vaultFiles,
+      allowJs: this.allowJs,
+      ancestors: this.relPath ? [embedPathKey(this.relPath)] : [],
+      onMeasure: () => view.requestMeasure(),
+    });
 
     return wrap;
   }
@@ -922,6 +1285,7 @@ class BlockHtmlWidget extends WidgetType {
       resolveDomVaultAssets(box, this.vaultPath, this.relPath, () =>
         view.requestMeasure()
       );
+      attachCodeCopyButtons(box);
       wrap.appendChild(box);
     }
 
@@ -1014,6 +1378,7 @@ interface BlockRange {
 interface LivePreviewState {
   decorations: DecorationSet;
   collapsedBlocks: BlockRange[];
+  footnotes: PreviewFootnoteItem[];
 }
 
 function buildDecorations(
@@ -1028,6 +1393,9 @@ function buildDecorations(
   const allowJs = callbacks.getAllowInlineJs?.() ?? false;
   const vaultPath = callbacks.getVaultPath();
   const relPath = callbacks.getRelPath?.() ?? "";
+  const vaultFiles = (callbacks.getVaultEntries?.() ?? [])
+    .filter((e) => !e.isDir)
+    .map((e) => e.relPath);
   let docLinesCache: string[] | null = null;
   const getDocLines = () => {
     if (!docLinesCache) docLinesCache = doc.toString().split("\n");
@@ -1072,8 +1440,182 @@ function buildDecorations(
     }
   };
 
+  const calloutEditingLineNos = new Map<number, string>();
+  let activeCalloutEndLine = 0;
+  let activeCalloutKind = "";
+  let activeBlockquoteEndLine = 0;
+  let footnoteDefEndLine = 0;
+  let inlineFootnoteCount = 0;
+
+  const fnDefs = new Map<
+    string,
+    { startLine: number; endLine: number; pos: number; text: string }
+  >();
+  const rawDefBlocks: Array<{ startLine: number; endLine: number }> = [];
+  const fnLineSet = new Set<number>();
+  const fenceLineSet = new Set<number>();
+
+  {
+    let fenceChar = "";
+    let fenceLen = 0;
+    for (let i = 1; i <= doc.lines; i++) {
+      const l = doc.line(i);
+      const fenceM = l.text.match(/^\s*(`{3,}|~{3,})(.*)$/);
+      if (fenceM) {
+        const ch = fenceM[1][0];
+        const len = fenceM[1].length;
+        if (!fenceChar) {
+          fenceChar = ch;
+          fenceLen = len;
+          fenceLineSet.add(i);
+          continue;
+        }
+        if (ch === fenceChar && len >= fenceLen && fenceM[2].trim() === "") {
+          fenceLineSet.add(i);
+          fenceChar = "";
+          fenceLen = 0;
+          continue;
+        }
+      }
+      if (fenceChar) {
+        fenceLineSet.add(i);
+        continue;
+      }
+
+      const defM = l.text.match(/^ {0,3}\[\^([a-zA-Z0-9_-]+)\]:[ \t]*(.*)$/);
+      if (defM) {
+        const buf = [defM[2]];
+        let j = i;
+        while (j + 1 <= doc.lines) {
+          const nxt = doc.line(j + 1).text;
+          if (/^(?: {4}|\t)/.test(nxt)) {
+            buf.push(nxt.replace(/^(?: {4}|\t)/, ""));
+            j++;
+          } else if (nxt.trim() === "") {
+            let k = j + 2;
+            while (k <= doc.lines && doc.line(k).text.trim() === "") k++;
+            if (k <= doc.lines && /^(?: {4}|\t)/.test(doc.line(k).text)) {
+              buf.push("");
+              j++;
+            } else {
+              break;
+            }
+          } else {
+            break;
+          }
+        }
+        fnDefs.set(defM[1], {
+          startLine: i,
+          endLine: j,
+          pos: l.from,
+          text: buf.join("\n").trim(),
+        });
+        rawDefBlocks.push({ startLine: i, endLine: j });
+        for (let k = i; k <= j; k++) fnLineSet.add(k);
+        i = j;
+      }
+    }
+  }
+
+  const footnotes: PreviewFootnoteItem[] = [];
+  const fnItemById = new Map<string, PreviewFootnoteItem>();
+  const inlineFnByPos = new Map<number, PreviewFootnoteItem>();
+  {
+    let scanInlineCount = 0;
+    const scanRe =
+      /(`[^`\n]*`)|\[\^([a-zA-Z0-9_-]+)\](?!:)|\^\[((?:[^\[\]\n`]|`[^`\n]*`|\[[^\]\n]*\])+)\]/g;
+    for (let i = 1; i <= doc.lines; i++) {
+      if (fenceLineSet.has(i) || fnLineSet.has(i)) continue;
+      const l = doc.line(i);
+      scanRe.lastIndex = 0;
+      let rm: RegExpExecArray | null;
+      while ((rm = scanRe.exec(l.text)) !== null) {
+        if (rm[1] !== undefined) continue;
+        const start = l.from + rm.index;
+        if (rm[2]) {
+          const refId = rm[2];
+          if (fnDefs.has(refId) && !fnItemById.has(refId)) {
+            const item: PreviewFootnoteItem = {
+              id: refId,
+              num: footnotes.length + 1,
+              rawMarkdown: fnDefs.get(refId)!.text,
+              refPos: start,
+            };
+            footnotes.push(item);
+            fnItemById.set(refId, item);
+          }
+        } else if (rm[3] !== undefined) {
+          const id = `inline-${++scanInlineCount}`;
+          const item: PreviewFootnoteItem = {
+            id,
+            num: footnotes.length + 1,
+            rawMarkdown: rm[3].trim(),
+            refPos: start,
+          };
+          footnotes.push(item);
+          inlineFnByPos.set(start, item);
+        }
+      }
+    }
+  }
+
+  const strippedByStartLine = new Map<number, number>();
+  if (preview && rawDefBlocks.length > 0) {
+    const isBlank = (ln: number) => doc.line(ln).text.trim() === "";
+    const strippedRanges: Array<{ fromLine: number; toLine: number }> = [];
+    for (const blk of rawDefBlocks) {
+      let fromLine = blk.startLine;
+      let toLine = blk.endLine;
+      const prev = strippedRanges[strippedRanges.length - 1];
+      const prevIsBlankOrStripped =
+        fromLine === 1 ||
+        isBlank(fromLine - 1) ||
+        (prev !== undefined && fromLine - 1 <= prev.toLine);
+      if (prevIsBlankOrStripped && toLine < doc.lines && isBlank(toLine + 1)) {
+        toLine++;
+      }
+      if (toLine < doc.lines) {
+        let k = toLine + 1;
+        while (k <= doc.lines && isBlank(k)) k++;
+        if (k > doc.lines) toLine = doc.lines;
+      }
+      if (prev && fromLine <= prev.toLine + 1) {
+        prev.toLine = Math.max(prev.toLine, toLine);
+      } else {
+        strippedRanges.push({ fromLine, toLine });
+      }
+    }
+    const last = strippedRanges[strippedRanges.length - 1];
+    if (last && last.toLine === doc.lines) {
+      const prevEnd =
+        strippedRanges.length > 1
+          ? strippedRanges[strippedRanges.length - 2].toLine
+          : 0;
+      while (last.fromLine > prevEnd + 1 && isBlank(last.fromLine - 1)) {
+        last.fromLine--;
+      }
+      if (strippedRanges.length > 1 && last.fromLine <= prevEnd + 1) {
+        strippedRanges[strippedRanges.length - 2].toLine = last.toLine;
+        strippedRanges.pop();
+      }
+    }
+    for (const r of strippedRanges) {
+      strippedByStartLine.set(r.fromLine, r.toLine);
+    }
+  }
+
   let lineNo = 1;
   while (lineNo <= doc.lines) {
+    const strippedEndLine = strippedByStartLine.get(lineNo);
+    if (strippedEndLine !== undefined) {
+      pushCollapsedBlock(
+        doc.line(lineNo).from,
+        doc.line(strippedEndLine).to,
+        new HiddenBlockWidget()
+      );
+      lineNo = strippedEndLine + 1;
+      continue;
+    }
     const line = doc.line(lineNo);
     const trimmed = line.text.trim();
 
@@ -1111,6 +1653,50 @@ function buildDecorations(
       }
     }
 
+    // Mermaid fenced block: ```mermaid ... ```
+    if (trimmed === "```mermaid") {
+      let endLineNo = lineNo + 1;
+      const buf: string[] = [];
+      while (endLineNo <= doc.lines && !doc.line(endLineNo).text.trim().startsWith("```")) {
+        buf.push(doc.line(endLineNo).text);
+        endLineNo++;
+      }
+      if (endLineNo <= doc.lines) {
+        const endLine = doc.line(endLineNo);
+        const code = buf.join("\n").trim();
+        const inside = cursorOverlaps(line.from, endLine.to);
+        if (!inside && code) {
+          pushCollapsedBlock(
+            line.from,
+            endLine.to,
+            new MermaidWidget(code, line.from, callbacks.onOpenWikilink)
+          );
+          lineNo = endLineNo + 1;
+          continue;
+        } else if (code) {
+          for (let k = lineNo; k <= endLineNo; k++) {
+            const l = doc.line(k);
+            items.push({
+              from: l.from,
+              to: l.from,
+              deco: Decoration.line({ class: "cm-rn-codeblock-line" }),
+            });
+          }
+          items.push({
+            from: endLine.to,
+            to: endLine.to,
+            deco: Decoration.widget({
+              widget: new MermaidWidget(code, line.from, callbacks.onOpenWikilink),
+              block: true,
+              side: 1,
+            }),
+          });
+          lineNo = endLineNo + 1;
+          continue;
+        }
+      }
+    }
+
     // Fenced code blocks ``` ... ```
     if (trimmed.startsWith("```")) {
       let endLineNo = lineNo + 1;
@@ -1122,22 +1708,49 @@ function buildDecorations(
         const inside = cursorOverlaps(line.from, endLine.to);
         for (let k = lineNo; k <= endLineNo; k++) {
           const l = doc.line(k);
+          const cls = [
+            "cm-rn-codeblock-line",
+            k === lineNo ? "cm-rn-codeblock-start" : "",
+            k === endLineNo ? "cm-rn-codeblock-end" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
           items.push({
             from: l.from,
             to: l.from,
-            deco: Decoration.line({ class: "cm-rn-codeblock-line" }),
+            deco: Decoration.line({ class: cls }),
           });
         }
         if (!inside) {
+          const lang = trimmed.slice(3).trim();
+          const codeLines: string[] = [];
+          for (let k = lineNo + 1; k < endLineNo; k++) {
+            codeLines.push(doc.line(k).text);
+          }
           items.push({
             from: line.from,
+            to: line.from + Math.min(line.text.length, line.text.indexOf("```") + 3),
+            deco: Decoration.replace({}),
+          });
+          if (lang) {
+            items.push({
+              from: line.from + line.text.indexOf("```") + 3,
+              to: line.to,
+              deco: Decoration.mark({ class: "cm-rn-codeblock-lang" }),
+            });
+          }
+          items.push({
+            from: line.to,
             to: line.to,
-            deco: Decoration.mark({ class: "cm-rn-syntax" }),
+            deco: Decoration.widget({
+              widget: new CodeCopyWidget(codeLines.join("\n")),
+              side: 1,
+            }),
           });
           items.push({
             from: endLine.from,
             to: endLine.to,
-            deco: Decoration.mark({ class: "cm-rn-syntax" }),
+            deco: Decoration.replace({}),
           });
         }
         lineNo = endLineNo + 1;
@@ -1212,16 +1825,19 @@ function buildDecorations(
       continue;
     }
 
-    // Multi-line block math: $$ ... $$
-    if (trimmed === "$$") {
+    // Multi-line block math: $$ ... $$ (supports content on opening/closing $$ lines)
+    if (trimmed.startsWith("$$") && (trimmed === "$$" || !trimmed.endsWith("$$"))) {
       let endLineNo = lineNo + 1;
-      const buf: string[] = [];
-      while (endLineNo <= doc.lines && doc.line(endLineNo).text.trim() !== "$$") {
+      const firstInner = trimmed.slice(2).trim();
+      const buf: string[] = firstInner ? [firstInner] : [];
+      while (endLineNo <= doc.lines && !doc.line(endLineNo).text.trim().endsWith("$$")) {
         buf.push(doc.line(endLineNo).text);
         endLineNo++;
       }
       if (endLineNo <= doc.lines) {
         const endLine = doc.line(endLineNo);
+        const lastInner = endLine.text.trim().slice(0, -2).trim();
+        if (lastInner) buf.push(lastInner);
         const tex = buf.join("\n").trim();
         const inside = cursorOverlaps(line.from, endLine.to);
         if (!inside && tex) {
@@ -1256,17 +1872,36 @@ function buildDecorations(
       }
     }
 
-    // Callout block: > [!type] Title + following > lines
-    const calloutMatch = line.text.match(/^>\s*\[!([a-zA-Z0-9_-]+)\]([^\n]*)$/);
+    // Multi-line block comment: %% ... %%
+    if (trimmed === "%%") {
+      let endLineNo = lineNo + 1;
+      while (endLineNo <= doc.lines && doc.line(endLineNo).text.trim() !== "%%") {
+        endLineNo++;
+      }
+      if (endLineNo <= doc.lines) {
+        for (let k = lineNo; k <= endLineNo; k++) {
+          const l = doc.line(k);
+          items.push({
+            from: l.from,
+            to: l.from,
+            deco: Decoration.line({ class: "cm-rn-comment-line" }),
+          });
+        }
+        lineNo = endLineNo + 1;
+        continue;
+      }
+    }
+
+    // Callout block: > [!type][+-]? Title + following lines (supports lazy continuation until blank line)
+    const calloutMatch = line.text.match(/^>\s*\[!([a-zA-Z0-9_-]+)\]([+-])?([^\n]*)$/);
     if (calloutMatch) {
       let endLineNo = lineNo;
       const bodyLines: string[] = [];
-      while (
-        endLineNo + 1 <= doc.lines &&
-        /^>\s?/.test(doc.line(endLineNo + 1).text)
-      ) {
+      while (endLineNo + 1 <= doc.lines) {
+        const nextText = doc.line(endLineNo + 1).text;
+        if (nextText.trim() === "" || /^>\s*\[!/.test(nextText)) break;
         endLineNo++;
-        bodyLines.push(doc.line(endLineNo).text.replace(/^>\s?/, ""));
+        bodyLines.push(nextText.replace(/^>\s?/, ""));
       }
       const endLine = doc.line(endLineNo);
       const inside = cursorOverlaps(line.from, endLine.to);
@@ -1276,9 +1911,11 @@ function buildDecorations(
           endLine.to,
           new CalloutWidget(
             calloutMatch[1].toLowerCase(),
-            calloutMatch[2].trim() || calloutMatch[1],
+            calloutMatch[3].trim() || defaultCalloutTitle(calloutMatch[1]),
             bodyLines.join("\n"),
             line.from,
+            endLine.to,
+            calloutMatch[2] ?? "",
             callbacks.getAllowInlineJs?.() ?? false,
             callbacks.getVaultPath(),
             callbacks.getRelPath?.() ?? "",
@@ -1288,13 +1925,11 @@ function buildDecorations(
         lineNo = endLineNo + 1;
         continue;
       } else {
+        const canonicalKind = resolveCalloutSpec(calloutMatch[1]).canonical;
+        activeCalloutEndLine = Math.max(activeCalloutEndLine, endLineNo);
+        activeCalloutKind = canonicalKind;
         for (let k = lineNo; k <= endLineNo; k++) {
-          const l = doc.line(k);
-          items.push({
-            from: l.from,
-            to: l.from,
-            deco: Decoration.line({ class: "cm-rn-callout-editing" }),
-          });
+          calloutEditingLineNos.set(k, canonicalKind);
         }
         lineNo += 1;
         continue;
@@ -1305,19 +1940,20 @@ function buildDecorations(
     const embedMatch = trimmed.match(/^!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]$/);
     if (embedMatch) {
       const src = embedMatch[1].trim();
+      const alias = embedMatch[2]?.trim() ?? "";
       const inside = cursorOverlaps(line.from, line.to);
       if (!inside) {
         pushCollapsedBlock(
           line.from,
           line.to,
-          new EmbedWidget(src, vaultPath, line.from, allowJs, relPath)
+          new EmbedWidget(src, vaultPath, line.from, allowJs, relPath, alias, vaultFiles)
         );
       } else {
         items.push({
           from: line.to,
           to: line.to,
           deco: Decoration.widget({
-            widget: new EmbedWidget(src, vaultPath, line.from, allowJs, relPath),
+            widget: new EmbedWidget(src, vaultPath, line.from, allowJs, relPath, alias, vaultFiles),
             block: true,
             side: 1,
           }),
@@ -1327,8 +1963,23 @@ function buildDecorations(
       continue;
     }
 
-    // Horizontal rule
-    if (/^---+$/.test(trimmed)) {
+    // External markdown image line: ![alt|200](https://...)
+    const extImgMatch = trimmed.match(/^!\[([^\]\n]*)\]\((https?:\/\/[^)\s]+)\)$/);
+    if (extImgMatch) {
+      const inside = cursorOverlaps(line.from, line.to);
+      if (!inside) {
+        pushCollapsedBlock(
+          line.from,
+          line.to,
+          new ExternalImageWidget(extImgMatch[2], extImgMatch[1], line.from)
+        );
+        lineNo++;
+        continue;
+      }
+    }
+
+    // Horizontal rule (---, ***, ___)
+    if (/^(?:([*\-_])(?:\s*\1){2,})\s*$/.test(trimmed)) {
       if (!cursorOverlaps(line.from, line.to)) {
         pushCollapsedBlock(line.from, line.to, new HrWidget());
         lineNo++;
@@ -1347,7 +1998,12 @@ function buildDecorations(
           : quotePrefix
             ? raw.replace(/^\s*(?:>\s*)+/, "")
             : raw;
-      const separator = stripQuote(doc.line(lineNo + 1).text).trim();
+      const inCallout = lineNo <= activeCalloutEndLine;
+      const secondLineRaw = doc.line(lineNo + 1).text;
+      const separator =
+        quotePrefix && !inCallout && !/^\s*>/.test(secondLineRaw)
+          ? ""
+          : stripQuote(secondLineRaw).trim();
       if (
         /^(\|(?:\s*:?-{3,}:?\s*\|)+|\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?)$/.test(
           separator
@@ -1356,7 +2012,7 @@ function buildDecorations(
         let endLineNo = lineNo + 1;
         while (endLineNo < doc.lines) {
           const nextRaw = doc.line(endLineNo + 1).text;
-          if (quotePrefix && !/^\s*>/.test(nextRaw)) break;
+          if (quotePrefix && !inCallout && !/^\s*>/.test(nextRaw)) break;
           const next = stripQuote(nextRaw);
           if (!next.trim() || !next.includes("|")) break;
           endLineNo += 1;
@@ -1385,7 +2041,9 @@ function buildDecorations(
             vaultPath,
             callbacks.onPasteImage,
             relPath,
-            quotePrefix
+            quotePrefix,
+            inCallout,
+            inCallout ? activeCalloutKind : ""
           ),
           "table"
         );
@@ -1395,6 +2053,115 @@ function buildDecorations(
     }
 
     const lineActive = cursorOverlaps(line.from, line.to);
+
+    // Blockquotes (outside callouts & tables; supports lazy continuation until blank line)
+    if (
+      lineNo > activeCalloutEndLine &&
+      ((/^>\s?/.test(line.text) && !/^>\s*\[!/.test(line.text)) ||
+        (lineNo <= activeBlockquoteEndLine && trimmed !== ""))
+    ) {
+      if (lineNo > activeBlockquoteEndLine) {
+        let bEnd = lineNo;
+        while (bEnd + 1 <= doc.lines) {
+          const nxt = doc.line(bEnd + 1).text;
+          if (nxt.trim() === "" || /^>\s*\[!/.test(nxt) || /^(?:#{1,6}\s|```)/.test(nxt.trim())) break;
+          bEnd++;
+        }
+        activeBlockquoteEndLine = bEnd;
+      }
+      items.push({
+        from: line.from,
+        to: line.from,
+        deco: Decoration.line({ class: "cm-rn-blockquote-line" }),
+      });
+      const qm = line.text.match(/^>\s?/);
+      if (qm) {
+        items.push({
+          from: line.from,
+          to: line.from + qm[0].length,
+          deco: lineActive
+            ? Decoration.mark({ class: "cm-rn-syntax" })
+            : Decoration.replace({}),
+        });
+      }
+    }
+
+    // Footnote definition [^id]: ... and its indented continuation lines (edit mode)
+    const fnDefMatch = line.text.match(/^( {0,3})(\[\^[a-zA-Z0-9_-]+\]:)/);
+    if (fnDefMatch) {
+      let endFn = lineNo;
+      while (endFn + 1 <= doc.lines) {
+        const nextTxt = doc.line(endFn + 1).text;
+        if (/^(?: {4}|\t)/.test(nextTxt)) {
+          endFn++;
+        } else if (nextTxt.trim() === "") {
+          let k = endFn + 2;
+          while (k <= doc.lines && doc.line(k).text.trim() === "") k++;
+          if (k <= doc.lines && /^(?: {4}|\t)/.test(doc.line(k).text)) {
+            endFn++;
+          } else {
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+      footnoteDefEndLine = Math.max(footnoteDefEndLine, endFn);
+      items.push({
+        from: line.from,
+        to: line.from,
+        deco: Decoration.line({ class: "cm-rn-footnote-def-line" }),
+      });
+      const markerStart = line.from + fnDefMatch[1].length;
+      const markerEnd = markerStart + fnDefMatch[2].length;
+      items.push({
+        from: markerStart,
+        to: markerEnd,
+        deco: Decoration.mark({ class: "cm-rn-footnote-def-marker" }),
+      });
+    } else if (lineNo <= footnoteDefEndLine && line.text.trim() !== "") {
+      items.push({
+        from: line.from,
+        to: line.from,
+        deco: Decoration.line({ class: "cm-rn-footnote-def-line" }),
+      });
+      if (!lineActive && !/^[ \t]*(?:[-*+]|\d+[.)])\s/.test(line.text)) {
+        const indentMatch = line.text.match(/^(?: {4}|\t)/);
+        if (indentMatch) {
+          items.push({
+            from: line.from,
+            to: line.from + indentMatch[0].length,
+            deco: Decoration.replace({ widget: new IndentGuideWidget(1) }),
+          });
+        }
+      }
+    }
+
+    // Indented code lines (4 spaces or tab, outside lists/callouts/footnotes)
+    if (
+      lineNo > activeCalloutEndLine &&
+      lineNo > footnoteDefEndLine &&
+      /^(?: {4}|\t)\S/.test(line.text) &&
+      !/^[ \t]*(?:[-*+]|\d+[.)])\s/.test(line.text)
+    ) {
+      items.push({
+        from: line.from,
+        to: line.from,
+        deco: Decoration.line({ class: "cm-rn-codeblock-line cm-rn-codeblock-indented" }),
+      });
+      if (!lineActive && !/^[ \t]*(?:[-*+]|\d+[.)])\s/.test(line.text)) {
+        const indentMatch = line.text.match(/^(?: {4}|\t)/);
+        if (indentMatch) {
+          items.push({
+            from: line.from,
+            to: line.from + indentMatch[0].length,
+            deco: Decoration.replace({}),
+          });
+        }
+      }
+      lineNo++;
+      continue;
+    }
 
     // Headings
     const hMatch = line.text.match(/^(#{1,6})(\s+)(.*)$/);
@@ -1571,12 +2338,31 @@ function buildDecorations(
         (r) => Math.max(from, r.from) < Math.min(to, r.to) && !(from < r.from && to > r.to)
       );
 
+    // Pre-scan collapsed inline footnotes ^[...] in preview so inline code inside doesn't split the widget
+    const collapsedInlineFnRanges: Array<{ from: number; to: number }> = [];
+    if (preview) {
+      const preScanRe =
+        /(`[^`\n]*`)|\^\[((?:[^\[\]\n`]|`[^`\n]*`|\[[^\]\n]*\])+)\]/g;
+      let pm: RegExpExecArray | null;
+      while ((pm = preScanRe.exec(line.text)) !== null) {
+        if (pm[1] !== undefined || pm[2] === undefined) continue;
+        const start = line.from + pm.index;
+        const end = start + pm[0].length;
+        collapsedInlineFnRanges.push({ from: start, to: end });
+      }
+    }
+
     // Inline code `...`
     const codeRe = /`([^`]+)`/g;
     let cm: RegExpExecArray | null;
     while ((cm = codeRe.exec(line.text)) !== null) {
       const start = line.from + cm.index;
       const end = start + cm[0].length;
+      if (
+        collapsedInlineFnRanges.some((r) => start >= r.from && end <= r.to)
+      ) {
+        continue;
+      }
       protectedRanges.push({ from: start, to: end });
       items.push({
         from: start + 1,
@@ -1681,8 +2467,125 @@ function buildDecorations(
       }
     }
 
-    // Inline bold **...**
-    const boldRe = /\*\*([^*]+)\*\*/g;
+    // Inline comments %%...%% (kept visible in Live Preview)
+    const commentRe = /%%([^%\n]+)%%/g;
+    let cmtMatch: RegExpExecArray | null;
+    while ((cmtMatch = commentRe.exec(line.text)) !== null) {
+      const start = line.from + cmtMatch.index;
+      const end = start + cmtMatch[0].length;
+      if (overlapsProtected(start, end)) continue;
+      protectedRanges.push({ from: start, to: end });
+      items.push({
+        from: start,
+        to: end,
+        deco: Decoration.mark({ class: "cm-rn-comment" }),
+      });
+    }
+
+    // Inline footnotes [^id] and ^[inline]
+    const insideProtected = (pos: number) =>
+      protectedRanges.some((r) => pos >= r.from && pos < r.to);
+    const fnRefRe =
+      /\[\^([a-zA-Z0-9_-]+)\](?!:)|\^\[((?:[^\[\]\n`]|`[^`\n]*`|\[[^\]\n]*\])+)\]/g;
+    let fnm: RegExpExecArray | null;
+    while ((fnm = fnRefRe.exec(line.text)) !== null) {
+      const start = line.from + fnm.index;
+      const end = start + fnm[0].length;
+      if (insideProtected(start) || insideProtected(end - 1)) continue;
+      protectedRanges.push({ from: start, to: end });
+      if (!preview) {
+        items.push({
+          from: start,
+          to: end,
+          deco: Decoration.mark({ class: "cm-rn-footnote-syntax" }),
+        });
+        continue;
+      }
+      if (fnm[1]) {
+        const refId = fnm[1];
+        const def = fnDefs.get(refId);
+        const item = fnItemById.get(refId);
+        if (def) {
+          const label = item ? String(item.num) : refId;
+          const isFirstRef = item ? item.refPos === start : false;
+          items.push({
+            from: start,
+            to: end,
+            deco: Decoration.replace({
+              widget: new FootnoteRefWidget(
+                label,
+                start,
+                def.pos,
+                def.text,
+                item?.id ?? refId,
+                isFirstRef,
+                true,
+                allowJs,
+                callbacks.onJumpToFootnote
+              ),
+            }),
+          });
+        } else {
+          items.push({
+            from: start,
+            to: end,
+            deco: Decoration.mark({ class: "cm-rn-footnote-syntax" }),
+          });
+        }
+      } else if (fnm[2] !== undefined) {
+        inlineFootnoteCount++;
+        const item = inlineFnByPos.get(start);
+        items.push({
+          from: start,
+          to: end,
+          deco: Decoration.replace({
+            widget: new FootnoteRefWidget(
+              String(item?.num ?? inlineFootnoteCount),
+              start,
+              start,
+              fnm[2].trim(),
+              item?.id ?? `inline-${inlineFootnoteCount}`,
+              true,
+              true,
+              allowJs,
+              callbacks.onJumpToFootnote
+            ),
+          }),
+        });
+      }
+    }
+
+    // Inline highlights ==...==
+    const highlightRe = /==([^=\n]+)==/g;
+    let hm: RegExpExecArray | null;
+    while ((hm = highlightRe.exec(line.text)) !== null) {
+      const start = line.from + hm.index;
+      const end = start + hm[0].length;
+      if (crossesProtected(start, end)) continue;
+      items.push({
+        from: start + 2,
+        to: end - 2,
+        deco: Decoration.mark({ class: "cm-rn-highlight" }),
+      });
+      if (!lineActive) {
+        items.push({ from: start, to: start + 2, deco: Decoration.replace({}) });
+        items.push({ from: end - 2, to: end, deco: Decoration.replace({}) });
+      } else {
+        items.push({
+          from: start,
+          to: start + 2,
+          deco: Decoration.mark({ class: "cm-rn-syntax" }),
+        });
+        items.push({
+          from: end - 2,
+          to: end,
+          deco: Decoration.mark({ class: "cm-rn-syntax" }),
+        });
+      }
+    }
+
+    // Inline bold **...** and __...__
+    const boldRe = /\*\*([^*]+)\*\*|(?<![\w\\])__([^_\n]+?)__(?!\w)/g;
     let bm: RegExpExecArray | null;
     while ((bm = boldRe.exec(line.text)) !== null) {
       const start = line.from + bm.index;
@@ -1710,8 +2613,8 @@ function buildDecorations(
       }
     }
 
-    // Inline italic *...*
-    const italicRe = /(?<!\*)\*([^*]+)\*(?!\*)/g;
+    // Inline italic *...* and _..._
+    const italicRe = /(?<!\*)\*([^*]+)\*(?!\*)|(?<![\w\\*])_([^_\n]+?)_(?![\w*])/g;
     let im: RegExpExecArray | null;
     while ((im = italicRe.exec(line.text)) !== null) {
       const start = line.from + im.index;
@@ -1768,6 +2671,27 @@ function buildDecorations(
       }
     }
 
+    // Inline embeds ![[path|alias]] mid-line
+    const inlineEmbedRe = /!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g;
+    let iem: RegExpExecArray | null;
+    while ((iem = inlineEmbedRe.exec(line.text)) !== null) {
+      const start = line.from + iem.index;
+      const end = start + iem[0].length;
+      if (overlapsProtected(start, end)) continue;
+      protectedRanges.push({ from: start, to: end });
+      const rawTarget = iem[1].trim();
+      const alias = iem[2]?.trim() ?? "";
+      if (!cursorOverlaps(start, end)) {
+        items.push({
+          from: start,
+          to: end,
+          deco: Decoration.replace({
+            widget: new EmbedWidget(rawTarget, vaultPath, start, allowJs, relPath, alias, vaultFiles),
+          }),
+        });
+      }
+    }
+
     // Inline wikilinks [[target]] or [[target|alias]]
     const wikiRe = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g;
     let wm: RegExpExecArray | null;
@@ -1790,7 +2714,7 @@ function buildDecorations(
           to: end - 2,
           deco: Decoration.mark({
             class: "cm-rn-wikilink",
-            attributes: { "data-rn-wikilink": target },
+            attributes: { "data-rn-link": "wikilink", "data-rn-wikilink": target },
           }),
         });
         items.push({ from: end - 2, to: end, deco: Decoration.replace({}) });
@@ -1805,7 +2729,7 @@ function buildDecorations(
           to: end - 2,
           deco: Decoration.mark({
             class: "cm-rn-wikilink",
-            attributes: { "data-rn-wikilink": target },
+            attributes: { "data-rn-link": "wikilink", "data-rn-wikilink": target },
           }),
         });
         items.push({
@@ -1816,10 +2740,128 @@ function buildDecorations(
       }
     }
 
+    // Inline markdown links [label](href)
+    const mdLinkRe = /(?<!!)\[([^\]\n]+)\]\((?:<([^>\n]+)>|([^)\s\n]+))(?:\s+["'][^"']*["'])?\)/g;
+    let lm: RegExpExecArray | null;
+    while ((lm = mdLinkRe.exec(line.text)) !== null) {
+      const start = line.from + lm.index;
+      const end = start + lm[0].length;
+      if (overlapsProtected(start, end)) continue;
+      protectedRanges.push({ from: start, to: end });
+      const labelLen = lm[1].length;
+      const rawHref = (lm[2] ?? lm[3] ?? "").trim();
+      const obsidianTarget = parseObsidianOpenUri(rawHref);
+      let vaultTarget: string | null = obsidianTarget;
+      if (!vaultTarget && rawHref && !rawHref.startsWith("#") && !/^[a-z][a-z0-9+.-]*:/i.test(rawHref)) {
+        try {
+          vaultTarget = decodeURIComponent(rawHref);
+        } catch {
+          vaultTarget = rawHref;
+        }
+      }
+      const attrs: Record<string, string> = vaultTarget
+        ? { "data-rn-link": "vault", "data-rn-vault-href": vaultTarget }
+        : { "data-rn-link": "external", "data-rn-external-href": rawHref };
+      if (!lineActive) {
+        items.push({ from: start, to: start + 1, deco: Decoration.replace({}) });
+        items.push({
+          from: start + 1,
+          to: start + 1 + labelLen,
+          deco: Decoration.mark({ class: "cm-rn-wikilink", attributes: attrs }),
+        });
+        items.push({ from: start + 1 + labelLen, to: end, deco: Decoration.replace({}) });
+      } else {
+        items.push({
+          from: start,
+          to: start + 1,
+          deco: Decoration.mark({ class: "cm-rn-syntax" }),
+        });
+        items.push({
+          from: start + 1,
+          to: start + 1 + labelLen,
+          deco: Decoration.mark({ class: "cm-rn-wikilink", attributes: attrs }),
+        });
+        items.push({
+          from: start + 1 + labelLen,
+          to: end,
+          deco: Decoration.mark({ class: "cm-rn-syntax" }),
+        });
+      }
+    }
+
+    // Bare URLs http(s)://...
+    const bareUrlRe = /\bhttps?:\/\/[^\s<>()]+/g;
+    let um: RegExpExecArray | null;
+    while ((um = bareUrlRe.exec(line.text)) !== null) {
+      const start = line.from + um.index;
+      const end = start + um[0].length;
+      if (overlapsProtected(start, end)) continue;
+      items.push({
+        from: start,
+        to: end,
+        deco: Decoration.mark({
+          class: "cm-rn-wikilink",
+          attributes: { "data-rn-link": "external", "data-rn-external-href": um[0] },
+        }),
+      });
+    }
+
+    // Trailing block ID (^block-id)
+    const blockIdMatch = line.text.match(/(?:^|\s)(\^[a-zA-Z0-9_-]+)\s*$/);
+    if (blockIdMatch) {
+      const idx = line.text.lastIndexOf(blockIdMatch[1]);
+      if (idx >= 0) {
+        const start = line.from + idx;
+        const end = start + blockIdMatch[1].length;
+        if (!overlapsProtected(start, end)) {
+          items.push({
+            from: start,
+            to: end,
+            deco: Decoration.mark({ class: "cm-rn-block-id" }),
+          });
+        }
+      }
+    }
+
+    // Backslash escapes (\-, \*, \#, ...) hidden when not editing the line
+    if (!lineActive) {
+      const escRe = /\\([\\`*_{}[\]()#+\-.!~=|])/g;
+      let em: RegExpExecArray | null;
+      while ((em = escRe.exec(line.text)) !== null) {
+        const start = line.from + em.index;
+        if (overlapsProtected(start, start + 2)) continue;
+        items.push({
+          from: start,
+          to: start + 1,
+          deco: Decoration.replace({}),
+        });
+      }
+    }
+
     lineNo++;
   }
 
-  items.sort((a, b) => a.from - b.from || a.to - b.to);
+  for (const [k, calloutKind] of calloutEditingLineNos) {
+    const l = doc.line(k);
+    if (collapsedBlocks.some((b) => l.from >= b.from && l.from <= b.to)) {
+      continue;
+    }
+    items.push({
+      from: l.from,
+      to: l.from,
+      deco: Decoration.line({
+        class: "cm-rn-callout-editing",
+        attributes: { "data-rn-callout": calloutKind },
+      }),
+    });
+  }
+
+  items.sort(
+    (a, b) =>
+      a.from - b.from ||
+      a.deco.startSide - b.deco.startSide ||
+      a.to - b.to
+  );
   const builder = new RangeSetBuilder<Decoration>();
   for (const item of items) {
     builder.add(item.from, item.to, item.deco);
@@ -1827,6 +2869,7 @@ function buildDecorations(
   return {
     decorations: builder.finish(),
     collapsedBlocks,
+    footnotes,
   };
 }
 
@@ -1953,6 +2996,21 @@ function exitEmptyQuoteLine(
   return true;
 }
 
+function footnotesEqual(a: PreviewFootnoteItem[], b: PreviewFootnoteItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].num !== b[i].num ||
+      a[i].rawMarkdown !== b[i].rawMarkdown ||
+      a[i].refPos !== b[i].refPos
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createLivePreviewExtension(
   callbacks: LivePreviewCallbacks
 ): Extension {
@@ -1973,6 +3031,69 @@ export function createLivePreviewExtension(
     provide(f) {
       return EditorView.decorations.from(f, (v) => v.decorations);
     },
+  });
+
+  const highlightField = StateField.define<{
+    lineFrom: number;
+    key: number;
+    decos: DecorationSet;
+  } | null>({
+    create: () => null,
+    update(value, tr) {
+      for (const e of tr.effects) {
+        if (e.is(highlightFootnoteLineEffect)) {
+          if (!e.value) return null;
+          const pos = Math.max(0, Math.min(e.value.pos, tr.state.doc.length));
+          const line = tr.state.doc.lineAt(pos);
+          return {
+            lineFrom: line.from,
+            key: e.value.key,
+            decos: Decoration.set([
+              Decoration.line({
+                class: "is-fn-highlighted",
+                attributes: { "data-rn-fn-flash": String(e.value.key) },
+              }).range(line.from),
+            ]),
+          };
+        }
+      }
+      if (value && tr.docChanged) {
+        const mapped = tr.changes.mapPos(value.lineFrom, 1);
+        const line = tr.state.doc.lineAt(
+          Math.max(0, Math.min(mapped, tr.state.doc.length))
+        );
+        return {
+          lineFrom: line.from,
+          key: value.key,
+          decos: Decoration.set([
+            Decoration.line({
+              class: "is-fn-highlighted",
+              attributes: { "data-rn-fn-flash": String(value.key) },
+            }).range(line.from),
+          ]),
+        };
+      }
+      return value;
+    },
+    provide: (f) => EditorView.decorations.from(f, (v) => v?.decos ?? Decoration.none),
+  });
+
+  let lastEmittedFootnotes: PreviewFootnoteItem[] = [];
+  const footnoteSyncPlugin = ViewPlugin.define((view) => {
+    const initial = view.state.field(field).footnotes;
+    lastEmittedFootnotes = initial;
+    if (callbacks.onFootnotesChange) {
+      queueMicrotask(() => callbacks.onFootnotesChange?.(initial));
+    }
+    return {
+      update(update) {
+        const next = update.state.field(field).footnotes;
+        if (!footnotesEqual(lastEmittedFootnotes, next)) {
+          lastEmittedFootnotes = next;
+          callbacks.onFootnotesChange?.(next);
+        }
+      },
+    };
   });
 
   const navAndQuoteKeymap = Prec.highest(
@@ -2017,9 +3138,21 @@ export function createLivePreviewExtension(
         callbacks.onOpenWikilink(vaultAnchor.dataset.rnVaultHref);
         return true;
       }
+      const mdVaultEl = target?.closest<HTMLElement>("[data-rn-vault-href]");
+      if (mdVaultEl?.dataset.rnVaultHref && (callbacks.isPreview() || event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        callbacks.onOpenWikilink(mdVaultEl.dataset.rnVaultHref);
+        return true;
+      }
+      const extEl = target?.closest<HTMLElement>("[data-rn-external-href]");
+      if (extEl?.dataset.rnExternalHref && (callbacks.isPreview() || event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        window.open(extEl.dataset.rnExternalHref, "_blank", "noopener,noreferrer");
+        return true;
+      }
       return false;
     },
   });
 
-  return [field, navAndQuoteKeymap, clickHandler];
+  return [field, highlightField, footnoteSyncPlugin, navAndQuoteKeymap, clickHandler];
 }

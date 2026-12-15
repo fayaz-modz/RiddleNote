@@ -53,8 +53,7 @@ export const riddlenoteHighlightStyle = HighlightStyle.define([
   },
   {
     tag: [tags.link, tags.url],
-    color: "var(--rn-accent)",
-    textDecoration: "underline",
+    color: "var(--rn-hl-meta)",
   },
 ]);
 

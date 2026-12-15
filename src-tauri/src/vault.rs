@@ -1,10 +1,11 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -44,7 +45,7 @@ impl Default for SyncConfig {
             onboarding_completed: false,
             device_name: "My Device".to_string(),
             avatar_id: String::new(),
-            local_node_id: generate_pseudo_node_id(),
+            local_node_id: String::new(),
             paired_devices: Vec::new(),
             pending_invite: None,
         }
@@ -80,6 +81,14 @@ pub struct VaultFontEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VaultCssEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MovedEntry {
     pub old_rel: String,
     pub new_rel: String,
@@ -91,7 +100,18 @@ pub struct VaultWatcher {
 }
 
 fn is_metadata_path(path: &str) -> bool {
-    path.contains("/.riddlenote/") || path.ends_with("/.riddlenote")
+    let norm = path.replace('\\', "/");
+    norm.contains("/.riddlenote/") || norm.ends_with("/.riddlenote")
+}
+
+fn is_asset_style_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm.contains("/.riddlenote/themes/")
+        || norm.ends_with("/.riddlenote/themes")
+        || norm.contains("/.riddlenote/snippets/")
+        || norm.ends_with("/.riddlenote/snippets")
+        || norm.contains("/.riddlenote/fonts/")
+        || norm.ends_with("/.riddlenote/fonts")
 }
 
 /// Keep a recursive filesystem watcher pointed at the active vault and emit
@@ -109,11 +129,22 @@ pub fn watch_vault(app: &AppHandle, vault_path: &str) -> Result<(), String> {
     let mut watcher = notify::recommended_watcher(
         move |res: Result<notify::Event, notify::Error>| {
             let Ok(event) = res else { return };
+            if !matches!(
+                event.kind,
+                notify::EventKind::Create(_)
+                    | notify::EventKind::Modify(_)
+                    | notify::EventKind::Remove(_)
+            ) {
+                return;
+            }
             let paths: Vec<String> = event
                 .paths
                 .iter()
                 .map(|p| p.to_string_lossy().to_string())
                 .collect();
+            if paths.iter().any(|p| is_asset_style_path(p)) {
+                let _ = app_handle.emit("vault-assets-changed", &paths);
+            }
             if !paths.is_empty() && paths.iter().all(|p| is_metadata_path(p)) {
                 return;
             }
@@ -143,29 +174,29 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn generate_pseudo_node_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(42);
-    format!("iroh-node-{:016x}{:016x}", nanos, nanos.rotate_left(17))
-}
-
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("riddlenote-config.json"))
 }
 
-fn load_config(app: &AppHandle) -> Result<AppConfig, String> {
+pub(crate) fn load_config(app: &AppHandle) -> Result<AppConfig, String> {
     let path = config_path(app)?;
-    if !path.exists() {
+    let mut cfg = if !path.exists() {
         let cfg = AppConfig::default();
         save_config(app, &cfg)?;
-        return Ok(cfg);
+        cfg
+    } else {
+        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+    };
+    if let Ok(real_id) = crate::collab::local_endpoint_id(app) {
+        if cfg.sync.local_node_id != real_id {
+            cfg.sync.local_node_id = real_id;
+            let _ = save_config(app, &cfg);
+        }
     }
-    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    Ok(cfg)
 }
 
 fn save_config(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
@@ -174,7 +205,7 @@ fn save_config(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
     fs::write(path, json).map_err(|e| e.to_string())
 }
 
-fn resolve_scoped_path(vault_root: &str, rel_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_scoped_path(vault_root: &str, rel_path: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(vault_root)
         .canonicalize()
         .map_err(|e| format!("Invalid vault root: {e}"))?;
@@ -563,6 +594,7 @@ pub fn create_vault(
     app: AppHandle,
     name: String,
     parent_dir: Option<String>,
+    seed_defaults: Option<bool>,
 ) -> Result<AppConfig, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
@@ -576,7 +608,11 @@ pub fn create_vault(
 
     let vault_dir = base_dir.join(clean_name);
     fs::create_dir_all(&vault_dir).map_err(|e| e.to_string())?;
-    seed_welcome_vault(&vault_dir, clean_name)?;
+    if seed_defaults.unwrap_or(true) {
+        seed_welcome_vault(&vault_dir, clean_name)?;
+    } else {
+        fs::create_dir_all(vault_dir.join(".riddlenote")).map_err(|e| e.to_string())?;
+    }
 
     let canon = vault_dir
         .canonicalize()
@@ -615,7 +651,19 @@ pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
 }
 
 #[tauri::command]
-pub fn forget_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
+pub fn forget_vault(
+    app: AppHandle,
+    path: String,
+    delete_files: Option<bool>,
+) -> Result<AppConfig, String> {
+    if delete_files.unwrap_or(false) {
+        let parent = get_default_vault_parent(app.clone())?;
+        let target = PathBuf::from(&path);
+        let parent_path = PathBuf::from(&parent);
+        if target.starts_with(&parent_path) && target != parent_path && target.exists() {
+            fs::remove_dir_all(&target).map_err(|e| format!("Failed to delete vault: {e}"))?;
+        }
+    }
     let mut cfg = load_config(&app)?;
     cfg.recent_vaults.retain(|vault| vault.path != path);
     if cfg.active_vault_path.as_deref() == Some(path.as_str()) {
@@ -693,7 +741,7 @@ fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<VaultEntry>) -> Result
 
     for entry in items {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        if name.starts_with('.') && !name.starts_with(".conflict.") {
             continue;
         }
         let path = entry.path();
@@ -810,6 +858,90 @@ pub fn list_vault_fonts(vault_path: String) -> Result<Vec<VaultFontEntry>, Strin
     Ok(out)
 }
 
+fn list_vault_css_dir(vault_path: &str, subdir: &str) -> Result<Vec<VaultCssEntry>, String> {
+    let root = PathBuf::from(vault_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault path: {e}"))?;
+    let dir = root.join(".riddlenote").join(subdir);
+    if !dir.exists() {
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+
+    let mut out = Vec::new();
+    let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for item in entries {
+        let entry = item.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if ext != "css" {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        out.push(VaultCssEntry {
+            rel_path: format!(".riddlenote/{subdir}/{name}"),
+            name,
+            size: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn list_vault_themes(vault_path: String) -> Result<Vec<VaultCssEntry>, String> {
+    list_vault_css_dir(&vault_path, "themes")
+}
+
+#[tauri::command]
+pub fn list_vault_snippets(vault_path: String) -> Result<Vec<VaultCssEntry>, String> {
+    list_vault_css_dir(&vault_path, "snippets")
+}
+
+static RECENT_LOCAL_WRITES: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(p) = parent.canonicalize() {
+            return p.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+pub(crate) fn mark_recent_local_write(path: &Path) {
+    let key = canonical_or_raw(path);
+    let map = RECENT_LOCAL_WRITES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let now = Instant::now();
+        guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+        guard.insert(key, now);
+    }
+}
+
+pub(crate) fn is_recently_written_locally(path: &Path, within: Duration) -> bool {
+    let key = canonical_or_raw(path);
+    let Some(map) = RECENT_LOCAL_WRITES.get() else {
+        return false;
+    };
+    let Ok(guard) = map.lock() else {
+        return false;
+    };
+    guard
+        .get(&key)
+        .map(|ts| ts.elapsed() < within)
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 pub fn write_vault_file(
     vault_path: String,
@@ -820,7 +952,10 @@ pub fn write_vault_file(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(target, content).map_err(|e| e.to_string())
+    mark_recent_local_write(&target);
+    let res = fs::write(&target, content).map_err(|e| e.to_string());
+    mark_recent_local_write(&target);
+    res
 }
 
 #[tauri::command]
@@ -833,7 +968,10 @@ pub fn write_vault_binary_file(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(target, data).map_err(|e| e.to_string())
+    mark_recent_local_write(&target);
+    let res = fs::write(&target, data).map_err(|e| e.to_string());
+    mark_recent_local_write(&target);
+    res
 }
 
 #[tauri::command]
@@ -884,28 +1022,54 @@ fn dedupe_top_level_paths(paths: &[String]) -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn delete_vault_entry(vault_path: String, rel_path: String) -> Result<(), String> {
+pub fn delete_vault_entry(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+) -> Result<(), String> {
     let target = resolve_scoped_path(&vault_path, &rel_path)?;
     if !target.exists() {
         return Ok(());
     }
-    if target.is_dir() {
-        fs::remove_dir_all(target).map_err(|e| e.to_string())
+    let is_dir = target.is_dir();
+    if is_dir {
+        fs::remove_dir_all(target).map_err(|e| e.to_string())?;
     } else {
-        fs::remove_file(target).map_err(|e| e.to_string())
+        fs::remove_file(target).map_err(|e| e.to_string())?;
     }
+    crate::collab::notify_local_deletes(&app, &vault_path, &[(rel_path, is_dir)]);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn delete_vault_entries(vault_path: String, rel_paths: Vec<String>) -> Result<(), String> {
+pub fn delete_vault_entries(
+    app: AppHandle,
+    vault_path: String,
+    rel_paths: Vec<String>,
+) -> Result<(), String> {
+    let mut deleted = Vec::new();
     for rel in dedupe_top_level_paths(&rel_paths) {
-        delete_vault_entry(vault_path.clone(), rel)?;
+        let target = resolve_scoped_path(&vault_path, &rel)?;
+        if !target.exists() {
+            continue;
+        }
+        let is_dir = target.is_dir();
+        if is_dir {
+            fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+        } else {
+            fs::remove_file(target).map_err(|e| e.to_string())?;
+        }
+        deleted.push((rel, is_dir));
+    }
+    if !deleted.is_empty() {
+        crate::collab::notify_local_deletes(&app, &vault_path, &deleted);
     }
     Ok(())
 }
 
 #[tauri::command]
 pub fn rename_vault_entry(
+    app: AppHandle,
     vault_path: String,
     old_rel: String,
     new_rel: String,
@@ -921,11 +1085,137 @@ pub fn rename_vault_entry(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::rename(src, dst).map_err(|e| e.to_string())
+    let is_dir = src.is_dir();
+    fs::rename(src, dst).map_err(|e| e.to_string())?;
+    crate::collab::notify_local_rename(&app, &vault_path, &old_rel, &new_rel, is_dir);
+    Ok(())
+}
+
+fn unique_dest_path(dest_dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dest_dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    for i in 1..10000 {
+        let name = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let candidate = dest_dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest_dir.join(format!("{stem} (copy)"))
+}
+
+fn copy_item_recursive(src: &Path, dest: &Path) -> Result<(), String> {
+    if src.is_dir() {
+        fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_item_recursive(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dest).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Copy externally dropped files/folders into a vault folder (used by the
+/// file explorer's native drag-drop handling). Name collisions get a
+/// " (1)" suffix; dropping a file that's already in the target folder is
+/// a no-op. Returns the new vault-relative paths.
+#[tauri::command]
+pub fn copy_external_files(
+    vault_path: String,
+    sources: Vec<String>,
+    dest_dir: String,
+) -> Result<Vec<String>, String> {
+    let root = PathBuf::from(&vault_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault path: {e}"))?;
+    let clean_dest = dest_dir.trim_matches('/').replace('\\', "/");
+    let dest_path = if clean_dest.is_empty() {
+        root.clone()
+    } else {
+        resolve_scoped_path(&vault_path, &clean_dest)?
+    };
+    if !dest_path.is_dir() {
+        return Err("Drop target is not a folder".to_string());
+    }
+
+    let mut copied = Vec::new();
+    for source in &sources {
+        let src = PathBuf::from(source);
+        if !src.exists() {
+            return Err(format!("Source does not exist: {source}"));
+        }
+        let file_name = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("Invalid file name: {source}"))?
+            .to_string();
+        let natural = dest_path.join(&file_name);
+        if natural.exists()
+            && src.canonicalize().ok() == natural.canonicalize().ok()
+        {
+            if let Ok(rel) = natural.strip_prefix(&root) {
+                copied.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            continue;
+        }
+        let dest = unique_dest_path(&dest_path, &file_name);
+        copy_item_recursive(&src, &dest)?;
+        if let Ok(rel) = dest.strip_prefix(&root) {
+            copied.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(copied)
+}
+
+/// Write one picked file (raw bytes from a WebView file input, e.g. on
+/// mobile where there are no filesystem paths) into a vault folder.
+/// Returns the new vault-relative path.
+#[tauri::command]
+pub fn import_file_bytes(
+    vault_path: String,
+    dest_dir: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let root = PathBuf::from(&vault_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid vault path: {e}"))?;
+    let clean_dest = dest_dir.trim_matches('/').replace('\\', "/");
+    let dest_path = if clean_dest.is_empty() {
+        root.clone()
+    } else {
+        resolve_scoped_path(&vault_path, &clean_dest)?
+    };
+    if !dest_path.is_dir() {
+        return Err("Import target is not a folder".to_string());
+    }
+    let file_name = Path::new(&name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| format!("Invalid file name: {name}"))?
+        .to_string();
+    let dest = unique_dest_path(&dest_path, &file_name);
+    std::fs::write(&dest, &bytes).map_err(|e| format!("Failed to write {file_name}: {e}"))?;
+    dest.strip_prefix(&root)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .map_err(|_| "Imported file ended up outside the vault".to_string())
 }
 
 #[tauri::command]
 pub fn move_vault_entries(
+    app: AppHandle,
     vault_path: String,
     sources: Vec<String>,
     dest_dir: String,
@@ -974,7 +1264,9 @@ pub fn move_vault_entries(
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        let is_dir = src.is_dir();
         fs::rename(src, dst).map_err(|e| e.to_string())?;
+        crate::collab::notify_local_rename(&app, &vault_path, &old_rel, &new_rel, is_dir);
         moved.push(MovedEntry { old_rel, new_rel });
     }
 
@@ -995,9 +1287,14 @@ pub struct LayoutPreset {
 pub struct VaultSettings {
     pub color_scheme: String,
     pub accent_color: String,
+    pub active_theme: String,
+    pub enabled_snippets: Vec<String>,
     pub font_size: u16,
     pub ui_font_size: u16,
     pub font_family: String,
+    pub ui_font_family: String,
+    pub text_font_family: String,
+    pub mono_font_family: String,
     pub default_view_mode: String,
     pub tab_size: u8,
     pub show_properties: bool,
@@ -1013,11 +1310,15 @@ impl Default for VaultSettings {
     fn default() -> Self {
         Self {
             color_scheme: "system".to_string(),
-            accent_color: "#b45309".to_string(),
+            accent_color: String::new(),
+            active_theme: String::new(),
+            enabled_snippets: Vec::new(),
             font_size: 15,
             ui_font_size: 16,
-            font_family: "JetBrains Mono, IBM Plex Mono, ui-monospace, SFMono-Regular, monospace"
-                .to_string(),
+            font_family: String::new(),
+            ui_font_family: String::new(),
+            text_font_family: String::new(),
+            mono_font_family: String::new(),
             default_view_mode: "edit".to_string(),
             tab_size: 2,
             show_properties: true,

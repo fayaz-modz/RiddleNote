@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { exit, onBackButtonPress } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     AlertDialog,
     AlertDialogBackdrop,
@@ -37,8 +39,12 @@
     CalendarBlank,
     CaretDown,
     CaretRight,
+    Check,
     CirclesThreePlus,
+    Clock,
     CloudCheck,
+    CloudSlash,
+    DotsThreeVertical,
     Copy,
     FileCode,
     FileHtml,
@@ -54,16 +60,21 @@
     PencilSimple,
     ShareNetwork,
     SidebarSimple,
-    SquaresFour,
     Trash,
+    UploadSimple,
     UsersThree,
     X,
   } from "phosphor-svelte";
   import { getCurrent as getDeepLinkUrls, onOpenUrl } from "@tauri-apps/plugin-deep-link";
   import { collabSaveShare } from "$lib/api/collab";
-  import type { DirectShareOffer } from "$lib/types";
+  import type {
+    CollabStateResponse,
+    DirectShareOffer,
+    SyncStatusPayload,
+  } from "$lib/types";
   import { avatarDataUrl } from "$lib/collab/avatars";
   import {
+    applyCollabState,
     beginCollabScan,
     clearPresence,
     closeShareDialog,
@@ -75,15 +86,19 @@
     openShareDialog,
     refreshCollabState,
     respondCollabJoin,
+    respondDeleteNotice,
     respondShareOffer,
     setOpenCollabFile,
+    setSyncStatus,
     shareLocalRoot,
     shareRelativePath,
+    syncCollabShare,
     totalKnownPeers,
     upsertPresence,
   } from "$lib/collab/collab.svelte";
   import ShareModal from "./ShareModal.svelte";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
+  import { writeClipboardText } from "$lib/utils/clipboard";
   import {
     closeVault,
     configureSyncOnboarding,
@@ -93,22 +108,44 @@
     forgetVault,
     getDefaultVaultParent,
     listVaultTree,
+    copyExternalFilesToVault,
+    importFileBytes,
     moveVaultEntries,
+    pickImportPaths,
     openVault,
     pickDirectory,
     readVaultFile,
     readVaultSettings,
+    setStatusBarAppearance,
     renameVaultEntry,
     writeVaultFile,
     writeVaultSettings,
   } from "$lib/api/vault";
-  import { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
+  import {
+    VaultIndex,
+    getActiveVaultIndex,
+    setActiveVaultIndex,
+  } from "$lib/markdown/vaultIndex.svelte";
+  import { notifyPreviewFileChanged } from "$lib/markdown/embeds";
+  import {
+    loadLayeredSettings,
+    persistLayeredSettings,
+    resolveLayeredSettings,
+    type DeviceSettingsPartials,
+    type SettingsDeviceId,
+  } from "$lib/settings/layeredSettings";
   import { setDockContext, type DockContext } from "$lib/panels/context";
-  import { clearTabDrag } from "$lib/panels/drag.svelte";
+  import {
+    clearExplorerDrag,
+    clearTabDrag,
+    explorerDrag,
+  } from "$lib/panels/drag.svelte";
   import {
     collectPanes,
     defaultSidebarPane,
+    detachSidebar,
     DockLayout,
+    filterLayout,
     makeId,
     makeNoteTab,
     makePane,
@@ -117,8 +154,6 @@
   } from "$lib/panels/layout.svelte";
   import {
     DOCK_VIEWS,
-    DOCK_VIEW_LABELS,
-    SIDEBAR_VIEWS,
     type DockTab,
     type DockViewKind,
     type LayoutNode,
@@ -126,9 +161,19 @@
   } from "$lib/panels/types";
   import CommandPalette from "./CommandPalette.svelte";
   import DockNode from "./panels/DockNode.svelte";
-  import SidebarView from "./panels/views/SidebarView.svelte";
   import SettingsModal from "./SettingsModal.svelte";
   import { clearVaultFonts, loadVaultFonts } from "$lib/styles/vaultFonts";
+  import {
+    applyInlineUserCss,
+    applySettingsVars,
+    applyThemeCss,
+    applyUserSnippetsCss,
+    clearVaultThemesAndSnippets,
+    loadVaultSnippets,
+    loadVaultThemes,
+    type VaultSnippet,
+    type VaultTheme,
+  } from "$lib/styles/vaultThemes";
   import type {
     AppConfig,
     EditorViewMode,
@@ -150,6 +195,8 @@
   let entries = $state<VaultEntry[]>([]);
   let vaultFonts = $state<VaultFontEntry[]>([]);
   let vaultFontFamilies = $state<string[]>([]);
+  let vaultThemes = $state<VaultTheme[]>([]);
+  let vaultSnippets = $state<VaultSnippet[]>([]);
   let expandedDirs = $state<Record<string, boolean>>({ attachments: true });
   let tabs = $state<OpenTab[]>([]);
   let activeNotePath = $state<string | null>(null);
@@ -171,6 +218,8 @@
   let leftExplorerMode = $state<"files" | "collab">("files");
   let multiSelectMode = $state(false);
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let importFileInput = $state<HTMLInputElement | null>(null);
+  let importDestDir = $state("");
   let selectionAnchor = $state<string | null>(null);
   let draggedPaths = $state<string[]>([]);
   let dropTarget = $state<string | null>(null);
@@ -181,14 +230,26 @@
   let settingsSection = $state<string | null>(null);
   let vaultMenuOpen = $state(false);
   let vaultManagerOpen = $state(false);
+  let defaultVaultParent = $state("");
+  let vaultDeleteConfirmOpen = $state(false);
+  let vaultDeleteTarget = $state<{
+    name: string;
+    path: string;
+    isInternal: boolean;
+  } | null>(null);
   let presetDialogOpen = $state(false);
   let presetName = $state("");
   let settings = $state<VaultSettings>({
     colorScheme: "system",
-    accentColor: "#b45309",
+    accentColor: "",
+    activeTheme: "",
+    enabledSnippets: [],
     fontSize: 15,
     uiFontSize: 16,
-    fontFamily: "JetBrains Mono, IBM Plex Mono, ui-monospace, SFMono-Regular, monospace",
+    fontFamily: "",
+    uiFontFamily: "",
+    textFontFamily: "",
+    monoFontFamily: "",
     defaultViewMode: "edit",
     tabSize: 2,
     showProperties: true,
@@ -207,13 +268,31 @@
     null
   );
   let statusMsg = $state("Ready");
+  let syncPopoverOpen = $state(false);
+  let syncBtnEl = $state<HTMLButtonElement | null>(null);
+
+  function formatSyncRate(bps: number): string {
+    if (!bps || bps < 1024) return `${Math.max(0, Math.round(bps))} B/s`;
+    if (bps < 1024 * 1024) return `${Math.round(bps / 1024)} kB/s`;
+    return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
   const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const indexTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const layout = new DockLayout();
   const index = new VaultIndex();
+  setActiveVaultIndex(index);
   const mobileQuery = new MediaQuery("max-width: 768px");
   const isMobile = $derived(mobileQuery.current);
+  const tabletQuery = new MediaQuery("(min-width: 769px) and (max-width: 1100px)");
+  const isTablet = $derived(!isMobile && tabletQuery.current);
+  const settingsDevice = $derived<SettingsDeviceId>(
+    isMobile ? "mobile" : isTablet ? "tablet" : "desktop"
+  );
+  let baseSettings: VaultSettings | null = null;
+  let devicePartials: DeviceSettingsPartials = { mobile: {}, tablet: {} };
+  let appliedSettingsDevice: SettingsDeviceId = "desktop";
+  let layeredSettingsLoaded = false;
   let stashedSidebar = $state<LayoutNode | null>(null);
   let workspaceRestored = $state(false);
   let leftDrawerOpen = $state(false);
@@ -224,8 +303,7 @@
     null
   );
   let paletteOpen = $state(false);
-  let mobileView = $state<DockViewKind>("links");
-  let navHistory = $state<string[]>([]);
+  let navHistory = $state<Array<{ path: string; heading?: string }>>([]);
   let navIndex = $state(-1);
   let navExpected: string | null = null;
   let notificationsOpen = $state(false);
@@ -289,7 +367,7 @@
     try {
       if (acceptOfferMode === "new-vault") {
         const vName = acceptVaultName.trim() || offer.shareName || "Shared Vault";
-        const nextCfg = await createVault(vName, acceptParentDir || null);
+        const nextCfg = await createVault(vName, acceptParentDir || null, false);
         if (nextCfg.activeVaultPath) {
           await collabSaveShare(nextCfg.activeVaultPath, {
             id: offer.shareId,
@@ -346,8 +424,11 @@
   let pendingPairRequests = $derived(
     collabStore.pendingRequests.filter((r) => r.status === "pending")
   );
+  let pendingDeleteNotices = $derived(
+    collabStore.incomingDeletes.filter((d) => d.status === "pending")
+  );
   let notificationCount = $derived(
-    pendingShareOffers.length + pendingPairRequests.length
+    pendingShareOffers.length + pendingPairRequests.length + pendingDeleteNotices.length
   );
 
   let pushedDepth = 0;
@@ -366,12 +447,10 @@
   });
 
   function popTopModalLayer(): boolean {
-    if (leftDrawerOpen || rightDrawerOpen || vaultMenuOpen) {
-      leftDrawerOpen = false;
-      rightDrawerOpen = false;
-      vaultMenuOpen = false;
-      return true;
-    }
+    // Topmost layer first: dialogs/settings sit *above* the drawers (the
+    // left drawer stays open underneath mobile settings), so drawers are
+    // checked last — otherwise the first back press only closes the
+    // invisible drawer and settings back looks broken.
     if (acceptOfferOpen) {
       acceptOfferOpen = false;
       return true;
@@ -398,6 +477,12 @@
     }
     if (settingsOpen) {
       settingsOpen = false;
+      return true;
+    }
+    if (leftDrawerOpen || rightDrawerOpen || vaultMenuOpen) {
+      leftDrawerOpen = false;
+      rightDrawerOpen = false;
+      vaultMenuOpen = false;
       return true;
     }
     return false;
@@ -443,6 +528,15 @@
     return () => window.removeEventListener("popstate", onPop);
   });
 
+  function pushNavEntry(entry: { path: string; heading?: string }) {
+    const cur = navHistory[navIndex];
+    if (cur && cur.path === entry.path && (cur.heading ?? "") === (entry.heading ?? "")) return;
+    const next = navHistory.slice(0, navIndex + 1);
+    next.push(entry);
+    navHistory = next;
+    navIndex = next.length - 1;
+  }
+
   $effect(() => {
     const path = activeNotePath;
     if (!path) return;
@@ -450,11 +544,8 @@
       navExpected = null;
       return;
     }
-    if (navHistory[navIndex] === path) return;
-    const next = navHistory.slice(0, navIndex + 1);
-    next.push(path);
-    navHistory = next;
-    navIndex = next.length - 1;
+    if (navHistory[navIndex]?.path === path) return;
+    pushNavEntry({ path });
   });
 
   function navigateToNote(relPath: string) {
@@ -471,18 +562,37 @@
     void openFile(relPath);
   }
 
+  function applyNavEntry(
+    entry: { path: string; heading?: string },
+    fromEntry?: { path: string; heading?: string }
+  ) {
+    navigateToNote(entry.path);
+    if (entry.heading) {
+      headingTarget = { relPath: entry.path, heading: entry.heading, nonce: ++headingNonce };
+    } else if (fromEntry && fromEntry.path === entry.path) {
+      // Back from a section of the same note to its plain entry: go to top.
+      headingTarget = { relPath: entry.path, heading: "", nonce: ++headingNonce };
+    } else {
+      headingTarget = null;
+    }
+  }
+
   function goBack() {
     if (navIndex <= 0) return;
+    const from = navHistory[navIndex];
     navIndex -= 1;
-    navExpected = navHistory[navIndex];
-    navigateToNote(navExpected);
+    const entry = navHistory[navIndex];
+    navExpected = entry.path;
+    applyNavEntry(entry, from);
   }
 
   function goForward() {
     if (navIndex >= navHistory.length - 1) return;
+    const from = navHistory[navIndex];
     navIndex += 1;
-    navExpected = navHistory[navIndex];
-    navigateToNote(navExpected);
+    const entry = navHistory[navIndex];
+    navExpected = entry.path;
+    applyNavEntry(entry, from);
   }
 
   let vaultPath = $derived(config.activeVaultPath ?? "");
@@ -543,9 +653,19 @@
   const rawPanes = $derived(collectPanes(layout.root));
   const primaryPaneId = $derived(rawPanes[0]?.id ?? null);
 
-  // The sidebar is the last view pane; never mistake a view opened in the
-  // central pane (e.g. the global graph) for the sidebar.
+  // The sidebar pane carries a stable `sidebar` flag; the heuristic below
+  // (last view pane) is only a fallback for layouts saved before the flag
+  // existed. Never mistake a view opened in the central pane (e.g. the
+  // global graph) for the sidebar.
   const sidebarPane = $derived.by(() => {
+    const flagged = rawPanes.filter((pane) => pane.sidebar);
+    if (flagged.length > 0) {
+      return (
+        flagged.find((pane) =>
+          pane.tabs.some((tab) => tab.kind === "view" && tab.view !== "global-graph")
+        ) ?? flagged[0]
+      );
+    }
     for (let index = rawPanes.length - 1; index >= 0; index -= 1) {
       const pane = rawPanes[index];
       if (pane.id === primaryPaneId) continue;
@@ -556,36 +676,34 @@
     return null;
   });
 
-  function withoutSidebarPane(
-    node: LayoutNode,
-    sidebarId: string | null
-  ): LayoutNode | null {
-    if (!sidebarId) return node;
-    if (node.type === "pane") {
-      return node.id === sidebarId ? null : node;
+  // Heal legacy layouts: once the heuristic identifies the sidebar, tag it
+  // so detection stays stable across future layout normalizations.
+  $effect(() => {
+    const sp = sidebarPane;
+    if (sp && !sp.sidebar) sp.sidebar = true;
+  });
+
+  $effect(() => {
+    if (isMobile && rightDrawerOpen && !sidebarPane) {
+      untrack(() => {
+        if (stashedSidebar) {
+          layout.attachRight(stashedSidebar);
+          stashedSidebar = null;
+        } else {
+          layout.attachRight(defaultSidebarPane());
+        }
+      });
     }
-    const mapped = node.children
-      .map((child, index) => ({
-        child: withoutSidebarPane(child, sidebarId),
-        size: node.sizes[index] ?? 100 / node.children.length,
-      }))
-      .filter(
-        (entry): entry is { child: LayoutNode; size: number } => entry.child !== null
-      );
-    if (mapped.length === 0) return null;
-    if (mapped.length === 1) return mapped[0].child;
-    const total = mapped.reduce((sum, entry) => sum + entry.size, 0) || 1;
-    return {
-      ...node,
-      children: mapped.map((entry) => entry.child),
-      sizes: mapped.map((entry) => (entry.size / total) * 100),
-    };
-  }
+  });
 
   let mobileRoot = $derived(
     isMobile
-      ? (withoutSidebarPane(layout.root, sidebarPane?.id ?? null) ?? emptyMobilePane)
+      ? (filterLayout(layout.root, (pane) => !pane.sidebar) ?? emptyMobilePane)
       : layout.root
+  );
+
+  let mobileSidebarRoot = $derived(
+    isMobile ? filterLayout(layout.root, (pane) => Boolean(pane.sidebar)) : null
   );
 
   let paletteNotes = $derived(
@@ -602,128 +720,72 @@
   );
   const layoutPresets = $derived<LayoutPreset[]>(settings.layoutPresets ?? []);
 
-  function parseHexRgb(hex: string): [number, number, number] {
-    const clean = hex.trim().replace(/^#/, "");
-    const full =
-      clean.length === 3
-        ? clean
-            .split("")
-            .map((c) => c + c)
-            .join("")
-        : clean;
-    if (!/^[0-9a-fA-F]{6}$/.test(full)) return [180, 83, 9];
-    return [
-      parseInt(full.slice(0, 2), 16),
-      parseInt(full.slice(2, 4), 16),
-      parseInt(full.slice(4, 6), 16),
-    ];
-  }
-
-  function mixRgb(
-    base: [number, number, number],
-    tint: [number, number, number],
-    weight: number
-  ): string {
-    const r = Math.round(base[0] * (1 - weight) + tint[0] * weight);
-    const g = Math.round(base[1] * (1 - weight) + tint[1] * weight);
-    const b = Math.round(base[2] * (1 - weight) + tint[2] * weight);
-    return `rgb(${r}, ${g}, ${b})`;
+  function resolveColorScheme(scheme: VaultSettings["colorScheme"]): "light" | "dark" {
+    if (scheme === "light" || scheme === "dark") return scheme;
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
 
   function applyVaultSettings(s: VaultSettings) {
     const root = document.documentElement;
-    let resolvedScheme: "light" | "dark";
-    if (s.colorScheme === "system") {
-      root.removeAttribute("data-color-scheme");
-      const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-      resolvedScheme = prefersDark ? "dark" : "light";
-    } else {
-      root.setAttribute("data-color-scheme", s.colorScheme);
-      resolvedScheme = s.colorScheme;
-    }
+    const resolvedScheme = resolveColorScheme(s.colorScheme);
+    root.setAttribute("data-color-scheme", resolvedScheme);
+    root.setAttribute("data-rn-color-mode", s.colorScheme);
+    void setStatusBarAppearance(resolvedScheme === "dark");
+    root.setAttribute("data-rn-mobile", isMobile ? "true" : "false");
     colorScheme = resolvedScheme;
 
-    const accent = parseHexRgb(s.accentColor);
-    const isDark = resolvedScheme === "dark";
-    const bg = isDark
-      ? mixRgb([20, 19, 17], accent, 0.04)
-      : mixRgb([250, 248, 245], accent, 0.03);
-    const fg = isDark
-      ? mixRgb([237, 233, 226], accent, 0.03)
-      : mixRgb([28, 25, 23], accent, 0.04);
+    const activeThemeObj = vaultThemes.find(
+      (t) =>
+        t.valid &&
+        (t.fileName === s.activeTheme || t.meta.id === s.activeTheme)
+    );
+    root.setAttribute("data-rn-theme", activeThemeObj ? activeThemeObj.meta.id : "default");
 
-    root.style.setProperty("--rn-accent", s.accentColor);
-    root.style.setProperty(
-      "--rn-accent-soft",
-      `rgba(${accent[0]}, ${accent[1]}, ${accent[2]}, ${isDark ? 0.16 : 0.12})`
-    );
-    root.style.setProperty("--ui-ring", s.accentColor);
-    root.style.setProperty("--ui-ring-border", s.accentColor);
-    root.style.setProperty("--ui-background", bg);
-    root.style.setProperty("--ui-foreground", fg);
-    root.style.setProperty("--ui-primary", fg);
-    root.style.setProperty("--ui-primary-foreground", bg);
-    root.style.setProperty(
-      "--rn-surface-elevated",
-      isDark
-        ? mixRgb([27, 25, 22], accent, 0.05)
-        : mixRgb([255, 255, 255], accent, 0.02)
-    );
-    root.style.setProperty(
-      "--rn-surface-sunken",
-      isDark
-        ? mixRgb([15, 14, 13], accent, 0.04)
-        : mixRgb([241, 238, 232], accent, 0.05)
-    );
-    root.style.setProperty(
-      "--ui-muted",
-      isDark
-        ? mixRgb([34, 31, 28], accent, 0.06)
-        : mixRgb([236, 232, 224], accent, 0.06)
-    );
-    root.style.setProperty(
-      "--ui-muted-foreground",
-      isDark
-        ? mixRgb([156, 149, 139], accent, 0.06)
-        : mixRgb([107, 101, 94], accent, 0.06)
-    );
-    root.style.setProperty(
-      "--ui-border",
-      isDark
-        ? mixRgb([46, 42, 37], accent, 0.08)
-        : mixRgb([222, 217, 208], accent, 0.09)
-    );
-    root.style.setProperty(
-      "--ui-input",
-      isDark
-        ? mixRgb([58, 53, 47], accent, 0.1)
-        : mixRgb([210, 204, 194], accent, 0.1)
-    );
-
-    root.style.setProperty("--rn-font-sans", s.fontFamily);
-    root.style.setProperty("--rn-font-serif", s.fontFamily);
-    root.style.setProperty("--rn-font-mono", s.fontFamily);
-    root.style.fontSize = `${s.uiFontSize}px`;
-    root.style.setProperty("--rn-editor-font-size", `${s.fontSize}px`);
-
-    let styleEl = document.getElementById("rn-user-css") as HTMLStyleElement | null;
-    if (!styleEl) {
-      styleEl = document.createElement("style");
-      styleEl.id = "rn-user-css";
-      document.head.appendChild(styleEl);
-    }
-    styleEl.textContent = s.customCss.trim()
-      ? `@layer rn-user {\n${s.customCss}\n}`
-      : "";
+    applyThemeCss(activeThemeObj ? activeThemeObj.css : "");
+    applySettingsVars({
+      uiFontSize: s.uiFontSize,
+      fontSize: s.fontSize,
+      fontFamily: s.fontFamily,
+      uiFontFamily: s.uiFontFamily ?? "",
+      textFontFamily: s.textFontFamily ?? "",
+      monoFontFamily: s.monoFontFamily ?? "",
+      accentColor: s.accentColor,
+      resolvedScheme,
+    });
+    applyUserSnippetsCss(vaultSnippets, s.enabledSnippets ?? []);
+    applyInlineUserCss(s.customCss);
   }
 
   async function handleUpdateSettings(next: VaultSettings) {
+    const prev = settings;
     settings = next;
     applyVaultSettings(next);
-    if (vaultPath) {
+    if (vaultPath && baseSettings) {
+      const persisted = await persistLayeredSettings({
+        vaultPath,
+        device: appliedSettingsDevice,
+        prev,
+        next,
+        base: baseSettings,
+        partials: devicePartials,
+      });
+      baseSettings = persisted.base;
+      devicePartials = persisted.partials;
+    } else if (vaultPath) {
       await writeVaultSettings(vaultPath, next);
     }
   }
+
+  // Re-resolve the effective settings when the form factor changes
+  // (desktop ↔ tablet ↔ mobile), e.g. on window resize/orientation change.
+  $effect(() => {
+    const device = settingsDevice;
+    if (!layeredSettingsLoaded || !baseSettings) return;
+    if (device === appliedSettingsDevice) return;
+    appliedSettingsDevice = device;
+    settings = resolveLayeredSettings({ base: baseSettings, partials: devicePartials, device });
+    applyVaultSettings(settings);
+  });
 
   $effect(() => {
     // A drag can end anywhere (or after its source pane re-rendered), so the
@@ -888,7 +950,11 @@
     };
 
     const onStart = (event: TouchEvent) => {
-      if (event.defaultPrevented || event.touches.length !== 1) {
+      if (
+        event.defaultPrevented ||
+        event.touches.length !== 1 ||
+        document.body.dataset.rnTabDragging
+      ) {
         resetGesture();
         return;
       }
@@ -1093,12 +1159,9 @@
   onMount(async () => {
     try {
       backButtonListener = await onBackButtonPress(({ canGoBack }) => {
-        if (leftDrawerOpen || rightDrawerOpen || vaultMenuOpen) {
-          leftDrawerOpen = false;
-          rightDrawerOpen = false;
-          vaultMenuOpen = false;
-          return;
-        }
+        // Modals/settings (stackDepth) outrank the drawers beneath them:
+        // settings is opened from inside the drawer, which stays open
+        // underneath — closing it first made the first back press a no-op.
         if (stackDepth > 0) {
           if (pushedDepth > 0 && canGoBack) {
             pushedDepth -= 1;
@@ -1110,6 +1173,16 @@
             }
           }
           popTopModalLayer();
+          return;
+        }
+        if (leftDrawerOpen || rightDrawerOpen || vaultMenuOpen) {
+          leftDrawerOpen = false;
+          rightDrawerOpen = false;
+          vaultMenuOpen = false;
+          return;
+        }
+        if (navIndex > 0) {
+          goBack();
           return;
         }
         if (canGoBack) {
@@ -1126,8 +1199,14 @@
       // Back-button handling is Android-only.
     }
 
-    unlistenVaultEvents = await listen<string[]>("vault-fs-changed", (event) => {
-      const paths = event.payload ?? [];
+    unlistenVaultEvents = await listen<unknown>("vault-fs-changed", (event) => {
+      const raw = event.payload;
+      const paths = Array.isArray(raw)
+        ? raw.map((p) => String(p).replace(/\\/g, "/"))
+        : typeof raw === "string" && raw
+          ? [raw.replace(/\\/g, "/")]
+          : [];
+      notifyPreviewFileChanged(paths);
       if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
         void refreshVaultFonts();
       }
@@ -1137,29 +1216,68 @@
       ) {
         return;
       }
-      scheduleTreeRefresh();
+      if (!isSelfOnlyFsChange(paths)) {
+        scheduleTreeRefresh();
+      }
       scheduleTabReload();
     });
 
+    unlistenAssetEvents = await listen<string[]>("vault-assets-changed", (event) => {
+      const paths = (event.payload ?? []).map((p) => p.replace(/\\/g, "/"));
+      if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
+        scheduleAssetRefresh("fonts");
+      }
+      if (paths.some((p) => p.includes("/.riddlenote/themes") || p.includes("/.riddlenote/snippets"))) {
+        scheduleAssetRefresh("styles");
+      }
+    });
+
     await refreshVaultFonts();
+    await refreshVaultThemesAndSnippets();
 
     try {
       if (vaultPath) {
-        const loaded = await readVaultSettings(vaultPath);
-        settings = loaded;
-        viewMode = loaded.defaultViewMode === "preview" ? "preview" : "edit";
-        applyVaultSettings(loaded);
+        const device = untrack(() => settingsDevice);
+        const loaded = await loadLayeredSettings(vaultPath, device);
+        baseSettings = loaded.base;
+        devicePartials = loaded.partials;
+        appliedSettingsDevice = device;
+        layeredSettingsLoaded = true;
+        settings = loaded.settings;
+        viewMode = loaded.settings.defaultViewMode === "preview" ? "preview" : "edit";
+        applyVaultSettings(loaded.settings);
       }
     } catch {
       applyVaultSettings(settings);
     }
 
-    await refreshTree();
-    await refreshCollabState(
+    try {
+      await refreshTree();
+    } catch (err) {
+      console.error("[RN_WS] refreshTree failed", err);
+      statusMsg = String(err);
+    }
+    const collabReady = await refreshCollabState(
       vaultPath,
       config.sync.deviceName,
       config.sync.avatarId
     );
+    if (!collabReady && vaultPath) {
+      collabRetryTimer = setInterval(() => {
+        if (collabStore.localNodeId || !vaultPath) {
+          if (collabRetryTimer) {
+            clearInterval(collabRetryTimer);
+            collabRetryTimer = null;
+          }
+          return;
+        }
+        void refreshCollabState(
+          vaultPath,
+          config.sync.deviceName,
+          config.sync.avatarId
+        );
+      }, 3000);
+    }
     const handleInviteUrls = (urls: string[]) => {
       for (const url of urls) {
         if (url.startsWith("riddlenote://invite") && vaultPath) {
@@ -1191,15 +1309,22 @@
     } catch {
       // Deep-link listener unavailable in plain browser dev mode.
     }
-    unlistenCollabEvents = await listen("collab-state-changed", () => {
-      if (vaultPath) {
-        void refreshCollabState(
-          vaultPath,
-          config.sync.deviceName,
-          config.sync.avatarId
-        );
+    unlistenCollabEvents = await listen<CollabStateResponse | null>(
+      "collab-state-changed",
+      (event) => {
+        if (event.payload && event.payload.localNodeId) {
+          applyCollabState(event.payload);
+          return;
+        }
+        if (vaultPath) {
+          void refreshCollabState(
+            vaultPath,
+            config.sync.deviceName,
+            config.sync.avatarId
+          );
+        }
       }
-    });
+    );
     const unlistenRevoked = await listen<{
       shareId: string;
       shareName: string;
@@ -1247,6 +1372,12 @@
         statusMsg = `Sync ${r.shareName}: ${r.updatedFiles.length} down, ${r.pushedFiles?.length ?? 0} up, ${r.mergedFiles.length} merged`;
       }
     });
+    unlistenCollabStatus = await listen<SyncStatusPayload>(
+      "collab-sync-status",
+      (event) => {
+        if (event.payload) setSyncStatus(event.payload);
+      }
+    );
     await index.load(vaultPath, entries);
     await restoreLayout();
     workspaceRestored = true;
@@ -1286,13 +1417,72 @@
     }
   }
 
+  async function refreshVaultThemesAndSnippets() {
+    if (!vaultPath) {
+      vaultThemes = [];
+      vaultSnippets = [];
+      clearVaultThemesAndSnippets();
+      return;
+    }
+    try {
+      const [themes, snippets] = await Promise.all([
+        loadVaultThemes(vaultPath),
+        loadVaultSnippets(vaultPath),
+      ]);
+      vaultThemes = themes;
+      vaultSnippets = snippets;
+      applyVaultSettings(settings);
+    } catch {
+      // Ignore theme/snippet load errors so workspace startup continues.
+    }
+  }
+
   async function refreshTree(forceIndex = false) {
     if (!vaultPath) return;
     entries = await listVaultTree(vaultPath);
+    if (workspaceRestored) {
+      const existingPaths = new Set(
+        entries.filter((e) => !e.isDir).map((e) => e.relPath)
+      );
+      const missingIds = layout.tabIdsMatching(
+        (relPath) =>
+          !existingPaths.has(relPath) &&
+          !tabs.find((t) => t.relPath === relPath)?.dirty
+      );
+      if (missingIds.length > 0) {
+        for (const tabId of missingIds) {
+          const isShellPane = layout.findPaneByTab(tabId)?.id === shellPaneId;
+          layout.removeTab(tabId, isShellPane, shellPaneId ?? undefined);
+        }
+        tabs = tabs.filter(
+          (tab) => tab.dirty || existingPaths.has(tab.relPath)
+        );
+        syncActiveNote();
+      }
+    }
     void index.load(vaultPath, entries, forceIndex);
   }
 
   let treeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let assetFontRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let assetStyleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let collabRetryTimer: ReturnType<typeof setInterval> | null = null;
+
+  function scheduleAssetRefresh(kind: "fonts" | "styles") {
+    if (kind === "fonts") {
+      if (assetFontRefreshTimer) clearTimeout(assetFontRefreshTimer);
+      assetFontRefreshTimer = setTimeout(() => {
+        assetFontRefreshTimer = null;
+        void refreshVaultFonts();
+      }, 250);
+    } else {
+      if (assetStyleRefreshTimer) clearTimeout(assetStyleRefreshTimer);
+      assetStyleRefreshTimer = setTimeout(() => {
+        assetStyleRefreshTimer = null;
+        void refreshVaultThemesAndSnippets();
+      }, 250);
+    }
+  }
 
   function scheduleTreeRefresh() {
     if (treeRefreshTimer) clearTimeout(treeRefreshTimer);
@@ -1303,62 +1493,178 @@
   }
 
   let tabReloadTimer: ReturnType<typeof setTimeout> | null = null;
+  let tabReloadRunning = false;
+  let tabReloadQueued = false;
 
   function scheduleTabReload() {
     if (tabReloadTimer) clearTimeout(tabReloadTimer);
     tabReloadTimer = setTimeout(() => {
       tabReloadTimer = null;
       void reloadCleanTabs();
-    }, 350);
+    }, 250);
   }
 
-  const recentLocalWrites = new Map<string, number>();
+  const inFlightSaves = new Set<string>();
+  const queuedSaves = new Set<string>();
+  const lastLocalWrites = new Map<string, number>();
+  const pendingEdits = new Set<string>();
+  const editorFlushers = new Map<string, Set<() => void>>();
+
+  function registerEditorFlush(relPath: string, flush: () => void): () => void {
+    let set = editorFlushers.get(relPath);
+    if (!set) {
+      set = new Set();
+      editorFlushers.set(relPath, set);
+    }
+    set.add(flush);
+    return () => {
+      const current = editorFlushers.get(relPath);
+      if (!current) return;
+      current.delete(flush);
+      if (current.size === 0) editorFlushers.delete(relPath);
+    };
+  }
+
+  function flushEditorsForPath(relPath: string) {
+    const set = editorFlushers.get(relPath);
+    if (!set) return;
+    for (const flush of [...set]) flush();
+  }
+
+  function setTabPendingEdit(relPath: string, pending: boolean) {
+    if (pending) {
+      pendingEdits.add(relPath);
+      statusMsg = "Saving…";
+      if (!saveTimers.has(relPath) && !inFlightSaves.has(relPath)) {
+        saveTimers.set(
+          relPath,
+          setTimeout(() => {
+            saveTimers.delete(relPath);
+            void persistTab(relPath);
+          }, 1000)
+        );
+      }
+    } else {
+      pendingEdits.delete(relPath);
+    }
+  }
+
+  function isSelfOnlyFsChange(paths: string[]): boolean {
+    if (paths.length === 0 || !vaultPath) return false;
+    const prefix = `${vaultPath.replace(/\\/g, "/").replace(/\/+$/, "")}/`;
+    const now = Date.now();
+    const existingFiles = new Set(
+      entries.filter((e) => !e.isDir).map((e) => e.relPath)
+    );
+    return paths.every((rawPath) => {
+      const norm = rawPath.replace(/\\/g, "/");
+      if (!norm.startsWith(prefix)) return false;
+      const rel = norm.slice(prefix.length);
+      if (!existingFiles.has(rel)) return false;
+      if (inFlightSaves.has(rel)) return true;
+      const at = lastLocalWrites.get(rel);
+      return Boolean(at && now - at < 1500);
+    });
+  }
 
   async function reloadCleanTabs() {
     if (!vaultPath) return;
-    const now = Date.now();
-    const next = [...tabs];
-    let changed = false;
-    for (let i = 0; i < next.length; i++) {
-      const tab = next[i];
-      if (tab.dirty) continue;
-      const lastWrite = recentLocalWrites.get(tab.relPath) ?? 0;
-      if (now - lastWrite < 2000) continue;
-      const share = findShareForPath(tab.relPath);
-      if (share) {
-        const shareRel = shareRelativePath(share, tab.relPath);
-        const liveWithPeer = collabStore.peerStatuses.some(
-          (p) => p.online && p.openFiles?.[share.id] === shareRel
-        );
-        if (liveWithPeer) continue;
-      }
-      if (tab.relPath.toLowerCase().endsWith(".pdf")) continue;
-      try {
-        const content = await readVaultFile(vaultPath, tab.relPath);
-        if (content !== tab.content) {
-          next[i] = { ...tab, content, savedContent: content };
-          index.setContent(tab.relPath, content);
-          changed = true;
+    if (tabReloadRunning) {
+      tabReloadQueued = true;
+      return;
+    }
+    tabReloadRunning = true;
+    try {
+      const candidates = tabs.filter(
+        (tab) =>
+          !tab.dirty &&
+          !pendingEdits.has(tab.relPath) &&
+          !inFlightSaves.has(tab.relPath) &&
+          !tab.relPath.toLowerCase().endsWith(".pdf")
+      );
+      for (const candidate of candidates) {
+        const share = findShareForPath(candidate.relPath);
+        if (share) {
+          const shareRel = shareRelativePath(share, candidate.relPath);
+          const liveWithPeer = collabStore.peerStatuses.some(
+            (p) => p.online && p.openFiles?.[share.id] === shareRel
+          );
+          if (liveWithPeer) continue;
         }
-      } catch {
-        // File was removed or renamed; leave the tab as it is.
+        try {
+          const content = await readVaultFile(vaultPath, candidate.relPath);
+          const current = tabs.find((t) => t.relPath === candidate.relPath);
+          if (
+            !current ||
+            current.dirty ||
+            pendingEdits.has(candidate.relPath) ||
+            inFlightSaves.has(candidate.relPath)
+          ) {
+            continue;
+          }
+          if (content !== current.content) {
+            tabs = tabs.map((t) =>
+              t.relPath === candidate.relPath &&
+              !t.dirty &&
+              !pendingEdits.has(candidate.relPath)
+                ? {
+                    ...t,
+                    content,
+                    savedContent: content,
+                    externalVersion: (t.externalVersion ?? 0) + 1,
+                  }
+                : t
+            );
+            index.setContent(candidate.relPath, content);
+          }
+        } catch {
+          // File was removed or renamed; leave the tab as it is.
+        }
+      }
+    } finally {
+      tabReloadRunning = false;
+      if (tabReloadQueued) {
+        tabReloadQueued = false;
+        void reloadCleanTabs();
       }
     }
-    if (changed) tabs = next;
   }
 
   let unlistenVaultEvents: (() => void) | null = null;
+  let unlistenAssetEvents: (() => void) | null = null;
   let unlistenCollabEvents: (() => void) | null = null;
   let unlistenCollabPresence: (() => void) | null = null;
   let unlistenCollabJoin: (() => void) | null = null;
   let unlistenCollabSync: (() => void) | null = null;
+  let unlistenCollabStatus: (() => void) | null = null;
   let backButtonListener: Awaited<ReturnType<typeof onBackButtonPress>> | null =
     null;
 
+  $effect(() => {
+    const scheme = settings.colorScheme;
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onSystemChange = () => {
+      if (scheme === "system") applyVaultSettings(settings);
+    };
+    mq.addEventListener("change", onSystemChange);
+    return () => mq.removeEventListener("change", onSystemChange);
+  });
+
+  $effect(() => {
+    const mobileFlag = isMobile ? "true" : "false";
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-rn-mobile", mobileFlag);
+    }
+  });
+
   onDestroy(() => {
+    if (getActiveVaultIndex() === index) setActiveVaultIndex(null);
     saveLayoutToBrowser();
     unlistenVaultEvents?.();
     unlistenVaultEvents = null;
+    unlistenAssetEvents?.();
+    unlistenAssetEvents = null;
     unlistenCollabEvents?.();
     unlistenCollabEvents = null;
     unlistenCollabPresence?.();
@@ -1367,12 +1673,18 @@
     unlistenCollabJoin = null;
     unlistenCollabSync?.();
     unlistenCollabSync = null;
+    unlistenCollabStatus?.();
+    unlistenCollabStatus = null;
     clearPresence();
     clearVaultFonts();
+    clearVaultThemesAndSnippets();
     void backButtonListener?.unregister();
     backButtonListener = null;
     if (treeRefreshTimer) clearTimeout(treeRefreshTimer);
     if (tabReloadTimer) clearTimeout(tabReloadTimer);
+    if (assetFontRefreshTimer) clearTimeout(assetFontRefreshTimer);
+    if (assetStyleRefreshTimer) clearTimeout(assetStyleRefreshTimer);
+    if (collabRetryTimer) clearInterval(collabRetryTimer);
     for (const timer of saveTimers.values()) clearTimeout(timer);
     for (const timer of indexTimers.values()) clearTimeout(timer);
   });
@@ -1453,34 +1765,70 @@
       clearTimeout(timer);
       saveTimers.delete(relPath);
     }
+    flushEditorsForPath(relPath);
+    if (inFlightSaves.has(relPath)) {
+      queuedSaves.add(relPath);
+      return;
+    }
     const target = tabs.find((tab) => tab.relPath === relPath);
     if (!target || !vaultPath || !target.dirty) return;
     const contentToSave = target.content;
-    recentLocalWrites.set(relPath, Date.now());
-    await writeVaultFile(vaultPath, relPath, contentToSave);
-    tabs = tabs.map((tab) =>
-      tab.relPath === relPath && tab.content === contentToSave
-        ? { ...tab, savedContent: contentToSave, dirty: false }
-        : tab
-    );
-    statusMsg = `Saved ${relPath}`;
+    inFlightSaves.add(relPath);
+    lastLocalWrites.set(relPath, Date.now());
+    try {
+      await writeVaultFile(vaultPath, relPath, contentToSave);
+      lastLocalWrites.set(relPath, Date.now());
+      tabs = tabs.map((tab) => {
+        if (tab.relPath !== relPath) return tab;
+        const dirty = tab.content !== contentToSave || pendingEdits.has(relPath);
+        return { ...tab, savedContent: contentToSave, dirty };
+      });
+    } catch (err) {
+      statusMsg = `Save failed: ${String(err)}`;
+    } finally {
+      inFlightSaves.delete(relPath);
+    }
+    const needImmediateResave = queuedSaves.delete(relPath);
+    flushEditorsForPath(relPath);
+    const current = tabs.find((tab) => tab.relPath === relPath);
+    const stillDirty = Boolean(current?.dirty || pendingEdits.has(relPath));
+    if (stillDirty && !saveTimers.has(relPath)) {
+      if (needImmediateResave) {
+        void persistTab(relPath);
+      } else {
+        saveTimers.set(
+          relPath,
+          setTimeout(() => {
+            saveTimers.delete(relPath);
+            void persistTab(relPath);
+          }, 1000)
+        );
+      }
+    } else if (!stillDirty) {
+      statusMsg = `Saved ${relPath}`;
+    }
   }
 
   function updateContent(relPath: string, next: string) {
-    tabs = tabs.map((tab) =>
-      tab.relPath === relPath
-        ? { ...tab, content: next, dirty: next !== tab.savedContent }
-        : tab
-    );
-    statusMsg = "Saving…";
-    if (!saveTimers.has(relPath)) {
-      saveTimers.set(
-        relPath,
-        setTimeout(() => {
-          saveTimers.delete(relPath);
-          void persistTab(relPath);
-        }, 1200)
-      );
+    pendingEdits.delete(relPath);
+    let becameDirty = false;
+    tabs = tabs.map((tab) => {
+      if (tab.relPath !== relPath) return tab;
+      const dirty = next !== tab.savedContent;
+      becameDirty = dirty;
+      return { ...tab, content: next, dirty };
+    });
+    if (becameDirty) {
+      statusMsg = "Saving…";
+      if (!saveTimers.has(relPath) && !inFlightSaves.has(relPath)) {
+        saveTimers.set(
+          relPath,
+          setTimeout(() => {
+            saveTimers.delete(relPath);
+            void persistTab(relPath);
+          }, 1000)
+        );
+      }
     }
     const existingIndexTimer = indexTimers.get(relPath);
     if (existingIndexTimer) clearTimeout(existingIndexTimer);
@@ -1516,6 +1864,11 @@
 
   function ensureSidebarPane(): PaneNode {
     if (sidebarPane) return sidebarPane;
+    if (stashedSidebar) {
+      layout.attachRight(stashedSidebar);
+      stashedSidebar = null;
+      return sidebarPane ?? defaultSidebarPane();
+    }
     const pane = defaultSidebarPane();
     layout.attachRight(pane);
     return pane;
@@ -1542,11 +1895,14 @@
 
   function toggleSidebarViews() {
     if (isMobile) {
+      if (!rightDrawerOpen && !sidebarPane) {
+        ensureSidebarPane();
+      }
       rightDrawerOpen = !rightDrawerOpen;
       return;
     }
     if (sidebarPane) {
-      stashedSidebar = layout.detachPane(sidebarPane.id);
+      stashedSidebar = detachSidebar(layout);
     } else if (stashedSidebar) {
       layout.attachRight(stashedSidebar);
       stashedSidebar = null;
@@ -1587,17 +1943,15 @@
       }
       return;
     }
-    if (isMobile) {
-      mobileView = view;
-      rightDrawerOpen = true;
-      return;
-    }
     const sidebar = ensureSidebarPane();
     const existing = sidebar.tabs.find(
       (tab) => tab.kind === "view" && tab.view === view
     );
     if (existing) layout.setActive(sidebar.id, existing.id);
     else layout.addTab(sidebar.id, makeViewTab(view));
+    if (isMobile) {
+      rightDrawerOpen = true;
+    }
   }
 
   function splitActive(side: "left" | "right" | "top" | "bottom") {
@@ -1766,6 +2120,8 @@
     openNote: openFile,
     openWikilink: handleOpenWikilink,
     updateContent,
+    setTabPendingEdit,
+    registerEditorFlush,
     saveTab: (relPath) => {
       void persistTab(relPath);
     },
@@ -1815,6 +2171,9 @@
         heading: headingPart,
         nonce: ++headingNonce,
       };
+      // Record the section jump as a history entry so back/forward
+      // (appbar and Android system back) retrace it like browser history.
+      pushNavEntry({ path: targetRelPath, heading: headingPart });
     }
   }
 
@@ -1864,6 +2223,7 @@
         activeTabId: nextTabs.some((tab) => tab.id === raw.activeTabId)
           ? (raw.activeTabId as string)
           : (nextTabs[0]?.id ?? null),
+        ...(raw.sidebar === true ? { sidebar: true } : {}),
       };
     }
     if (raw.type === "split") {
@@ -2179,6 +2539,7 @@
 
   function handleTreeItemClick(e: MouseEvent, entry: VaultEntry) {
     e.stopPropagation();
+    if (renamingEntry?.relPath === entry.relPath) return;
     fileCtxMenu = null;
 
     if (e.ctrlKey || e.metaKey || multiSelectMode) {
@@ -2225,7 +2586,7 @@
   async function moveSelectedEntries(sources: string[], destDir: string) {
     if (!vaultPath || !canDropInto(sources, destDir)) return;
     for (const tab of tabs) {
-      if (tab.dirty) await persistTab(tab.relPath);
+      if (tab.dirty || pendingEdits.has(tab.relPath)) await persistTab(tab.relPath);
     }
     try {
       const moved = await moveVaultEntries(vaultPath, sources, destDir);
@@ -2259,6 +2620,9 @@
       selectionAnchor = entry.relPath;
     }
     draggedPaths = sources;
+    // Single-file drags can be dropped onto editor panes to open/split.
+    explorerDrag.current =
+      sources.length === 1 && !entry.isDir ? { relPath: entry.relPath } : null;
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("text/plain", sources.join("\n"));
@@ -2266,6 +2630,14 @@
   }
 
   function handleTreeDragOver(e: DragEvent, targetDir: string) {
+    // External file drags are handled via Tauri's native drag-drop events
+    // (below); still claim the gesture so the webview never navigates.
+    if (e.dataTransfer?.types.includes("Files")) {
+      e.preventDefault();
+      e.stopPropagation();
+      dropTarget = targetDir;
+      return;
+    }
     if (!canDropInto(draggedPaths, targetDir)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -2276,6 +2648,15 @@
   }
 
   async function handleTreeDrop(e: DragEvent, targetDir: string) {
+    if (e.dataTransfer?.types.includes("Files")) {
+      // Native handler (onDragDropEvent) performs the copy; just stop the
+      // webview's default drop navigation.
+      e.preventDefault();
+      e.stopPropagation();
+      draggedPaths = [];
+      dropTarget = null;
+      return;
+    }
     const sources = [...draggedPaths];
     draggedPaths = [];
     dropTarget = null;
@@ -2288,7 +2669,129 @@
   function handleTreeDragEnd() {
     draggedPaths = [];
     dropTarget = null;
+    clearExplorerDrag();
   }
+
+  // External files dropped onto the window (native Tauri drag-drop; the
+  // webview's HTML5 File objects carry no filesystem path). With
+  // dragDropEnabled:false this used to fall through to the webview's
+  // default drop navigation and blow away the app page.
+  let dragDropScaleFactor = 1;
+
+  function dropDirAtPosition(position: { x: number; y: number }): string | null {
+    const x = position.x / dragDropScaleFactor;
+    const y = position.y / dragDropScaleFactor;
+    for (const el of document.elementsFromPoint(x, y)) {
+      const host = el.closest<HTMLElement>("[data-rn-drop-dir]");
+      if (host) return host.getAttribute("data-rn-drop-dir") ?? "";
+    }
+    return null;
+  }
+
+  async function finishImport(copied: string[], destDir: string) {
+    if (copied.length === 0) return;
+    if (destDir) expandedDirs = { ...expandedDirs, [destDir]: true };
+    await refreshTree();
+    selectedPaths = copied;
+    statusMsg =
+      copied.length === 1 ? `Imported ${copied[0]}` : `Imported ${copied.length} items`;
+  }
+
+  async function importFiles(destDir = "") {
+    if (!vaultPath) return;
+    importDestDir = destDir;
+    fileCtxMenu = null;
+    emptyExplorerCtxMenu = null;
+    // Mobile pickers return File objects (no paths): go through the hidden
+    // file input and write bytes. Desktop uses the native dialog + copy.
+    if (isMobile) {
+      importFileInput?.click();
+      return;
+    }
+    try {
+      const paths = await pickImportPaths();
+      if (paths.length === 0) return;
+      const copied = await copyExternalFilesToVault(vaultPath, paths, destDir);
+      await finishImport(copied, destDir);
+    } catch (err) {
+      statusMsg = `Import failed: ${String(err)}`;
+    }
+  }
+
+  async function handleImportInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = [...(input.files ?? [])];
+    input.value = "";
+    if (!vaultPath || files.length === 0) return;
+    const destDir = importDestDir;
+    try {
+      const copied: string[] = [];
+      for (const file of files) {
+        copied.push(
+          await importFileBytes(vaultPath, destDir, file.name, await file.arrayBuffer())
+        );
+      }
+      await finishImport(copied, destDir);
+    } catch (err) {
+      statusMsg = `Import failed: ${String(err)}`;
+    }
+  }
+
+  async function handleExternalDragDrop(event: { payload: DragDropEvent }) {
+    const payload = event.payload;
+    if (payload.type === "leave") {
+      dropTarget = null;
+      return;
+    }
+    if (payload.type === "enter" && dragDropScaleFactor === 1) {
+      try {
+        dragDropScaleFactor = await getCurrentWindow().scaleFactor();
+      } catch {
+        // keep 1
+      }
+    }
+    const dir = dropDirAtPosition(payload.position);
+    if (payload.type === "drop") {
+      dropTarget = null;
+      // Only import when dropped onto the explorer; elsewhere (editor,
+      // settings…) the drop is simply absorbed instead of navigating.
+      if (dir === null || !vaultPath || payload.paths.length === 0) return;
+      try {
+        const copied = await copyExternalFilesToVault(vaultPath, payload.paths, dir);
+        await finishImport(copied, dir);
+      } catch (err) {
+        statusMsg = `Import failed: ${String(err)}`;
+      }
+      return;
+    }
+    // enter/over: highlight the hovered explorer folder (if any).
+    dropTarget = dir;
+  }
+
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        dragDropScaleFactor = await getCurrentWindow().scaleFactor();
+      } catch {
+        // keep 1
+      }
+      try {
+        const fn = await getCurrentWebview().onDragDropEvent((event) => {
+          void handleExternalDragDrop(event);
+        });
+        if (disposed) fn();
+        else unlisten = fn;
+      } catch {
+        // Native drag-drop unavailable (e.g. browser dev without Tauri).
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
 
   function requestDeleteEntries(targets: VaultEntry[]) {
     fileCtxMenu = null;
@@ -2323,23 +2826,49 @@
       targets.some(
         (t) => path === t.relPath || (t.isDir && path.startsWith(`${t.relPath}/`))
       );
-    await deleteVaultEntries(vaultPath, rels);
-    for (const tabId of layout.tabIdsMatching(isDeleted)) {
-      const isShellPane = layout.findPaneByTab(tabId)?.id === shellPaneId;
-      layout.removeTab(tabId, isShellPane, shellPaneId ?? undefined);
+    for (const [rel, timer] of saveTimers.entries()) {
+      if (isDeleted(rel)) {
+        clearTimeout(timer);
+        saveTimers.delete(rel);
+      }
     }
-    tabs = tabs.filter((tab) => !isDeleted(tab.relPath));
-    syncActiveNote();
-    selectedPaths = selectedPaths.filter((p) => !isDeleted(p));
-    await refreshTree();
-    statusMsg =
-      targets.length === 1
-        ? `Deleted ${targets[0].relPath}`
-        : `Deleted ${targets.length} items`;
+    for (const [rel, timer] of indexTimers.entries()) {
+      if (isDeleted(rel)) {
+        clearTimeout(timer);
+        indexTimers.delete(rel);
+      }
+    }
+    try {
+      await deleteVaultEntries(vaultPath, rels);
+      for (const tabId of layout.tabIdsMatching(isDeleted)) {
+        const isShellPane = layout.findPaneByTab(tabId)?.id === shellPaneId;
+        layout.removeTab(tabId, isShellPane, shellPaneId ?? undefined);
+      }
+      for (const tab of tabs) {
+        if (isDeleted(tab.relPath)) index.forget(tab.relPath);
+      }
+      tabs = tabs.filter((tab) => !isDeleted(tab.relPath));
+      syncActiveNote();
+      selectedPaths = selectedPaths.filter((p) => !isDeleted(p));
+      await refreshTree();
+      statusMsg =
+        targets.length === 1
+          ? `Deleted ${targets[0].relPath}`
+          : `Deleted ${targets.length} items`;
+    } catch (err) {
+      statusMsg = `Delete failed: ${String(err)}`;
+    }
   }
 
   function startRename(entry: VaultEntry) {
     fileCtxMenu = null;
+    // On mobile the inline input's programmatic focus won't summon the
+    // soft keyboard in the WebView; use the rename dialog there instead
+    // (same flow as the editor's three-dot Rename, which works).
+    if (isMobile) {
+      requestRenameFile(entry.relPath);
+      return;
+    }
     renamingEntry = entry;
     renameValue = entry.name;
   }
@@ -2411,13 +2940,14 @@
 
   async function copyEntryPath(entry: VaultEntry) {
     fileCtxMenu = null;
-    await navigator.clipboard.writeText(entry.relPath);
-    statusMsg = `Copied path: ${entry.relPath}`;
+    statusMsg = (await writeClipboardText(entry.relPath))
+      ? `Copied path: ${entry.relPath}`
+      : "Copy failed: clipboard unavailable";
   }
 
   async function persistWorkspaceBeforeLeave() {
     for (const tab of tabs) {
-      if (tab.dirty) await persistTab(tab.relPath);
+      if (tab.dirty || pendingEdits.has(tab.relPath)) await persistTab(tab.relPath);
     }
     saveLayoutToBrowser();
   }
@@ -2440,9 +2970,34 @@
     }
   }
 
-  async function forgetVaultFromList(path: string) {
+  async function openVaultManager() {
+    vaultManagerOpen = true;
+    if (!defaultVaultParent) {
+      try {
+        defaultVaultParent = await getDefaultVaultParent();
+      } catch {
+        defaultVaultParent = "";
+      }
+    }
+  }
+
+  function requestForgetVault(vault: { name: string; path: string }) {
+    const isInternal = Boolean(
+      defaultVaultParent &&
+        (vault.path.startsWith(`${defaultVaultParent}/`) ||
+          vault.path.startsWith(`${defaultVaultParent}\\`))
+    );
+    vaultDeleteTarget = { name: vault.name, path: vault.path, isInternal };
+    vaultDeleteConfirmOpen = true;
+  }
+
+  async function confirmForgetVault() {
+    const target = vaultDeleteTarget;
+    vaultDeleteConfirmOpen = false;
+    vaultDeleteTarget = null;
+    if (!target) return;
     try {
-      const next = await forgetVault(path);
+      const next = await forgetVault(target.path, target.isInternal);
       onConfigChange(next);
     } catch (error) {
       statusMsg = String(error);
@@ -2459,10 +3014,32 @@
     } else if ((event.ctrlKey || event.metaKey) && event.key === ",") {
       event.preventDefault();
       settingsOpen = !settingsOpen;
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "w") {
+      // Leave word-delete to plain text inputs; close the active tab
+      // everywhere else (including the CodeMirror/table surfaces).
+      const target = event.target;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        return;
+      }
+      event.preventDefault();
+      const focusedPane = layout.pane(layout.focusedPaneId);
+      const activeTab = focusedPane?.tabs.find(
+        (entry) => entry.id === focusedPane.activeTabId
+      );
+      // The right sidebar's own components can't be closed (duplicates of
+      // them in main panes still can).
+      const isSidebarMain =
+        activeTab?.kind === "view" &&
+        sidebarPane !== null &&
+        focusedPane?.id === sidebarPane.id;
+      if (activeTab && !isSidebarMain) closeTab(activeTab);
     }
   }
   function focusOnMount(node: HTMLInputElement) {
-    queueMicrotask(() => node.focus());
+    queueMicrotask(() => {
+      node.focus();
+      node.select();
+    });
   }
 </script>
 
@@ -2526,7 +3103,6 @@
         <span>New Note</span>
       </Button>
       <Button
-        class="rn-button-accent"
         onclick={() => openShareDialog({ scope: "folder", targetPath: "" })}
       >
         <ShareNetwork size={14} />
@@ -2547,7 +3123,7 @@
   }}
   onblur={() => {
     for (const tab of tabs) {
-      if (tab.dirty) persistTab(tab.relPath);
+      if (tab.dirty || pendingEdits.has(tab.relPath)) void persistTab(tab.relPath);
     }
   }}
 />
@@ -2564,7 +3140,7 @@
         title="Toggle files panel"
         onclick={() => (leftDrawerOpen = !leftDrawerOpen)}
       >
-        <SidebarSimple size={15} />
+        <SidebarSimple size="1em" />
       </button>
     {/if}
     <button
@@ -2574,7 +3150,7 @@
       title="Command palette (Ctrl P)"
       onclick={() => (paletteOpen = true)}
     >
-      <MagnifyingGlass size={15} />
+      <MagnifyingGlass size="1em" />
     </button>
   {/if}
 {/snippet}
@@ -2601,7 +3177,7 @@
         notificationsOpen = !notificationsOpen;
       }}
     >
-      <Bell size={15} />
+      <Bell size="1em" />
       {#if notificationCount > 0}
         <span class="rn-notif-badge">{notificationCount > 9 ? "9+" : notificationCount}</span>
       {/if}
@@ -2610,12 +3186,13 @@
       type="button"
       class="rn-icon-btn"
       data-rn-active={rightSidebarOpen}
+      data-rn-drawer-toggle="right"
       aria-label="Toggle sidebar views"
       aria-pressed={rightSidebarOpen}
       title="Toggle sidebar views"
       onclick={toggleSidebarViews}
     >
-      <SquaresFour size={15} />
+      <SidebarSimple class="rn-icon-flip-x" size="1em" />
     </button>
   {/if}
 {/snippet}
@@ -2658,7 +3235,7 @@
             role="menuitem"
             onclick={() => {
               vaultMenuOpen = false;
-              vaultManagerOpen = true;
+              void openVaultManager();
             }}
           >
             <FolderOpen size={14} />
@@ -2677,14 +3254,18 @@
         settingsOpen = true;
       }}
     >
-      <Gear size={15} />
+      <Gear size="1em" />
     </button>
   </div>
 {/snippet}
 
-<div id="rn-workspace" data-rn-chrome-hidden={mobileChromeHidden}>
+<div
+  id="rn-workspace"
+  data-rn-chrome-hidden={mobileChromeHidden}
+  data-rn-mobile={isMobile ? "true" : "false"}
+>
 
-  <aside id="rn-ribbon" aria-label="Tools">
+  <aside id="rn-ribbon" data-rn-region="ribbon" aria-label="Tools">
     <div class="rn-ribbon-group">
       <button
         type="button"
@@ -2695,7 +3276,7 @@
         title="Toggle left sidebar"
         onclick={() => (sidebarOpen = !sidebarOpen)}
       >
-        <SidebarSimple size={15} />
+        <SidebarSimple size="1em" />
       </button>
       <button
         type="button"
@@ -2712,7 +3293,7 @@
           }
         }}
       >
-        <Folder size={15} />
+        <Folder size="1em" />
       </button>
       <button
         type="button"
@@ -2721,7 +3302,7 @@
         aria-label="Open today's daily note"
         onclick={() => void openDailyNote()}
       >
-        <CalendarBlank size={15} />
+        <CalendarBlank size="1em" />
       </button>
       <button
         type="button"
@@ -2730,7 +3311,7 @@
         aria-label="Search"
         onclick={() => (paletteOpen = true)}
       >
-        <MagnifyingGlass size={15} />
+        <MagnifyingGlass size="1em" />
       </button>
       <button
         type="button"
@@ -2739,7 +3320,7 @@
         aria-label="Global graph"
         onclick={() => openView("global-graph")}
       >
-        <CirclesThreePlus size={15} />
+        <CirclesThreePlus size="1em" />
       </button>
       <button
         type="button"
@@ -2752,7 +3333,7 @@
           sidebarOpen = true;
         }}
       >
-        <UsersThree size={15} />
+        <UsersThree size="1em" />
       </button>
     </div>
   </aside>
@@ -2769,7 +3350,7 @@
               aria-label="New Note"
               onclick={() => startCreateEntry("note")}
             >
-              <NotePencil size={15} />
+              <NotePencil size="1em" />
             </button>
             <button
               type="button"
@@ -2778,7 +3359,16 @@
               aria-label="New Folder"
               onclick={() => startCreateEntry("folder")}
             >
-              <FolderPlus size={15} />
+              <FolderPlus size="1em" />
+            </button>
+            <button
+              type="button"
+              class="rn-icon-btn"
+              title="Import files"
+              aria-label="Import files"
+              onclick={() => void importFiles()}
+            >
+              <UploadSimple size="1em" />
             </button>
             <button
               type="button"
@@ -2787,7 +3377,7 @@
               aria-label="Share / Collaborate"
               onclick={() => openShareDialog({ scope: "vault", targetPath: "" })}
             >
-              <ShareNetwork size={15} />
+              <ShareNetwork size="1em" />
             </button>
           </div>
           <button
@@ -2797,7 +3387,7 @@
             aria-label="Collapse sidebar"
             onclick={() => (sidebarOpen = false)}
           >
-            <SidebarSimple size={15} />
+            <SidebarSimple size="1em" />
           </button>
         </div>
 
@@ -2848,6 +3438,7 @@
           aria-label="Vault files"
           aria-multiselectable="true"
           data-rn-drop-root={dropTarget === "" ? "true" : "false"}
+          data-rn-drop-dir=""
           onclick={() => (selectedPaths = [])}
           onkeydown={(e) => {
             if (e.key === "Escape") selectedPaths = [];
@@ -2883,6 +3474,7 @@
               data-rn-active={activeNotePath === entry.relPath}
               data-rn-selected={isSelected}
               data-rn-drop-target={entry.isDir && dropTarget === entry.relPath}
+              data-rn-drop-dir={itemDropDir}
               style={`padding-left: ${0.45 + depth * 0.85}rem`}
               role="treeitem"
               aria-selected={isSelected || activeNotePath === entry.relPath}
@@ -2891,6 +3483,7 @@
               draggable={renamingEntry?.relPath !== entry.relPath}
               onclick={(e) => handleTreeItemClick(e, entry)}
               onpointerdown={(e) => {
+                if (renamingEntry?.relPath === entry.relPath) return;
                 if (e.pointerType !== "touch" && !isMobile) return;
                 if (longPressTimer) clearTimeout(longPressTimer);
                 const cx = e.clientX;
@@ -2971,13 +3564,14 @@
                     e.preventDefault();
                     confirmRename();
                   }}
+                  onpointerdown={(e) => e.stopPropagation()}
                 >
-                  <!-- svelte-ignore a11y_autofocus -->
                   <input
                     class="rn-inline-input"
+                    use:focusOnMount
                     bind:value={renameValue}
-                    autofocus
                     onclick={(e) => e.stopPropagation()}
+                    onpointerdown={(e) => e.currentTarget.focus()}
                     onblur={confirmRename}
                     onkeydown={(e) => {
                       if (e.key === "Escape") renamingEntry = null;
@@ -3093,6 +3687,15 @@
         <button
           type="button"
           class="rn-icon-btn"
+          title="Import files"
+          aria-label="Import files"
+          onclick={() => void importFiles()}
+        >
+          <UploadSimple size={15} />
+        </button>
+        <button
+          type="button"
+          class="rn-icon-btn"
           title="Share / Collaborate"
           aria-label="Share / Collaborate"
           onclick={() => openShareDialog({ scope: "vault", targetPath: "" })}
@@ -3155,7 +3758,17 @@
       </div>
     {/if}
 
-    <div class="rn-file-tree" role="tree" aria-label="Vault files">
+    <div
+      class="rn-file-tree"
+      role="tree"
+      tabindex="-1"
+      aria-label="Vault files"
+      oncontextmenu={(e) => {
+        if (e.target !== e.currentTarget) return;
+        e.preventDefault();
+        emptyExplorerCtxMenu = { x: e.clientX, y: e.clientY };
+      }}
+    >
       {#if newItemMode && !newItemParent}
         {@render inlineNewEntryRow()}
       {/if}
@@ -3243,6 +3856,22 @@
             {/if}
           </span>
           <span class="rn-tree-label">{entry.name}</span>
+          <button
+            type="button"
+            class="rn-tree-overflow"
+            aria-label={`More actions for ${entry.name}`}
+            onpointerdown={(e) => e.stopPropagation()}
+            onclick={(e) => {
+              e.stopPropagation();
+              if (!selectedPaths.includes(entry.relPath)) {
+                selectedPaths = [entry.relPath];
+                selectionAnchor = entry.relPath;
+              }
+              fileCtxMenu = { x: e.clientX, y: e.clientY, entry };
+            }}
+          >
+            <DotsThreeVertical size={16} />
+          </button>
         </div>
         {#if newItemMode && newItemParent === entry.relPath}
           {@render inlineNewEntryRow()}
@@ -3340,23 +3969,13 @@
     style={drawerStyle("right")}
   >
     <div class="rn-drawer-view-body">
-      <SidebarView view={mobileView} />
+      {#if mobileSidebarRoot}
+        <div class="rn-dock">
+          <DockNode node={mobileSidebarRoot} />
+        </div>
+      {/if}
     </div>
-    <div class="rn-mobile-right-tabs" role="tablist" aria-label="Sidebar views">
-      {#each SIDEBAR_VIEWS as view (view)}
-        <button
-          type="button"
-          role="tab"
-          class="rn-mobile-right-tab"
-          aria-selected={mobileView === view}
-          data-rn-active={mobileView === view}
-          onclick={() => (mobileView = view as DockViewKind)}
-        >
-          {DOCK_VIEW_LABELS[view as DockViewKind]}
-        </button>
-      {/each}
-    </div>
-      </aside>
+  </aside>
 {/if}
 
 <CommandPalette
@@ -3366,41 +3985,129 @@
   onAction={runPaletteAction}
 />
 
-<footer id="rn-statusbar" data-rn-chrome-hidden={mobileChromeHidden}>
+<footer id="rn-statusbar" data-rn-region="statusbar" data-rn-chrome-hidden={mobileChromeHidden}>
   <span class="rn-status-msg" title={statusMsg}>{statusMsg}</span>
   <div class="rn-row rn-status-meta">
     <span>{wordCount} words</span>
     <span>•</span>
-    {#if totalKnownPeers() > 0}
+    {#if collabStore.localNodeId}
       {@const online = onlinePeerCount()}
       {@const total = totalKnownPeers()}
-      <span
-        class="rn-status-sync"
-        title={`Iroh: ${online}/${total} online`}
-        aria-label={`Iroh: ${online}/${total} online`}
+      {@const s = collabStore.syncStatus}
+      {@const effectiveState =
+        s.state === "indexing" || s.state === "syncing"
+          ? s.state
+          : total > 0 && online === 0
+            ? "offline"
+            : s.state}
+      <button
+        bind:this={syncBtnEl}
+        type="button"
+        class="rn-status-sync rn-status-sync-btn"
+        data-sync-state={effectiveState}
+        aria-expanded={syncPopoverOpen}
+        aria-label={`Sync status: ${effectiveState}`}
+        title={effectiveState === "syncing"
+          ? `Syncing ${formatSyncRate(s.bytesPerSec)} (${s.completedFiles}/${s.totalFiles})`
+          : effectiveState === "indexing"
+            ? "Indexing files…"
+            : total > 0
+              ? `${effectiveState} • ${online}/${total} online`
+              : "Synced"}
+        onclick={(e) => {
+          e.stopPropagation();
+          syncPopoverOpen = !syncPopoverOpen;
+        }}
       >
-        <UsersThree size={12} />
-        <span>{online}/{total}</span>
-      </span>
-    {:else if collabStore.localNodeId}
-      <span
-        class="rn-status-sync"
-        title="Iroh: Ready (0 peers)"
-        aria-label="Iroh: Ready (0 peers)"
-      >
-        <CloudCheck size={12} />
-      </span>
+        {#if effectiveState === "indexing" || effectiveState === "syncing"}
+          <ArrowsClockwise size={13} class="rn-spin" />
+        {:else if effectiveState === "offline"}
+          <CloudSlash size={13} class="rn-sync-icon-offline" />
+        {:else if effectiveState === "pending"}
+          <Clock size={13} class="rn-sync-icon-pending" />
+        {:else}
+          <CloudCheck size={13} class="rn-sync-icon-synced" />
+        {/if}
+        {#if total > 0}
+          <span>{online}/{total}</span>
+        {/if}
+      </button>
     {:else}
       <span
         class="rn-status-sync"
-        title="Iroh: Connecting…"
-        aria-label="Iroh: Connecting…"
+        title={collabStore.status || "Iroh: Connecting…"}
+        aria-label={collabStore.status || "Iroh: Connecting…"}
       >
-        <ArrowsClockwise size={12} class="rn-spin" />
+        <ArrowsClockwise size={13} class="rn-spin" />
       </span>
     {/if}
   </div>
 </footer>
+
+{#if syncPopoverOpen}
+  {@const online = onlinePeerCount()}
+  {@const total = totalKnownPeers()}
+  {@const s = collabStore.syncStatus}
+  {@const effectiveState =
+    s.state === "indexing" || s.state === "syncing"
+      ? s.state
+      : total > 0 && online === 0
+        ? "offline"
+        : s.state}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="rn-sync-popover-backdrop"
+    onclick={() => (syncPopoverOpen = false)}
+    onkeydown={(e) => {
+      if (e.key === "Escape") syncPopoverOpen = false;
+    }}
+  ></div>
+  <div class="rn-sync-popover" role="dialog" aria-label="Sync status">
+    <div class="rn-sync-popover-row">
+      {#if effectiveState === "indexing"}
+        <ArrowsClockwise size={15} class="rn-spin" />
+        <span class="rn-sync-popover-label">indexing</span>
+      {:else if effectiveState === "syncing"}
+        <ArrowsClockwise size={15} class="rn-spin" />
+        <span class="rn-sync-popover-label">
+          syncing {formatSyncRate(s.bytesPerSec)}
+          {#if s.totalFiles > 0}
+            ({s.completedFiles}/{s.totalFiles})
+          {/if}
+        </span>
+      {:else if effectiveState === "offline"}
+        <CloudSlash size={15} class="rn-sync-icon-offline" />
+        <span class="rn-sync-popover-label">offline</span>
+      {:else if effectiveState === "pending"}
+        <Clock size={15} class="rn-sync-icon-pending" />
+        <span class="rn-sync-popover-label">pending</span>
+      {:else}
+        <Check size={15} class="rn-sync-icon-synced" />
+        <span class="rn-sync-popover-label">synced</span>
+      {/if}
+    </div>
+    {#if s.message && (effectiveState === "indexing" || effectiveState === "syncing")}
+      <div class="rn-note-path" style="word-break: break-all;">{s.message}</div>
+    {/if}
+    {#if total > 0}
+      <div class="rn-note-path">{online}/{total} peers online</div>
+    {/if}
+    {#if collabStore.shares.length > 0}
+      <Button
+        class="rn-btn-neutral"
+        data-rn-variant="neutral"
+        onclick={async () => {
+          for (const share of collabStore.shares) {
+            await syncCollabShare(vaultPath, share.id);
+          }
+        }}
+      >
+        <ArrowsClockwise size={13} />
+        <span>Sync now</span>
+      </Button>
+    {/if}
+  </div>
+{/if}
 
 {#if collabStore.pendingRequests.some((r) => r.status === "pending")}
   <div class="rn-pairing-toast" role="alert">
@@ -3432,6 +4139,16 @@
     {/each}
   </div>
 {/if}
+
+<input
+  bind:this={importFileInput}
+  type="file"
+  multiple
+  style="display: none;"
+  aria-hidden="true"
+  tabindex="-1"
+  onchange={handleImportInputChange}
+/>
 
 {#if fileCtxMenu}
   {@const item = fileCtxMenu.entry}
@@ -3508,6 +4225,14 @@
           <FileText size={15} />
           <span>Open note</span>
         </button>
+        <button
+          type="button"
+          class="rn-ctx-item"
+          onclick={() => void importFiles(parentDirOf(item.relPath))}
+        >
+          <UploadSimple size={15} />
+          <span>Import files here…</span>
+        </button>
       {:else}
         <button
           type="button"
@@ -3524,6 +4249,14 @@
         >
           <FolderPlus size={15} />
           <span>New folder here</span>
+        </button>
+        <button
+          type="button"
+          class="rn-ctx-item"
+          onclick={() => void importFiles(item.relPath)}
+        >
+          <UploadSimple size={15} />
+          <span>Import files here…</span>
         </button>
       {/if}
       <div class="rn-ctx-sep"></div>
@@ -3640,10 +4373,18 @@
 {/if}
 
 {#if emptyExplorerCtxMenu}
+  {#if isMobile}
+    <button
+      type="button"
+      class="rn-ctx-backdrop"
+      aria-label="Close menu"
+      onclick={() => (emptyExplorerCtxMenu = null)}
+    ></button>
+  {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="rn-context-menu"
-    style={`left: ${emptyExplorerCtxMenu.x}px; top: ${emptyExplorerCtxMenu.y}px;`}
+    class={isMobile ? "rn-context-menu rn-ctx-bottom-sheet" : "rn-context-menu"}
+    style={isMobile ? "" : `left: ${emptyExplorerCtxMenu.x}px; top: ${emptyExplorerCtxMenu.y}px;`}
     use:clampFixedMenu={emptyExplorerCtxMenu}
     role="menu"
     tabindex="-1"
@@ -3673,6 +4414,14 @@
     >
       <FolderPlus size={15} />
       <span>New folder</span>
+    </button>
+    <button
+      type="button"
+      class="rn-ctx-item"
+      onclick={() => void importFiles()}
+    >
+      <UploadSimple size={15} />
+      <span>Import files…</span>
     </button>
     <div class="rn-ctx-sep"></div>
     <button
@@ -3721,8 +4470,8 @@
       </AlertDialogDescription>
     </div>
     <div data-slot="row" style="justify-content: flex-end; margin-top: 1rem;">
-      <AlertDialogClose>Cancel</AlertDialogClose>
-      <AlertDialogClose data-variant="solid" value="confirm" onclick={confirmDeleteEntry}>
+      <AlertDialogClose class="rn-btn-neutral">Cancel</AlertDialogClose>
+      <AlertDialogClose data-rn-variant="destructive" class="rn-btn-danger" value="confirm" onclick={confirmDeleteEntry}>
         Delete
       </AlertDialogClose>
     </div>
@@ -3731,7 +4480,7 @@
 
 <Dialog bind:open={presetDialogOpen}>
   <DialogBackdrop />
-  <DialogContent class="rn-command-dialog" aria-label="Save layout preset">
+  <DialogContent class="rn-command-dialog" data-rn-modal="preset" aria-label="Save layout preset">
     <form
       class="rn-preset-dialog"
       onsubmit={(event) => {
@@ -3748,10 +4497,10 @@
         aria-label="Preset name"
       />
       <div class="rn-row" style="justify-content: flex-end; gap: 0.4rem;">
-        <Button type="button" onclick={() => (presetDialogOpen = false)}>
+        <Button type="button" class="rn-btn-cancel" data-rn-variant="cancel" onclick={() => (presetDialogOpen = false)}>
           Cancel
         </Button>
-        <Button type="submit" class="rn-button-accent">Save</Button>
+        <Button type="submit" class="rn-btn-done" data-rn-variant="neutral">Save</Button>
       </div>
     </form>
   </DialogContent>
@@ -3759,7 +4508,7 @@
 
 <Dialog bind:open={renameFileOpen}>
   <DialogBackdrop />
-  <DialogContent class="rn-command-dialog" aria-label="Rename file">
+  <DialogContent class="rn-command-dialog" data-rn-modal="rename" aria-label="Rename file">
     <form
       class="rn-preset-dialog"
       onsubmit={(event) => {
@@ -3774,10 +4523,10 @@
         aria-label="File name"
       />
       <div class="rn-row" style="justify-content: flex-end; gap: 0.4rem;">
-        <Button type="button" onclick={() => (renameFileOpen = false)}>
+        <Button type="button" class="rn-btn-cancel" data-rn-variant="cancel" onclick={() => (renameFileOpen = false)}>
           Cancel
         </Button>
-        <Button type="submit" class="rn-button-accent">Rename</Button>
+        <Button type="submit" class="rn-btn-done" data-rn-variant="neutral">Rename</Button>
       </div>
     </form>
   </DialogContent>
@@ -3789,16 +4538,20 @@
   {entries}
   {vaultFonts}
   {vaultFontFamilies}
+  {vaultThemes}
+  {vaultSnippets}
   {settings}
   {config}
   onUpdateSettings={handleUpdateSettings}
   onUpdateConfig={onConfigChange}
   onReloadFonts={() => refreshVaultFonts()}
+  onReloadThemesAndSnippets={() => refreshVaultThemesAndSnippets()}
   onSaveLayoutPreset={(name: string) => void saveLayoutPreset(name)}
   onApplyLayoutPreset={(preset: LayoutPreset) => void applyLayoutPreset(preset)}
   onDeleteLayoutPreset={(name: string) => void deleteLayoutPreset(name)}
-  onOpenVaultManager={() => (vaultManagerOpen = true)}
+  onOpenVaultManager={() => void openVaultManager()}
   mobile={isMobile}
+  settingsDevice={settingsDevice}
   mobileSection={settingsSection}
   onMobileSectionChange={(section) => (settingsSection = section)}
 />
@@ -3838,7 +4591,7 @@
                 class="rn-icon-btn"
                 title="Remove from recent vaults"
                 aria-label={`Remove ${vault.name}`}
-                onclick={() => void forgetVaultFromList(vault.path)}
+                onclick={() => requestForgetVault(vault)}
               >
                 <Trash size={14} />
               </button>
@@ -3848,7 +4601,8 @@
       </div>
       <footer class="rn-vaults-footer">
         <Button
-          class="rn-button-accent"
+          class="rn-btn-done"
+          data-rn-variant="neutral"
           onclick={() => {
             vaultManagerOpen = false;
             void handleSwitchVault();
@@ -3860,6 +4614,38 @@
     </div>
   </DialogContent>
 </Dialog>
+
+<AlertDialog bind:open={vaultDeleteConfirmOpen}>
+  <AlertDialogBackdrop />
+  <AlertDialogContent>
+    <AlertDialogTitle>
+      {vaultDeleteTarget?.isInternal ? "Delete Permanently?" : "Remove Vault?"}
+    </AlertDialogTitle>
+    <AlertDialogDescription>
+      {#if vaultDeleteTarget?.isInternal}
+        The vault "{vaultDeleteTarget.name}" and all its files will be permanently deleted.
+      {:else if vaultDeleteTarget}
+        "{vaultDeleteTarget.name}" will be removed from your recent vaults list. The folder will still stay on your system.
+      {/if}
+    </AlertDialogDescription>
+    <div class="rn-dialog-actions">
+      <AlertDialogClose>
+        {#snippet render({ props })}
+          <Button {...props} class="rn-btn-cancel" data-rn-variant="cancel">
+            Cancel
+          </Button>
+        {/snippet}
+      </AlertDialogClose>
+      <Button
+        class={vaultDeleteTarget?.isInternal ? "rn-btn-cancel" : "rn-btn-done"}
+        data-rn-variant={vaultDeleteTarget?.isInternal ? "cancel" : "neutral"}
+        onclick={() => void confirmForgetVault()}
+      >
+        {vaultDeleteTarget?.isInternal ? "Delete Permanently" : "Remove"}
+      </Button>
+    </div>
+  </AlertDialogContent>
+</AlertDialog>
 
 <ShareModal
   {vaultPath}
@@ -3877,7 +4663,7 @@
   }}
 >
   <DialogBackdrop />
-  <DialogContent class="rn-command-dialog" aria-label="Accept shared vault">
+  <DialogContent class="rn-vault-accept-dialog" aria-label="Accept shared vault">
     {#if acceptOfferTarget}
       {@const senderName = getPeerDisplayName(
         acceptOfferTarget.ownerNodeId,
@@ -3984,6 +4770,8 @@
         <div class="rn-row" style="justify-content: flex-end; gap: 0.45rem;">
           <Button
             type="button"
+            class="rn-btn-cancel"
+            data-rn-variant="cancel"
             onclick={() => {
               acceptOfferOpen = false;
               acceptOfferTarget = null;
@@ -4022,6 +4810,46 @@
         <p class="rn-note-path">No pending folder shares or requests.</p>
       </div>
     {/if}
+
+    {#each pendingDeleteNotices as notice (notice.id)}
+      {@const senderName = getPeerDisplayName(notice.senderNodeId, notice.senderName)}
+      <div class="rn-notif-card">
+        <div class="rn-row" style="gap: 0.5rem; align-items: flex-start;">
+          <span class="rn-avatar-item is-menu">
+            <img
+              class="rn-avatar-img"
+              src={avatarDataUrl(notice.senderAvatarId, notice.senderNodeId)}
+              alt={senderName}
+            />
+            <span class="rn-avatar-status is-active"></span>
+          </span>
+          <div style="min-width: 0; flex: 1;">
+            <div class="rn-sync-member-name">
+              <strong>{senderName}</strong> deleted {notice.isDir ? "folder" : "file"} "{notice.relPath}"
+            </div>
+            <div class="rn-note-path">
+              In {notice.shareName} • Reverse sync paused until you decide
+            </div>
+            <div class="rn-row" style="margin-top: 0.4rem; gap: 0.35rem;">
+              <Button
+                class="rn-btn-cancel"
+                data-rn-variant="cancel"
+                onclick={() => void respondDeleteNotice(vaultPath, notice.id, true)}
+              >
+                Delete
+              </Button>
+              <Button
+                class="rn-btn-done"
+                data-rn-variant="neutral"
+                onclick={() => void respondDeleteNotice(vaultPath, notice.id, false)}
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    {/each}
 
     {#each pendingShareOffers as offer (offer.id)}
       {@const senderName = getPeerDisplayName(offer.ownerNodeId, offer.ownerName)}
@@ -4139,6 +4967,8 @@
                 Approve
               </Button>
               <Button
+                class="rn-btn-cancel"
+                data-rn-variant="cancel"
                 onclick={() => void respondCollabJoin(vaultPath, req.id, false)}
               >
                 Reject

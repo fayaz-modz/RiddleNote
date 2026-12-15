@@ -1,3 +1,4 @@
+import { completionStatus } from "@codemirror/autocomplete";
 import { redo, undo } from "@codemirror/commands";
 import { Transaction } from "@codemirror/state";
 import { EditorView, WidgetType } from "@codemirror/view";
@@ -9,6 +10,7 @@ import {
   sanitizeHtmlForNoJs,
 } from "$lib/markdown/htmlUtils";
 import { openImageLightbox } from "./imageLightbox.svelte";
+import { readClipboardText, writeClipboardText } from "$lib/utils/clipboard";
 import {
   setPendingTableContextMenu,
   setTableEdit,
@@ -269,7 +271,7 @@ function renderPlainInlineTokens(text: string): string {
   let out = "";
   let last = 0;
   const tokenRe =
-    /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]|\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]|`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\*([^*\n]+)\*|\[([^\]\n]+)\]\(([^)\n]+)\))/g;
+    /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]|\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]|`([^`\n]+)`|%%([^%\n]+)%%|==([^=\n]+)==|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)|\[([^\]\n]+)\]\(([^)\n]+)\))/g;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(text)) !== null) {
     out += escapeHtml(text.slice(last, match.index));
@@ -284,7 +286,7 @@ function renderPlainInlineTokens(text: string): string {
           ? (target.split("/").pop() ?? target)
           : target;
       const label = escapeHtml((match[5] ?? "").trim() || shortTarget);
-      out += `<span class="rn-wikilink cm-rn-table-wikilink" contenteditable="false" data-rn-wikilink="${escapeHtml(target)}" data-rn-raw="${escapeHtml(raw)}">${label}</span>`;
+      out += `<span class="rn-wikilink cm-rn-table-wikilink" contenteditable="false" data-rn-link="wikilink" data-rn-wikilink="${escapeHtml(target)}" data-rn-raw="${escapeHtml(raw)}">${label}</span>`;
     } else if (raw.startsWith("$")) {
       const display = raw.startsWith("$$");
       const tex = display ? raw.slice(2, -2) : raw.slice(1, -1);
@@ -299,16 +301,22 @@ function renderPlainInlineTokens(text: string): string {
       }
     } else if (raw.startsWith("`")) {
       out += `<code data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[6] ?? "")}</code>`;
-    } else if (raw.startsWith("**")) {
-      out += `<strong data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[7] ?? "")}</strong>`;
+    } else if (raw.startsWith("%%")) {
+      out += `<span class="cm-rn-comment" data-rn-raw="${escapeHtml(raw)}">${escapeHtml(raw)}</span>`;
+    } else if (raw.startsWith("==")) {
+      out += `<mark class="cm-rn-highlight" data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[8] ?? "")}</mark>`;
+    } else if (raw.startsWith("**") || raw.startsWith("__")) {
+      out += `<strong data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[9] ?? match[10] ?? "")}</strong>`;
     } else if (raw.startsWith("~~")) {
-      out += `<del data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[8] ?? "")}</del>`;
-    } else if (raw.startsWith("*")) {
-      out += `<em data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[9] ?? "")}</em>`;
+      out += `<del data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[11] ?? "")}</del>`;
+    } else if (raw.startsWith("*") || raw.startsWith("_")) {
+      out += `<em data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[12] ?? match[13] ?? "")}</em>`;
     } else if (raw.startsWith("[")) {
-      const linkText = escapeHtml(match[10] ?? "");
-      const href = escapeHtml(match[11] ?? "");
-      out += `<a href="${href}" data-rn-raw="${escapeHtml(raw)}">${linkText}</a>`;
+      const linkText = escapeHtml(match[14] ?? "");
+      const rawHref = match[15] ?? "";
+      const href = escapeHtml(rawHref);
+      const linkKind = /^https?:/i.test(rawHref) ? "external" : "vault";
+      out += `<a href="${href}" data-rn-link="${linkKind}" data-rn-raw="${escapeHtml(raw)}">${linkText}</a>`;
     }
     last = match.index + raw.length;
   }
@@ -625,7 +633,9 @@ export class TableWidget extends WidgetType {
     readonly vaultPath = "",
     readonly onPasteImage?: (file: File) => Promise<string | null>,
     readonly relPath = "",
-    readonly quotePrefix = ""
+    readonly quotePrefix = "",
+    readonly inCallout = false,
+    readonly calloutKind = ""
   ) {
     super();
   }
@@ -638,7 +648,9 @@ export class TableWidget extends WidgetType {
       other.externalSelect === this.externalSelect &&
       other.vaultPath === this.vaultPath &&
       other.relPath === this.relPath &&
-      other.quotePrefix === this.quotePrefix
+      other.quotePrefix === this.quotePrefix &&
+      other.inCallout === this.inCallout &&
+      other.calloutKind === this.calloutKind
     );
   }
 
@@ -712,6 +724,13 @@ export class TableWidget extends WidgetType {
 
     const wrap = document.createElement("div");
     wrap.className = "cm-rn-table-widget";
+    wrap.classList.toggle("is-in-callout", this.inCallout);
+    wrap.classList.toggle("is-quoted", !this.inCallout && Boolean(this.quotePrefix));
+    if (this.inCallout && this.calloutKind) {
+      wrap.setAttribute("data-rn-callout", this.calloutKind);
+    } else {
+      wrap.removeAttribute("data-rn-callout");
+    }
     wrap.contentEditable = "false";
     wrap.dataset.rnTableFrom = String(currentFrom);
 
@@ -747,13 +766,16 @@ export class TableWidget extends WidgetType {
       try {
         const position = view.posAtDOM(wrap);
         let startLine = doc.lineAt(position).number;
-        while (startLine > 1 && doc.line(startLine - 1).text.includes("|")) {
+        const isQuotedTableLine = (raw: string) => {
+          if (quotePrefix && !/^\s*>/.test(raw)) return false;
+          const body = quotePrefix ? raw.replace(/^\s*(?:>\s*)+/, "") : raw;
+          return Boolean(body.trim() && body.includes("|"));
+        };
+        while (startLine > 1 && isQuotedTableLine(doc.line(startLine - 1).text)) {
           startLine -= 1;
         }
         let endLine = startLine;
-        while (endLine < doc.lines) {
-          const nextText = doc.line(endLine + 1).text;
-          if (!nextText.trim() || !nextText.includes("|")) break;
+        while (endLine < doc.lines && isQuotedTableLine(doc.line(endLine + 1).text)) {
           endLine += 1;
         }
         return {
@@ -1807,7 +1829,7 @@ export class TableWidget extends WidgetType {
         cut: () => {
           if (selectedRange) {
             const tsv = getSelectionTsv();
-            if (tsv) void navigator.clipboard.writeText(tsv);
+            if (tsv) void writeClipboardText(tsv);
             if (!readOnly) clearSelectedCells("delete.cut");
             return;
           }
@@ -1818,7 +1840,7 @@ export class TableWidget extends WidgetType {
           const start = Math.min(offsets.anchor, offsets.head);
           const end = Math.max(offsets.anchor, offsets.head);
           if (start === end) return;
-          void navigator.clipboard.writeText(curText.slice(start, end));
+          void writeClipboardText(curText.slice(start, end));
           if (!readOnly) {
             activeCell.textContent =
               curText.slice(0, start) + curText.slice(end);
@@ -1829,7 +1851,7 @@ export class TableWidget extends WidgetType {
         copy: () => {
           if (selectedRange) {
             const tsv = getSelectionTsv();
-            if (tsv) void navigator.clipboard.writeText(tsv);
+            if (tsv) void writeClipboardText(tsv);
             return;
           }
           if (!activeCell) return;
@@ -1839,11 +1861,11 @@ export class TableWidget extends WidgetType {
           const start = Math.min(offsets.anchor, offsets.head);
           const end = Math.max(offsets.anchor, offsets.head);
           const slice = start === end ? curText : curText.slice(start, end);
-          if (slice) void navigator.clipboard.writeText(slice);
+          if (slice) void writeClipboardText(slice);
         },
         paste: () => {
           if (readOnly) return;
-          void navigator.clipboard.readText().then((text) => {
+          void readClipboardText().then((text) => {
             if (!text) return;
             if (!selectedRange && activeCell) {
               activeCell.focus({ preventScroll: true });
@@ -2048,10 +2070,11 @@ export class TableWidget extends WidgetType {
           scrollIntoView: true,
         });
       } else {
+        const insertText = quotePrefix ? `\n${quotePrefix}` : "\n";
         view.focus();
         view.dispatch({
-          changes: { from: range.to, to: range.to, insert: "\n" },
-          selection: { anchor: range.to + 1 },
+          changes: { from: range.to, to: range.to, insert: insertText },
+          selection: { anchor: range.to + insertText.length },
           scrollIntoView: true,
         });
       }
@@ -2516,6 +2539,22 @@ export class TableWidget extends WidgetType {
           endRow: model.rows.length - 1,
           endCol: columnCount(model) - 1,
         });
+        return;
+      }
+
+      // While the completion popup (e.g. slash commands) is active, let
+      // CodeMirror's keymap handle navigation/accept keys instead of
+      // treating them as cell movement.
+      if (
+        completionStatus(view.state) === "active" &&
+        (event.key === "ArrowUp" ||
+          event.key === "ArrowDown" ||
+          event.key === "Enter" ||
+          event.key === "Tab" ||
+          event.key === "Escape" ||
+          event.key === "PageUp" ||
+          event.key === "PageDown")
+      ) {
         return;
       }
 
@@ -3047,6 +3086,16 @@ export class TableWidget extends WidgetType {
       syncFromWidget(next: TableWidget) {
         currentFrom = next.from;
         wrap.dataset.rnTableFrom = String(currentFrom);
+        wrap.classList.toggle("is-in-callout", next.inCallout);
+        wrap.classList.toggle(
+          "is-quoted",
+          !next.inCallout && Boolean(next.quotePrefix)
+        );
+        if (next.inCallout && next.calloutKind) {
+          wrap.setAttribute("data-rn-callout", next.calloutKind);
+        } else {
+          wrap.removeAttribute("data-rn-callout");
+        }
         const sourceChanged = next.source !== currentSource;
         const extChanged = next.externalSelect !== currentExternalSelect;
         currentExternalSelect = next.externalSelect;
@@ -3124,6 +3173,20 @@ export class TableWidget extends WidgetType {
     render();
     if (currentExternalSelect) {
       applyExternalSelection(currentExternalSelect);
+    } else if (!readOnly && view.hasFocus) {
+      const sel = view.state.selection.main;
+      const rangeEnd = currentFrom + currentSource.length;
+      if (sel.from >= currentFrom && sel.to <= rangeEnd) {
+        requestAnimationFrame(() => {
+          if (
+            wrap.isConnected &&
+            !wrap.contains(document.activeElement) &&
+            view.hasFocus
+          ) {
+            restoreSelectionFromCM();
+          }
+        });
+      }
     }
     return wrap;
   }

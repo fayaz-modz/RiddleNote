@@ -33,7 +33,9 @@ export function makeViewTab(view: DockViewKind): DockTab {
 
 export function defaultSidebarPane(): PaneNode {
   const tabs = SIDEBAR_VIEWS.map((view) => makeViewTab(view));
-  return makePane(tabs, tabs.find((tab) => tab.view === "links")?.id ?? tabs[0]?.id);
+  const pane = makePane(tabs, tabs.find((tab) => tab.view === "links")?.id ?? tabs[0]?.id);
+  pane.sidebar = true;
+  return pane;
 }
 
 function sum(values: number[]): number {
@@ -121,6 +123,31 @@ export function collectPanes(node: LayoutNode, out: PaneNode[] = []): PaneNode[]
     for (const child of node.children) collectPanes(child, out);
   }
   return out;
+}
+
+export function filterLayout(
+  node: LayoutNode,
+  keep: (pane: PaneNode) => boolean
+): LayoutNode | null {
+  if (node.type === "pane") {
+    return keep(node) ? node : null;
+  }
+  const mapped = node.children
+    .map((child, index) => ({
+      child: filterLayout(child, keep),
+      size: node.sizes[index] ?? 100 / node.children.length,
+    }))
+    .filter(
+      (entry): entry is { child: LayoutNode; size: number } => entry.child !== null
+    );
+  if (mapped.length === 0) return null;
+  if (mapped.length === 1) return mapped[0].child;
+  const total = mapped.reduce((acc, entry) => acc + entry.size, 0) || 1;
+  return {
+    ...node,
+    children: mapped.map((entry) => entry.child),
+    sizes: mapped.map((entry) => (entry.size / total) * 100),
+  };
 }
 
 function findParentSplit(
@@ -264,6 +291,7 @@ export class DockLayout {
       next = removeNode(tree, pane.id);
     }
     this.root = normalize(next, preservePaneId) ?? makePane();
+    this.ensureMainPaneExists();
     if (!findPane(this.root, this.focusedPaneId)) {
       this.focusedPaneId = this.panes()[0]?.id ?? "";
     }
@@ -297,7 +325,29 @@ export class DockLayout {
     let next: LayoutNode | null = tree;
     if (src.tabs.length === 0) next = removeNode(tree, src.id);
     this.root = normalize(next) ?? makePane();
+    this.ensureMainPaneExists();
     this.focusedPaneId = targetPaneId;
+  }
+
+  /** The root must always contain a non-sidebar pane; moving the last main
+   *  tab into/onto the sidebar would otherwise collapse the whole layout
+   *  onto the sidebar pane (which then renders as the main pane). */
+  private ensureMainPaneExists() {
+    const panes = collectPanes(this.root);
+    if (panes.length === 0) {
+      this.root = makePane();
+      return;
+    }
+    if (panes.every((p) => p.sidebar)) {
+      const split: SplitNode = {
+        type: "split",
+        id: makeId("split"),
+        orientation: "horizontal",
+        sizes: [75, 25],
+        children: [makePane(), this.root],
+      };
+      this.root = split;
+    }
   }
 
   moveTabToSide(tabId: string, targetPaneId: string, side: "left" | "right" | "top" | "bottom") {
@@ -319,6 +369,7 @@ export class DockLayout {
     }
 
     const newPane = makePane([tab], tab.id);
+    if (target.sidebar) newPane.sidebar = true;
     const parent = findParentSplit(tree, target.id);
 
     if (parent && parent.orientation === orientation) {
@@ -344,22 +395,25 @@ export class DockLayout {
         next = removeNode(next, src.id) ?? next;
       }
       this.root = normalize(next) ?? split;
+      this.ensureMainPaneExists();
       this.focusedPaneId = newPane.id;
       return;
     }
     this.root = normalize(tree) ?? newPane;
+    this.ensureMainPaneExists();
     this.focusedPaneId = newPane.id;
   }
 
   splitPane(paneId: string, side: "left" | "right" | "top" | "bottom", tab?: DockTab) {
-    const target = this.pane(paneId);
-    if (!target) return;
     const orientation = side === "left" || side === "right" ? "horizontal" : "vertical";
     const before = side === "left" || side === "top";
     const newTab = tab ?? makeNoteTab("");
     if (!newTab.relPath && newTab.kind === "note") return;
-    const newPane = makePane([newTab], newTab.id);
     const tree = $state.snapshot(this.root) as LayoutNode;
+    const target = findPane(tree, paneId);
+    if (!target) return;
+    const newPane = makePane([newTab], newTab.id);
+    if (target.sidebar) newPane.sidebar = true;
     const parent = findParentSplit(tree, paneId);
     if (parent && parent.orientation === orientation) {
       const index = parent.children.findIndex((child) => child.id === paneId);
@@ -404,10 +458,15 @@ export class DockLayout {
     if (collectPanes(tree).length === 1) return null;
     const next = removeNode(tree, paneId);
     this.root = normalize(next) ?? makePane();
+    this.ensureMainPaneExists();
     if (!findPane(this.root, this.focusedPaneId)) {
       this.focusedPaneId = this.panes()[0]?.id ?? "";
     }
     return pane;
+  }
+
+  detachSidebar(): LayoutNode | null {
+    return detachSidebar(this);
   }
 
   serialize(): SerializedLayout {
@@ -416,4 +475,17 @@ export class DockLayout {
       focusedPaneId: this.focusedPaneId,
     };
   }
+}
+
+export function detachSidebar(layout: DockLayout): LayoutNode | null {
+  const tree = $state.snapshot(layout.root) as LayoutNode;
+  const sidebarTree = filterLayout(tree, (pane) => Boolean(pane.sidebar));
+  if (!sidebarTree) return null;
+  const mainTree = filterLayout(tree, (pane) => !pane.sidebar);
+  if (!mainTree) return null;
+  layout.root = normalize(mainTree) ?? makePane();
+  if (!findPane(layout.root, layout.focusedPaneId)) {
+    layout.focusedPaneId = layout.panes()[0]?.id ?? "";
+  }
+  return sidebarTree;
 }

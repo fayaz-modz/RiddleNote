@@ -20,6 +20,9 @@ export interface PaneNode {
   id: string;
   tabs: DockTab[];
   activeTabId: string | null;
+  /** True for the one right-sidebar pane (stable identity, survives layout
+   *  normalization collapsing the root onto it). */
+  sidebar?: boolean;
 }
 
 export interface SplitNode {

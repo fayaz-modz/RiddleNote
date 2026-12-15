@@ -1,4 +1,6 @@
 mod android_storage;
+mod pdf;
+mod status_bar;
 mod collab;
 mod vault;
 
@@ -9,11 +11,20 @@ pub fn run() {
         .manage(vault::VaultWatcher::default())
         .manage(collab::CollabEngine::default())
         .plugin(android_storage::init())
+        .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
         .invoke_handler(tauri::generate_handler![
             android_storage::pick_android_directory,
+            status_bar::set_status_bar_appearance,
+            pdf::pdf_info,
+            pdf::pdf_render_page,
+            pdf::pdf_search,
+            pdf::pdf_list_annotations,
+            pdf::pdf_add_highlight,
+            pdf::pdf_delete_annotation,
             vault::get_app_config,
             vault::get_default_vault_parent,
             vault::create_vault,
@@ -23,6 +34,8 @@ pub fn run() {
             vault::configure_sync_onboarding,
             vault::list_vault_tree,
             vault::list_vault_fonts,
+            vault::list_vault_themes,
+            vault::list_vault_snippets,
             vault::read_vault_file,
             vault::read_vault_binary_data_url,
             vault::write_vault_file,
@@ -32,6 +45,8 @@ pub fn run() {
             vault::delete_vault_entries,
             vault::rename_vault_entry,
             vault::move_vault_entries,
+            vault::copy_external_files,
+            vault::import_file_bytes,
             vault::read_vault_settings,
             vault::write_vault_settings,
             collab::collab_get_state,
@@ -49,6 +64,7 @@ pub fn run() {
             collab::collab_push_share_to_peer,
             collab::collab_respond_share_offer,
             collab::collab_remove_trusted_device,
+            collab::collab_respond_delete_notice,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

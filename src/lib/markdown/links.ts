@@ -1,9 +1,22 @@
 import { extractFrontmatter } from "./renderer";
 
+export interface BlockRef {
+  id: string;
+  line: number;
+  text: string;
+}
+
+export interface HeadingRef {
+  level: number;
+  text: string;
+}
+
 export interface FileMeta {
   links: string[];
   tags: string[];
   properties: Array<{ key: string; value: string }>;
+  headings: HeadingRef[];
+  blocks: BlockRef[];
 }
 
 export interface LinkRef {
@@ -45,6 +58,98 @@ export function extractTags(body: string): string[] {
   return [...tags];
 }
 
+export function extractHeadings(body: string): HeadingRef[] {
+  const out: HeadingRef[] = [];
+  let inFence = false;
+  for (const line of body.split(/\r?\n/)) {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    if (m) out.push({ level: m[1].length, text: m[2].trim() });
+  }
+  return out;
+}
+
+export function extractBlocks(body: string): BlockRef[] {
+  const out: BlockRef[] = [];
+  let inFence = false;
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/(?:^|\s)\^([a-zA-Z0-9_-]+)\s*$/);
+    if (m) {
+      const preview = line.slice(0, m.index ?? line.length).trim();
+      out.push({ id: m[1], line: i + 1, text: preview });
+    }
+  }
+  return out;
+}
+
+export function extractNoteFragment(markdown: string, rawTarget: string): string {
+  const hashIdx = rawTarget.indexOf("#");
+  if (hashIdx < 0) return markdown;
+  const fragment = rawTarget.slice(hashIdx + 1).trim();
+  if (!fragment) return markdown;
+
+  const { body } = extractFrontmatter(markdown);
+  const lines = body.split(/\r?\n/);
+
+  if (fragment.startsWith("^")) {
+    const targetId = fragment.slice(1).trim();
+    if (!targetId) return markdown;
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*(?:```|~~~)/.test(lines[i])) inFence = !inFence;
+      if (inFence) continue;
+      const m = lines[i].match(new RegExp(`(?:^|\\s)\\^${targetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`));
+      if (m) {
+        let start = i;
+        while (start > 0 && lines[start - 1].trim() !== "" && !/^#{1,6}\s/.test(lines[start - 1])) {
+          start--;
+        }
+        const slice = lines.slice(start, i + 1);
+        slice[slice.length - 1] = slice[slice.length - 1].replace(
+          new RegExp(`\\s*\\^${targetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`),
+          ""
+        );
+        return slice.join("\n").trim();
+      }
+    }
+    return markdown;
+  }
+
+  const targetHeading = fragment.toLowerCase();
+  let inFence = false;
+  let startIdx = -1;
+  let startLevel = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(?:```|~~~)/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const hm = lines[i].match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    if (!hm) continue;
+    if (startIdx < 0) {
+      if (hm[2].trim().toLowerCase() === targetHeading) {
+        startIdx = i;
+        startLevel = hm[1].length;
+      }
+    } else if (hm[1].length <= startLevel) {
+      return lines.slice(startIdx, i).join("\n").trim();
+    }
+  }
+  return startIdx >= 0 ? lines.slice(startIdx).join("\n").trim() : markdown;
+}
+
 export function parseFile(content: string): FileMeta {
   const { entries, body } = extractFrontmatter(content);
   const tags = new Set(extractTags(body));
@@ -64,7 +169,13 @@ export function parseFile(content: string): FileMeta {
     properties.push({ key: match[1], value: match[2].trim() });
   }
 
-  return { links: extractLinks(body), tags: [...tags], properties };
+  return {
+    links: extractLinks(body),
+    tags: [...tags],
+    properties,
+    headings: extractHeadings(body),
+    blocks: extractBlocks(body),
+  };
 }
 
 export function resolveLink(raw: string, files: string[]): string | null {

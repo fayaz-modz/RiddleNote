@@ -42,6 +42,12 @@ export interface VaultFontEntry {
   size: number;
 }
 
+export interface VaultCssEntry {
+  name: string;
+  relPath: string;
+  size: number;
+}
+
 export interface MovedEntry {
   oldRel: string;
   newRel: string;
@@ -53,6 +59,7 @@ export interface OpenTab {
   content: string;
   savedContent: string;
   dirty: boolean;
+  externalVersion?: number;
 }
 
 export type EditorViewMode = "edit" | "preview";
@@ -68,9 +75,15 @@ export interface LayoutPreset {
 export interface VaultSettings {
   colorScheme: "system" | "light" | "dark";
   accentColor: string;
+  activeTheme: string;
+  enabledSnippets: string[];
   fontSize: number;
   uiFontSize: number;
   fontFamily: string;
+  /** Per-slot font stacks; empty falls back to the unified `fontFamily`. */
+  uiFontFamily?: string;
+  textFontFamily?: string;
+  monoFontFamily?: string;
   defaultViewMode: EditorViewMode;
   tabSize: number;
   showProperties: boolean;
@@ -170,6 +183,29 @@ export interface PeerStatus {
   openFiles: Record<string, string>;
 }
 
+export interface IncomingDeleteNotice {
+  id: string;
+  shareId: string;
+  shareName: string;
+  relPath: string;
+  isDir: boolean;
+  senderNodeId: string;
+  senderName: string;
+  senderAvatarId?: string;
+  status: string;
+  createdAt: number;
+}
+
+export type SyncStatusState = "indexing" | "syncing" | "synced" | "pending" | "offline";
+
+export interface SyncStatusPayload {
+  state: SyncStatusState;
+  bytesPerSec: number;
+  completedFiles: number;
+  totalFiles: number;
+  message: string;
+}
+
 export interface CollabStateResponse {
   localNodeId: string;
   shares: ShareEntry[];
@@ -177,7 +213,9 @@ export interface CollabStateResponse {
   outgoingJoins: OutgoingJoin[];
   trustedDevices: TrustedDevice[];
   incomingOffers?: DirectShareOffer[];
+  incomingDeletes?: IncomingDeleteNotice[];
   peerStatuses: PeerStatus[];
+  syncStatus?: SyncStatusPayload;
 }
 
 export interface CollabDocInit {

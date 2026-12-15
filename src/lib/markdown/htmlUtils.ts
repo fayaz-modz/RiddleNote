@@ -1,4 +1,5 @@
 import { readVaultBinaryDataUrl } from "$lib/api/vault";
+import { writeClipboardText } from "$lib/utils/clipboard";
 
 export const HTML_VOID_TAGS = new Set([
   "area",
@@ -557,4 +558,53 @@ export function findInlineHtmlSpans(
   }
 
   return spans;
+}
+
+const COPY_ICON_SVG =
+  '<svg viewBox="0 0 256 256" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M216,32H88a8,8,0,0,0-8,8V80H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H168a8,8,0,0,0,8-8V176h40a8,8,0,0,0,8-8V40A8,8,0,0,0,216,32ZM160,208H48V96H160Zm48-48H176V88a8,8,0,0,0-8-8H96V48H208Z"/></svg>';
+
+const CHECK_ICON_SVG =
+  '<svg viewBox="0 0 256 256" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z"/></svg>';
+
+export function createCodeCopyButton(getText: () => string): HTMLButtonElement {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "rn-code-copy-btn";
+  btn.setAttribute("aria-label", "Copy code");
+  btn.title = "Copy code";
+  btn.innerHTML = COPY_ICON_SVG;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  btn.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    void writeClipboardText(getText());
+    btn.dataset.copied = "true";
+    btn.title = "Copied";
+    btn.innerHTML = CHECK_ICON_SVG;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      delete btn.dataset.copied;
+      btn.title = "Copy code";
+      btn.innerHTML = COPY_ICON_SVG;
+      timer = null;
+    }, 1500);
+  });
+  return btn;
+}
+
+export function attachCodeCopyButtons(root: HTMLElement) {
+  const pres = root.matches("pre")
+    ? [root]
+    : [...root.querySelectorAll<HTMLElement>("pre")];
+  for (const pre of pres) {
+    if (pre.querySelector(".rn-code-copy-btn")) continue;
+    const btn = createCodeCopyButton(
+      () => pre.querySelector("code")?.textContent ?? pre.textContent ?? ""
+    );
+    pre.appendChild(btn);
+  }
 }

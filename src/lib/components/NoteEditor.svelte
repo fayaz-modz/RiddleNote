@@ -46,6 +46,7 @@
     ArrowClockwise,
     ArrowCounterClockwise,
     ArrowDown,
+    Asterisk,
     ArrowLeft,
     ArrowRight,
     ArrowUp,
@@ -62,6 +63,7 @@
     Highlighter,
     LinkSimple,
     MathOperations,
+    Minus,
     Paperclip,
     Percent,
     Plus,
@@ -87,8 +89,17 @@
     X,
   } from "phosphor-svelte";
   import {
+    readClipboardImage,
+    readClipboardText,
+    writeClipboardText,
+  } from "$lib/utils/clipboard";
+  import {
     createLivePreviewExtension,
+    highlightEditorPos,
     refreshPreviewEffect,
+    scrollEditorPosToCenter,
+    scrollElementToCenter,
+    type PreviewFootnoteItem,
   } from "$lib/editor/livePreview";
   import {
     consumePendingTableContextMenu,
@@ -99,7 +110,15 @@
     collectEditorMenuItems,
     type EditorMenuItem,
   } from "$lib/editor/contextMenu";
-  import { extractFrontmatter } from "$lib/markdown/renderer";
+  import {
+    attachCodeCopyButtons,
+    resolveDomVaultAssets,
+  } from "$lib/markdown/htmlUtils";
+  import {
+    escapeHtml,
+    extractFrontmatter,
+    renderFootnoteItemHtml,
+  } from "$lib/markdown/renderer";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
@@ -125,7 +144,10 @@
     vaultIndex?: VaultIndex;
     headingTarget?: { relPath: string; heading: string; nonce: number } | null;
     rawCode?: boolean;
+    externalVersion?: number;
     onChange: (next: string) => void;
+    onPendingEdit?: (pending: boolean) => void;
+    registerFlush?: (flush: () => void) => () => void;
     onSave: () => void;
     onOpenWikilink: (target: string) => void;
     onRename?: (nextTitle: string) => Promise<void> | void;
@@ -147,7 +169,10 @@
     vaultIndex,
     headingTarget = null,
     rawCode = false,
+    externalVersion = 0,
     onChange,
+    onPendingEdit,
+    registerFlush,
     onSave,
     onOpenWikilink,
     onRename,
@@ -158,6 +183,91 @@
   let isMarkdown = $derived(ext === "md");
   let isPdf = $derived(ext === "pdf");
   let isPreview = $derived(viewMode === "preview");
+  let previewFootnotes = $state<PreviewFootnoteItem[]>([]);
+  let footnotesEl = $state<HTMLElement | null>(null);
+  let highlightedFnId = $state<string | null>(null);
+  let fnHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderedFootnotes = $derived.by(() => {
+    if (!isPreview || rawCode || previewFootnotes.length === 0) return [];
+    const jsAllowed = allowInlineJs;
+    return previewFootnotes.map((fn) => {
+      const backref = ` <a class="rn-footnote-backref" href="#rn-fnref-${escapeHtml(fn.id)}" data-rn-fn-pos="${fn.refPos}" aria-label="Back to reference">↩</a>`;
+      return {
+        ...fn,
+        html: renderFootnoteItemHtml(fn.rawMarkdown, backref, {
+          allowInlineJs: jsAllowed,
+        }),
+      };
+    });
+  });
+
+  function jumpToFootnote(id: string) {
+    if (!scrollShellEl) return;
+    const dest = scrollShellEl.querySelector<HTMLElement>(
+      `#rn-fn-${CSS.escape(id)}`
+    );
+    if (!dest) return;
+    scrollElementToCenter(scrollShellEl, dest);
+    if (fnHighlightTimer) clearTimeout(fnHighlightTimer);
+    highlightedFnId = null;
+    requestAnimationFrame(() => {
+      highlightedFnId = id;
+      fnHighlightTimer = setTimeout(() => {
+        highlightedFnId = null;
+        fnHighlightTimer = null;
+      }, 2100);
+    });
+  }
+
+  function jumpToFootnoteRef(refPos: number) {
+    if (!cmView) return;
+    scrollEditorPosToCenter(cmView, refPos);
+    highlightEditorPos(cmView, refPos);
+  }
+
+  function handleFootnotesClick(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    const backrefBtn = target?.closest<HTMLElement>(".rn-footnote-backref[data-rn-fn-pos]");
+    if (backrefBtn) {
+      event.preventDefault();
+      const pos = Number(backrefBtn.dataset.rnFnPos);
+      if (!Number.isNaN(pos)) jumpToFootnoteRef(pos);
+      return;
+    }
+    const wikiBtn = target?.closest<HTMLElement>("[data-rn-wikilink]");
+    if (wikiBtn?.dataset.rnWikilink) {
+      event.preventDefault();
+      onOpenWikilink(wikiBtn.dataset.rnWikilink);
+      return;
+    }
+    const vaultAnchor = target?.closest<HTMLAnchorElement>("a[data-rn-vault-href]");
+    if (vaultAnchor?.dataset.rnVaultHref) {
+      event.preventDefault();
+      onOpenWikilink(vaultAnchor.dataset.rnVaultHref);
+      return;
+    }
+    const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+    const rawHref = anchor?.getAttribute("href") ?? "";
+    if (anchor && rawHref && !rawHref.startsWith("#")) {
+      event.preventDefault();
+      window.open(anchor.href, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (target instanceof HTMLImageElement && target.src) {
+      event.preventDefault();
+      openImageLightbox(target.src, target.alt);
+    }
+  }
+
+  $effect(() => {
+    const el = footnotesEl;
+    const _items = renderedFootnotes;
+    const vp = vaultPath;
+    const rp = relPath;
+    if (!el || !isPreview || rawCode) return;
+    attachCodeCopyButtons(el);
+    if (vp) resolveDomVaultAssets(el, vp, rp);
+  });
   let noteTitle = $derived(
     relPath.split("/").pop()?.replace(/\.md$/i, "") ?? relPath
   );
@@ -368,24 +478,50 @@
     return btoa(bin);
   }
 
-  let activeCollabShare = $derived(findShareForPath(relPath));
+  let stableVaultPath = $derived(vaultPath);
+  let stableRelPath = $derived(relPath);
+  let activeCollabShare = $derived(findShareForPath(stableRelPath));
   let activeCollabShareId = $derived(activeCollabShare?.id ?? null);
   let activeCollabShareRel = $derived(
-    activeCollabShare ? shareRelativePath(activeCollabShare, relPath) : ""
+    activeCollabShare ? shareRelativePath(activeCollabShare, stableRelPath) : ""
   );
-  let outOfScopeWarnings = $derived(findOutOfScopeLinks(relPath, content));
+  let rawTextareaEl = $state<HTMLTextAreaElement | null>(null);
+  let collabSessionKey = $derived(
+    cmView && activeCollabShareId && stableVaultPath && stableRelPath && isMarkdown && !rawCode
+      ? `${stableVaultPath}::${stableRelPath}::${activeCollabShareId}::${activeCollabShareRel}`
+      : ""
+  );
+  let outOfScopeWarnings = $derived(findOutOfScopeLinks(stableRelPath, content));
   let yCollabDocActive = false;
+  let applyExternalBodyToYDoc: ((nextBody: string) => void) | null = null;
   let lastLocalContent: string | null = null;
+  let appliedExternalVersion = 0;
   let pendingChangeValue: string | null = null;
   let pendingChangeTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressTrailingEmit = false;
+  let suppressPropSyncEmit = false;
   let pendingChangeMaxTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function emitChange(next: string) {
-    lastLocalContent = next;
-    onChange(next);
+  function computeMinimalDiff(prev: string, next: string) {
+    let p = 0;
+    const minLen = Math.min(prev.length, next.length);
+    while (p < minLen && prev.charCodeAt(p) === next.charCodeAt(p)) p++;
+    let s = 0;
+    while (
+      s < minLen - p &&
+      prev.charCodeAt(prev.length - 1 - s) ===
+        next.charCodeAt(next.length - 1 - s)
+    ) {
+      s++;
+    }
+    return {
+      from: p,
+      to: prev.length - s,
+      insert: next.slice(p, next.length - s),
+    };
   }
 
-  function flushPendingChange() {
+  function clearPendingTimers() {
     if (pendingChangeTimer) {
       clearTimeout(pendingChangeTimer);
       pendingChangeTimer = null;
@@ -394,15 +530,34 @@
       clearTimeout(pendingChangeMaxTimer);
       pendingChangeMaxTimer = null;
     }
+  }
+
+  function emitChange(next: string) {
+    clearPendingTimers();
+    pendingChangeValue = null;
+    onPendingEdit?.(false);
+    lastLocalContent = next;
+    onChange(next);
+  }
+
+  function flushPendingChange() {
     if (pendingChangeValue !== null) {
-      const next = pendingChangeValue;
-      pendingChangeValue = null;
-      emitChange(next);
+      emitChange(pendingChangeValue);
+    } else {
+      clearPendingTimers();
+      onPendingEdit?.(false);
     }
   }
 
   function scheduleOnChange(next: string) {
+    const wasPending =
+      pendingChangeValue !== null ||
+      pendingChangeTimer !== null ||
+      pendingChangeMaxTimer !== null;
     pendingChangeValue = next;
+    if (!wasPending) {
+      onPendingEdit?.(true);
+    }
     if (pendingChangeTimer) clearTimeout(pendingChangeTimer);
     pendingChangeTimer = setTimeout(() => {
       flushPendingChange();
@@ -410,9 +565,14 @@
     if (!pendingChangeMaxTimer) {
       pendingChangeMaxTimer = setTimeout(() => {
         flushPendingChange();
-      }, 500);
+      }, 400);
     }
   }
+
+  $effect(() => {
+    if (!registerFlush) return;
+    return registerFlush(flushPendingChange);
+  });
 
   onDestroy(() => {
     flushPendingChange();
@@ -520,15 +680,69 @@
     return EditorView.theme(
       {
         "&": { overflow: "visible" },
-        ".cm-scroller": { overflow: "visible" },
+        "&.cm-focused": { outline: "none" },
+        // CodeMirror's unlayered base theme sets `font-family: monospace` on
+        // .cm-scroller, which beats our layered .cm-editor rule by inheritance
+        // rules (a direct declaration always wins over an inherited one), so
+        // the editor never used --rn-font-mono. Set family + ligature features
+        // here, in the editor's own (unlayered) theme.
+        ".cm-scroller": {
+          overflow: "visible",
+          fontFamily: "var(--rn-font-mono)",
+          fontFeatureSettings: "var(--rn-font-feature-settings)",
+        },
         ".cm-content": {
           padding: "0 var(--rn-doc-pad-x)",
           boxSizing: "border-box",
-          caretColor: "var(--rn-accent)",
+          caretColor: "var(--rn-caret-color, var(--rn-accent))",
+          fontFeatureSettings: "var(--rn-font-feature-settings)",
         },
-        ".cm-line": { padding: "2px 0" },
+        ".cm-content:focus, .cm-content:focus-visible, [contenteditable]:focus": {
+          outline: "none",
+        },
+        ".cm-line": { padding: "var(--rn-cm-line-padding, 2px 0)" },
+        ".cm-line.cm-rn-list-line": {
+          paddingLeft: "var(--rn-list-hang, 0px)",
+        },
+        ".cm-line.cm-rn-codeblock-line": {
+          padding: "var(--rn-codeblock-line-padding, 0.14rem 1rem)",
+        },
+        ".cm-line.cm-rn-codeblock-start": {
+          paddingTop: "var(--rn-codeblock-pad-y, 0.65rem)",
+        },
+        ".cm-line.cm-rn-codeblock-end": {
+          paddingBottom: "var(--rn-codeblock-pad-y, 0.65rem)",
+        },
+        ".cm-line.cm-rn-codeblock-indented": {
+          paddingTop: "0.35rem",
+          paddingBottom: "0.35rem",
+        },
+        ".cm-line.cm-rn-blockquote-line": {
+          paddingLeft: "var(--rn-blockquote-pad-left, 0.9rem)",
+        },
+        ".cm-line.cm-rn-callout-editing": {
+          paddingLeft: "var(--rn-callout-edit-pad-left, 0.75rem)",
+        },
         ".cm-cursor, .cm-dropCursor": {
-          borderLeftColor: "var(--rn-accent)",
+          borderLeftColor: "var(--rn-caret-color, var(--rn-accent))",
+        },
+        ".cm-ySelectionCaretDot": {
+          transition: "none",
+        },
+        ".cm-ySelectionInfo": {
+          opacity: "0",
+          top: "-1.35em",
+          left: "-1px",
+          fontFamily: "var(--rn-font-mono)",
+          fontSize: "0.68rem",
+          fontWeight: "600",
+          padding: "1px 5px",
+          borderRadius: "3px 3px 3px 0",
+          pointerEvents: "auto",
+          transition: "none",
+        },
+        ".cm-ySelectionCaret:hover > .cm-ySelectionInfo, .cm-ySelectionCaret:active > .cm-ySelectionInfo, .cm-ySelectionCaret:focus-within > .cm-ySelectionInfo": {
+          opacity: "1",
         },
       },
       { dark }
@@ -820,9 +1034,10 @@
 
   $effect(() => {
     const host = cmHostEl;
-    const key = `${vaultPath}::${relPath}::${rawCode ? "raw" : "live"}`;
+    const key = `${stableVaultPath}::${stableRelPath}::${rawCode ? "raw" : "live"}`;
 
     if (!isMarkdown || !host) {
+      previewFootnotes = [];
       if (cmView) {
         cmView.destroy();
         cmView = null;
@@ -836,12 +1051,15 @@
     }
 
     if (cmView) {
+      untrack(() => flushPendingChange());
       cmView.destroy();
       cmView = null;
     }
+    if (rawCode) previewFootnotes = [];
 
     mountedKey = key;
     lastLocalContent = null;
+    appliedExternalVersion = untrack(() => externalVersion);
     const initialDoc = untrack(() => parsedFm.body);
     const initialPreview = untrack(() => isPreview);
 
@@ -902,10 +1120,15 @@
           createLivePreviewExtension({
             getVaultPath: () => vaultPath,
             getRelPath: () => relPath,
+            getVaultEntries: () => vaultEntries,
             isPreview: () => isPreview,
             getAllowInlineJs: () => allowInlineJs,
             onOpenWikilink,
             onPasteImage: savePastedImage,
+            onJumpToFootnote: jumpToFootnote,
+            onFootnotesChange: (items) => {
+              previewFootnotes = items;
+            },
             onToggleReadOnlyCheckbox: (bracketFrom, nextChar) => {
               if (!cmView) return;
               cmView.dispatch({
@@ -944,20 +1167,23 @@
             }
           }
           if (fmEffect) {
-            if (pendingChangeTimer) {
-              clearTimeout(pendingChangeTimer);
-              pendingChangeTimer = null;
-            }
-            if (pendingChangeMaxTimer) {
-              clearTimeout(pendingChangeMaxTimer);
-              pendingChangeMaxTimer = null;
-            }
+            clearPendingTimers();
             pendingChangeValue = null;
+            onPendingEdit?.(false);
             emitChange(`${fmEffect.next}${update.state.doc.toString()}`);
           } else if (update.docChanged) {
             const nextBody = update.state.doc.toString();
             const prefix = untrack(() => frontmatterPrefix);
-            scheduleOnChange(prefix ? `${prefix}${nextBody}` : nextBody);
+            if (suppressPropSyncEmit) {
+              // External or prop sync updates CodeMirror without dirtying the tab.
+            } else if (suppressTrailingEmit) {
+              suppressTrailingEmit = false;
+            } else {
+              scheduleOnChange(prefix ? `${prefix}${nextBody}` : nextBody);
+            }
+          }
+          if (update.docChanged && isMarkdown && !update.state.readOnly) {
+            ensureTrailingBlockLine(update.view, suppressPropSyncEmit);
           }
           if (
             (update.selectionSet || update.docChanged) &&
@@ -976,19 +1202,25 @@
       state,
       parent: host,
     });
+    ensureTrailingBlockLine(cmView, true);
   });
 
   $effect(() => {
-    const shareId = activeCollabShareId;
-    const shareRel = activeCollabShareRel;
+    const _sessionKey = collabSessionKey;
     const view = cmView;
-    const vp = vaultPath;
-    const rp = relPath;
-    if (!view || !shareId || !vp || !rp || !isMarkdown || rawCode) {
+    if (!view || !_sessionKey) {
       yCollabDocActive = false;
       if (view) {
         view.dispatch({ effects: collabCompartment.reconfigure([]) });
       }
+      return;
+    }
+    const shareId = untrack(() => activeCollabShareId);
+    const shareRel = untrack(() => activeCollabShareRel);
+    const vp = untrack(() => stableVaultPath);
+    const rp = untrack(() => stableRelPath);
+    if (!shareId || !vp || !rp) {
+      yCollabDocActive = false;
       return;
     }
     const shareSnapshot = untrack(() => activeCollabShare);
@@ -1087,27 +1319,16 @@
 
         const currentDoc = view.state.doc.toString();
         let yStr = ytext.toString();
-        if (currentDoc !== beforeDoc && yStr === beforeDoc) {
-          // User typed while collabOpenDoc was opening: apply local delta onto Y.Text instead of discarding keystrokes.
-          let p = 0;
-          const minLen = Math.min(beforeDoc.length, currentDoc.length);
-          while (p < minLen && beforeDoc.charCodeAt(p) === currentDoc.charCodeAt(p)) p++;
-          let s = 0;
-          while (
-            s < minLen - p &&
-            beforeDoc.charCodeAt(beforeDoc.length - 1 - s) ===
-              currentDoc.charCodeAt(currentDoc.length - 1 - s)
-          ) {
-            s++;
-          }
-          const delCount = beforeDoc.length - p - s;
-          const insText = currentDoc.slice(p, currentDoc.length - s);
+        if (currentDoc !== beforeDoc) {
+          // User typed while collabOpenDoc was waiting: merge local delta onto Y.Text instead of discarding keystrokes.
+          const diff = computeMinimalDiff(beforeDoc, currentDoc);
           ydoc.transact(() => {
-            if (delCount > 0) ytext.delete(p, delCount);
-            if (insText.length > 0) ytext.insert(p, insText);
+            if (diff.to > diff.from) ytext.delete(diff.from, diff.to - diff.from);
+            if (diff.insert.length > 0) ytext.insert(diff.from, diff.insert);
           }, "local-init");
           yStr = ytext.toString();
-        } else if (currentDoc !== yStr) {
+        }
+        if (currentDoc !== yStr) {
           const sel = view.state.selection.main;
           const maxPos = yStr.length;
           view.dispatch({
@@ -1124,6 +1345,15 @@
             yCollab(ytext, awareness, { undoManager: false })
           ),
         });
+        applyExternalBodyToYDoc = (nextBody: string) => {
+          const curY = ytext.toString();
+          if (curY === nextBody) return;
+          const diff = computeMinimalDiff(curY, nextBody);
+          ydoc.transact(() => {
+            if (diff.to > diff.from) ytext.delete(diff.from, diff.to - diff.from);
+            if (diff.insert.length > 0) ytext.insert(diff.from, diff.insert);
+          }, "external-reload");
+        };
         yCollabAttached = true;
         yCollabDocActive = true;
         broadcastCurrentAwareness();
@@ -1181,6 +1411,7 @@
     return () => {
       cancelled = true;
       yCollabDocActive = false;
+      applyExternalBodyToYDoc = null;
       flushYUpdates();
       if (awarenessTimer) {
         clearTimeout(awarenessTimer);
@@ -1204,30 +1435,99 @@
 
   $effect(() => {
     const body = parsedFm.body;
-    if (!cmView || !isMarkdown) return;
-    if (lastLocalContent !== null && content === lastLocalContent) return;
-    const activeEl = document.activeElement;
-    const editorHasFocus =
-      cmView.hasFocus || (activeEl !== null && cmView.dom.contains(activeEl));
-    if (
-      editorHasFocus ||
-      pendingChangeValue !== null ||
-      pendingChangeTimer !== null ||
-      pendingChangeMaxTimer !== null ||
-      yCollabDocActive
-    ) {
+    const extVer = externalVersion;
+    if (!isMarkdown) {
+      const el = rawTextareaEl;
+      if (!el) return;
+      const isExternalReload = extVer !== appliedExternalVersion;
+      if (!isExternalReload) {
+        if (lastLocalContent !== null && content === lastLocalContent) return;
+        if (
+          document.activeElement === el ||
+          pendingChangeValue !== null ||
+          pendingChangeTimer !== null ||
+          pendingChangeMaxTimer !== null
+        ) {
+          return;
+        }
+      } else {
+        if (
+          pendingChangeValue !== null ||
+          pendingChangeTimer !== null ||
+          pendingChangeMaxTimer !== null
+        ) {
+          return;
+        }
+        appliedExternalVersion = extVer;
+      }
+      lastLocalContent = content;
+      if (el.value !== content) {
+        const start = el.selectionStart;
+        const end = el.selectionEnd;
+        el.value = content;
+        if (document.activeElement === el) {
+          const maxPos = content.length;
+          el.setSelectionRange(Math.min(start, maxPos), Math.min(end, maxPos));
+        }
+      }
       return;
     }
-    if (cmView.state.doc.toString() === body) return;
-    const sel = cmView.state.selection.main;
-    const maxPos = body.length;
-    cmView.dispatch({
-      changes: { from: 0, to: cmView.state.doc.length, insert: body },
-      selection: {
-        anchor: Math.min(sel.anchor, maxPos),
-        head: Math.min(sel.head, maxPos),
-      },
-    });
+    if (!cmView) return;
+    const isExternalReload = extVer !== appliedExternalVersion;
+    if (!isExternalReload) {
+      if (yCollabDocActive) return;
+      if (lastLocalContent !== null && content === lastLocalContent) return;
+      const activeEl = document.activeElement;
+      const editorHasFocus =
+        cmView.hasFocus || (activeEl !== null && cmView.dom.contains(activeEl));
+      if (
+        editorHasFocus ||
+        pendingChangeValue !== null ||
+        pendingChangeTimer !== null ||
+        pendingChangeMaxTimer !== null
+      ) {
+        return;
+      }
+    } else {
+      if (
+        pendingChangeValue !== null ||
+        pendingChangeTimer !== null ||
+        pendingChangeMaxTimer !== null
+      ) {
+        return;
+      }
+      appliedExternalVersion = extVer;
+    }
+    const normalizedBody = body.replace(/\r\n/g, "\n");
+    const currentDoc = cmView.state.doc.toString();
+    if (currentDoc === normalizedBody) {
+      lastLocalContent = content;
+      return;
+    }
+    if (yCollabDocActive) {
+      if (applyExternalBodyToYDoc) {
+        suppressPropSyncEmit = true;
+        lastLocalContent = content;
+        try {
+          applyExternalBodyToYDoc(normalizedBody);
+        } finally {
+          suppressPropSyncEmit = false;
+          suppressTrailingEmit = false;
+        }
+      }
+      return;
+    }
+    const diff = computeMinimalDiff(currentDoc, normalizedBody);
+    suppressPropSyncEmit = true;
+    lastLocalContent = content;
+    try {
+      cmView.dispatch({
+        changes: diff,
+      });
+    } finally {
+      suppressPropSyncEmit = false;
+      suppressTrailingEmit = false;
+    }
   });
 
   $effect(() => {
@@ -1264,7 +1564,12 @@
     const req = headingTarget;
     if (!req || !cmView || !isMarkdown || req.relPath !== relPath) return;
     const query = req.heading.trim().toLowerCase();
-    if (!query) return;
+    if (!query) {
+      // Empty heading = history navigation back to the plain note entry
+      // from a section of the same note: return to the top.
+      cmView.dispatch({ selection: { anchor: 0 }, scrollIntoView: true });
+      return;
+    }
     const doc = cmView.state.doc;
     for (let i = 1; i <= doc.lines; i++) {
       const line = doc.line(i);
@@ -1330,17 +1635,41 @@
 
   function insertSnippet(snippet: string) {
     if (!cmView || isPreview) return;
-    const { from, to } = cmView.state.selection.main;
+    let { from, to } = cmView.state.selection.main;
     const line = cmView.state.doc.lineAt(from);
     const quoteMatch = line.text.match(/^(\s*(?:>\s*)+)/);
     const quotePrefix = quoteMatch ? quoteMatch[1] : "";
     let finalSnippet = snippet;
     if (quotePrefix) {
-      const afterPrefix = line.text.slice(quotePrefix.length).trim();
-      if (finalSnippet.startsWith("\n") && afterPrefix === "") {
+      const prefixEnd = line.from + quotePrefix.length;
+      const afterPrefix = line.text.slice(quotePrefix.length);
+      const normalizedQuote = /\s$/.test(quotePrefix)
+        ? quotePrefix
+        : `${quotePrefix} `;
+      if (from === to) {
+        if (
+          finalSnippet.startsWith("\n") &&
+          /^\[![a-zA-Z0-9_-]+\]/.test(afterPrefix.trimStart())
+        ) {
+          from = line.to;
+          to = line.to;
+        } else if (from < prefixEnd) {
+          if (afterPrefix.trim() === "") {
+            from = line.to;
+            to = line.to;
+          } else {
+            from = prefixEnd;
+            to = prefixEnd;
+          }
+        }
+      }
+      if (finalSnippet.startsWith("\n") && afterPrefix.trim() === "") {
         finalSnippet = finalSnippet.slice(1);
       }
-      finalSnippet = finalSnippet.replace(/\n/g, `\n${quotePrefix}`);
+      if (!/\s$/.test(quotePrefix) && afterPrefix.trim() === "" && from === line.to) {
+        finalSnippet = ` ${finalSnippet}`;
+      }
+      finalSnippet = finalSnippet.replace(/\n/g, `\n${normalizedQuote}`);
     }
     cmView.dispatch({
       changes: { from, to, insert: finalSnippet },
@@ -1382,6 +1711,65 @@
     const afterPrefix = quoteMatch ? line.text.slice(quoteMatch[1].length) : line.text;
     const prefix = afterPrefix.trim() === "" ? "" : "\n";
     insertSnippet(`${prefix}| Column | Column |\n| --- | --- |\n| Cell | Cell |\n`);
+  }
+
+  function insertFootnote() {
+    if (!cmView || isPreview) return;
+    const doc = cmView.state.doc.toString();
+    const defined = new Set(
+      [...doc.matchAll(/^\[\^([^\]]+)\]:/gm)].map((m) => m[1])
+    );
+    let n = 1;
+    while (defined.has(String(n))) n++;
+    const label = `[^${n}]`;
+    const { from, to } = cmView.state.selection.main;
+    const selected = cmView.state.doc.sliceString(from, to).trim();
+    cmView.dispatch({
+      changes: { from, to, insert: label },
+      selection: { anchor: from + label.length },
+    });
+    const endText = cmView.state.doc.toString();
+    const sep = endText.endsWith("\n\n") ? "" : endText.endsWith("\n") ? "\n" : "\n\n";
+    const def = `${sep}${label}: ${selected}`;
+    const defFrom = cmView.state.doc.length;
+    cmView.dispatch({
+      changes: { from: defFrom, insert: def },
+      // With selected text, the note is already written — keep the caret
+      // after the reference. Otherwise land in the empty definition.
+      selection: { anchor: selected ? from + label.length : defFrom + def.length },
+    });
+    cmView.focus();
+    flyout = null;
+    ctxMenu = null;
+  }
+
+  /** True when the doc ends with a renderable block element (table row,
+   *  fence/math close, HTML/SVG block, callout/quote, HR, embed) with no
+   *  blank line after it — the caret can't be placed below such blocks in
+   *  live preview, so the editor keeps one trailing empty line there. */
+  function docEndsWithRenderableBlock(text: string): boolean {
+    if (!text || text.endsWith("\n")) return false;
+    const last = text.slice(text.lastIndexOf("\n") + 1).trim();
+    if (!last) return false;
+    return (
+      last.startsWith("|") ||
+      last.startsWith(">") ||
+      last.startsWith("```") ||
+      last.startsWith("~~~") ||
+      last.startsWith("$$") ||
+      last.startsWith("<") ||
+      last.startsWith("![[") ||
+      /^(-{3,}|\*{3,}|_{3,})$/.test(last)
+    );
+  }
+
+  function ensureTrailingBlockLine(view: EditorView, silent = false) {
+    if (view.state.readOnly) return;
+    if (!docEndsWithRenderableBlock(view.state.doc.toString())) return;
+    if (silent) suppressTrailingEmit = true;
+    view.dispatch({
+      changes: { from: view.state.doc.length, insert: "\n" },
+    });
   }
 
   function toggleChecklist() {
@@ -1508,38 +1896,34 @@
       });
     } else if (action === "copy") {
       const text = cmView.state.doc.sliceString(from, to);
-      if (text) await navigator.clipboard.writeText(text);
+      if (text) await writeClipboardText(text);
     } else if (action === "cut" && !isPreview) {
       const text = cmView.state.doc.sliceString(from, to);
-      if (text) {
-        await navigator.clipboard.writeText(text);
+      // Only delete the selection once the text is safely on the clipboard.
+      if (text && (await writeClipboardText(text))) {
         cmView.dispatch({ changes: { from, to, insert: "" } });
       }
     } else if (action === "pastePlain" && !isPreview) {
-      const text = await navigator.clipboard.readText();
+      const text = await readClipboardText();
       if (text) cmView.dispatch({ changes: { from, to, insert: text } });
     } else if (action === "paste" && !isPreview) {
       let insertedImage = false;
       try {
-        const clipboardItems = await navigator.clipboard.read();
-        for (const item of clipboardItems) {
-          const imageType = item.types.find((t) => t.startsWith("image/"));
-          if (!imageType) continue;
-          const blob = await item.getType(imageType);
+        const blob = await readClipboardImage();
+        if (blob) {
           await insertPastedImage(
-            new File([blob], `pasted.${imageExtension(imageType)}`, {
-              type: imageType,
+            new File([blob], `pasted.${imageExtension(blob.type)}`, {
+              type: blob.type,
             }),
             cmView
           );
           insertedImage = true;
-          break;
         }
       } catch {
-        // Rich clipboard reads are not always permitted; fall back to text.
+        // Image reads are not always permitted; fall back to text.
       }
       if (!insertedImage) {
-        const text = await navigator.clipboard.readText();
+        const text = await readClipboardText();
         if (text) cmView.dispatch({ changes: { from, to, insert: text } });
       }
     }
@@ -1550,6 +1934,7 @@
   function handleRawCodeKeydown(event: KeyboardEvent) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
+      flushPendingChange();
       onSave();
       return;
     }
@@ -1558,11 +1943,11 @@
       const target = event.currentTarget as HTMLTextAreaElement;
       const start = target.selectionStart;
       const end = target.selectionEnd;
-      const next = content.slice(0, start) + "  " + content.slice(end);
-      onChange(next);
-      requestAnimationFrame(() => {
-        target.selectionStart = target.selectionEnd = start + 2;
-      });
+      const currentVal = target.value;
+      const next = currentVal.slice(0, start) + "  " + currentVal.slice(end);
+      target.value = next;
+      target.selectionStart = target.selectionEnd = start + 2;
+      scheduleOnChange(next);
     }
   }
 </script>
@@ -1579,6 +1964,7 @@
     <MarkdownPreview
       {vaultPath}
       {relPath}
+      {vaultEntries}
       {content}
       {allowInlineJs}
       {onOpenWikilink}
@@ -1587,10 +1973,10 @@
   {:else if !isMarkdown}
     <div class="rn-editor-pane" data-rn-pane="code-editor">
       <textarea
+        bind:this={rawTextareaEl}
         class="rn-editor-textarea"
         aria-label="File source editor"
-        value={content}
-        oninput={(e) => onChange((e.currentTarget as HTMLTextAreaElement).value)}
+        oninput={(e) => scheduleOnChange((e.currentTarget as HTMLTextAreaElement).value)}
         onkeydown={handleRawCodeKeydown}
         spellcheck="false"
       ></textarea>
@@ -1751,6 +2137,27 @@
           });
         }}
       ></div>
+      {#if isPreview && !rawCode && renderedFootnotes.length > 0}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+        <section
+          class="rn-footnotes rn-prose"
+          bind:this={footnotesEl}
+          aria-label="Footnotes"
+          onclick={handleFootnotesClick}
+        >
+          <hr />
+          <ol>
+            {#each renderedFootnotes as fn (fn.id)}
+              <li
+                id={`rn-fn-${fn.id}`}
+                class:is-fn-highlighted={highlightedFnId === fn.id}
+              >
+                {@html fn.html}
+              </li>
+            {/each}
+          </ol>
+        </section>
+      {/if}
     </div>
   {/if}
 </div>
@@ -2051,6 +2458,18 @@
           <Code size={15} />
           <span>Inline code</span>
         </button>
+        <button type="button" class="rn-ctx-item" onclick={() => ctxWrap("==")}>
+          <Highlighter size={15} />
+          <span>Highlight</span>
+        </button>
+        <button type="button" class="rn-ctx-item" onclick={() => ctxWrap("$")}>
+          <MathOperations size={15} />
+          <span>Inline math</span>
+        </button>
+        <button type="button" class="rn-ctx-item" onclick={() => ctxWrap("%%")}>
+          <Percent size={15} />
+          <span>Comment</span>
+        </button>
       {/if}
     {:else if kind === "paragraph"}
       {#each [1, 2, 3, 4, 5, 6] as level (level)}
@@ -2083,7 +2502,7 @@
       <button
         type="button"
         class="rn-ctx-item"
-        onclick={() => insertSnippet("\n| Column | Column |\n| --- | --- |\n| Cell | Cell |\n")}
+        onclick={insertTable}
       >
         <Table size={15} />
         <span>Table</span>
@@ -2111,6 +2530,31 @@
       >
         <Paperclip size={15} />
         <span>Attachment</span>
+      </button>
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={insertFootnote}
+      >
+        <Asterisk size={15} />
+        <span>Footnote</span>
+      </button>
+      <div class="rn-ctx-sep"></div>
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => insertSnippet("\n\n---\n")}
+      >
+        <Minus size={15} />
+        <span>Horizontal rule</span>
+      </button>
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => insertSnippet("\n> [!note] Note\n> \n")}
+      >
+        <Quotes size={15} />
+        <span>Callout</span>
       </button>
       <button
         type="button"

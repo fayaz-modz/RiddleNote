@@ -34,6 +34,8 @@ export interface DockContext {
   openNote: (relPath: string, paneId?: string) => void;
   openWikilink: (target: string, paneId: string) => void;
   updateContent: (relPath: string, content: string) => void;
+  setTabPendingEdit: (relPath: string, pending: boolean) => void;
+  registerEditorFlush: (relPath: string, flush: () => void) => () => void;
   saveTab: (relPath: string) => void;
   createNote: (paneId: string) => void;
   closeTab: (tab: DockTab) => void;

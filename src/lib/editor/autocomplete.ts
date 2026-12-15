@@ -10,9 +10,10 @@ import {
   type CompletionContext,
   type CompletionResult,
 } from "@codemirror/autocomplete";
-import { Prec, type Extension } from "@codemirror/state";
+import { Prec, type EditorState, type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { readVaultFile } from "$lib/api/vault";
+import { extractBlocks } from "$lib/markdown/links";
 import type { VaultEntry } from "$lib/types";
 
 interface MathSymbolSpec {
@@ -155,16 +156,32 @@ const MATH_BARE_COMPLETIONS: Completion[] = MATH_ITEMS.map((item) => {
 
 const CALLOUT_TYPES = [
   { label: "note", detail: "General note callout" },
-  { label: "tip", detail: "Helpful tip" },
+  { label: "abstract", detail: "Abstract or summary" },
+  { label: "summary", detail: "Summary callout" },
+  { label: "tldr", detail: "TL;DR callout" },
   { label: "info", detail: "Informational notice" },
-  { label: "warning", detail: "Caution or warning" },
-  { label: "danger", detail: "Critical risk or alert" },
+  { label: "todo", detail: "Action item callout" },
+  { label: "tip", detail: "Helpful tip" },
+  { label: "hint", detail: "Helpful hint" },
   { label: "important", detail: "Key highlight" },
+  { label: "success", detail: "Completed or passing state" },
+  { label: "check", detail: "Checked / done callout" },
+  { label: "done", detail: "Done callout" },
+  { label: "question", detail: "Open question" },
+  { label: "help", detail: "Help callout" },
+  { label: "faq", detail: "FAQ callout" },
+  { label: "warning", detail: "Caution or warning" },
+  { label: "caution", detail: "Caution callout" },
+  { label: "attention", detail: "Attention callout" },
+  { label: "failure", detail: "Failure callout" },
+  { label: "fail", detail: "Fail callout" },
+  { label: "missing", detail: "Missing item callout" },
+  { label: "danger", detail: "Critical risk or alert" },
+  { label: "error", detail: "Error callout" },
+  { label: "bug", detail: "Bug callout" },
   { label: "example", detail: "Worked example" },
   { label: "quote", detail: "Highlighted quotation" },
-  { label: "success", detail: "Completed or passing state" },
-  { label: "todo", detail: "Action item callout" },
-  { label: "question", detail: "Open question" },
+  { label: "cite", detail: "Citation callout" },
 ];
 
 const FENCE_COMPLETIONS: Completion[] = [
@@ -197,11 +214,22 @@ function slash(
       const line = view.state.doc.lineAt(from);
       const quoteMatch = line.text.match(/^(\s*(?:>\s*)+)/);
       const quotePrefix = quoteMatch ? quoteMatch[1] : "";
-      const finalTemplate =
-        quotePrefix && template.includes("\n")
-          ? template.replace(/\n/g, `\n${quotePrefix}`)
+      const normalizedQuote =
+        quotePrefix && !/\s$/.test(quotePrefix) ? `${quotePrefix} ` : quotePrefix;
+      const beforeSlash = line.text.slice(quotePrefix.length, from - line.from);
+      let insertFrom = from;
+      let finalTemplate =
+        normalizedQuote && template.includes("\n")
+          ? template.replace(/\n/g, `\n${normalizedQuote}`)
           : template;
-      snippet(finalTemplate)(view, completion, from, to);
+      if (template.includes("\n") && beforeSlash.trim() !== "") {
+        const trailingWs = beforeSlash.match(/[ \t]+$/)?.[0].length ?? 0;
+        insertFrom = from - trailingWs;
+        finalTemplate = `\n${normalizedQuote}${finalTemplate}`;
+      } else if (quotePrefix && !/\s$/.test(quotePrefix) && beforeSlash === "") {
+        finalTemplate = ` ${finalTemplate}`;
+      }
+      snippet(finalTemplate)(view, completion, insertFrom, to);
     },
   };
 }
@@ -236,6 +264,34 @@ const SLASH_DEFS: Array<{
 const SLASH_COMPLETIONS: Completion[] = SLASH_DEFS.map((d) =>
   slash(d.template, d.label, d.detail, d.type)
 );
+
+/** Slash commands that are safe inside a table cell (inline-only). Block
+ *  inserts (callout, table, math block, code fence, component, task lists)
+ *  are hidden there — same restriction as the context menu. */
+const SLASH_INLINE_LABELS = new Set(["/inline-math", "/link", "/embed"]);
+
+function isTableSeparatorText(text: string): boolean {
+  return text.includes("-") && text.includes("|") && /^\s*\|[\s:|-]+\|?\s*$/.test(text);
+}
+
+function isTableRowText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.includes("|") && !trimmed.startsWith("```");
+}
+
+function isInTableRow(state: EditorState, pos: number): boolean {
+  const line = state.doc.lineAt(pos);
+  if (!isTableRowText(line.text)) return false;
+  const prev = line.number > 1 ? state.doc.line(line.number - 1).text : "";
+  const next =
+    line.number < state.doc.lines ? state.doc.line(line.number + 1).text : "";
+  return (
+    isTableSeparatorText(prev) ||
+    isTableSeparatorText(next) ||
+    isTableRowText(prev) ||
+    isTableRowText(next)
+  );
+}
 
 function getBlockContext(context: CompletionContext): {
   inCodeFence: boolean;
@@ -370,6 +426,21 @@ export async function riddlenoteCompletionSource(
               }
             }
           }
+          const fragmentPart = inner.slice(hashIdx + 1);
+          if (fragmentPart.startsWith("^")) {
+            const blocks = extractBlocks(sourceText);
+            if (blocks.length === 0) return null;
+            return {
+              from: wikiMatch.from + 2 + hashIdx + 1,
+              validFor: /^\^[a-zA-Z0-9_-]*$/,
+              options: blocks.map((b) => ({
+                label: `^${b.id}`,
+                detail: b.text.slice(0, 48) || `Line ${b.line}`,
+                type: "property",
+                apply: `^${b.id}${closing}`,
+              })),
+            };
+          }
           const headings = extractMarkdownHeadings(sourceText);
           if (headings.length === 0) return null;
           return {
@@ -495,7 +566,11 @@ export async function riddlenoteCompletionSource(
       return {
         from: slashMatch.from + slashIdx,
         validFor: /^\/[a-zA-Z0-9_-]*$/,
-        options: SLASH_COMPLETIONS,
+        options: isInTableRow(context.state, slashMatch.from)
+          ? SLASH_COMPLETIONS.filter((c) =>
+              SLASH_INLINE_LABELS.has(c.label as string)
+            )
+          : SLASH_COMPLETIONS,
       };
     }
   }
@@ -527,7 +602,7 @@ const autocompleteTheme = EditorView.theme({
     color: "var(--ui-foreground)",
   },
   ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {
-    backgroundColor: "var(--rn-accent-soft)",
+    backgroundColor: "var(--rn-active-bg, var(--ui-muted))",
     color: "var(--ui-foreground)",
   },
   ".cm-tooltip-autocomplete .cm-completionLabel": {
@@ -535,7 +610,7 @@ const autocompleteTheme = EditorView.theme({
     color: "inherit",
   },
   ".cm-tooltip-autocomplete .cm-completionMatchedText": {
-    color: "var(--rn-accent)",
+    color: "var(--rn-blue, var(--rn-accent))",
     fontWeight: "600",
     textDecoration: "none",
   },

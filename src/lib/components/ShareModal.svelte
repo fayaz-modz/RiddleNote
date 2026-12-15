@@ -38,7 +38,7 @@
   }}
 >
   <DialogBackdrop />
-  <DialogContent class="rn-share-dialog" aria-label="Share & Collaborate">
+  <DialogContent class="rn-share-dialog" data-rn-modal="share" aria-label="Share & Collaborate">
     <header class="rn-settings-header rn-share-header">
       <div class="rn-share-header-left">
         <div class="rn-share-header-titles">

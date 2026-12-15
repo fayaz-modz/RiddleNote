@@ -6,6 +6,7 @@ import {
   collabPushShareToPeer,
   collabRemoveTrustedDevice,
   collabRequestJoin,
+  collabRespondDeleteNotice,
   collabRespondJoin,
   collabRespondShareOffer,
   collabSaveShare,
@@ -17,11 +18,13 @@ import type {
   CollabPresence,
   CollabStateResponse,
   DirectShareOffer,
+  IncomingDeleteNotice,
   OutgoingJoin,
   PairingRequest,
   PeerStatus,
   ShareEntry,
   ShareScope,
+  SyncStatusPayload,
   TrustedDevice,
 } from "$lib/types";
 
@@ -52,10 +55,12 @@ export const collabStore = $state<{
   outgoingJoins: OutgoingJoin[];
   trustedDevices: TrustedDevice[];
   incomingOffers: DirectShareOffer[];
+  incomingDeletes: IncomingDeleteNotice[];
   peerStatuses: PeerStatus[];
   presence: CollabPresence[];
   peerAliases: Record<string, string>;
   syncing: boolean;
+  syncStatus: SyncStatusPayload;
   status: string;
   dialogRequest: ShareDialogRequest | null;
 }>({
@@ -65,22 +70,56 @@ export const collabStore = $state<{
   outgoingJoins: [],
   trustedDevices: [],
   incomingOffers: [],
+  incomingDeletes: [],
   peerStatuses: [],
   presence: [],
   peerAliases: loadPeerAliases(),
   syncing: false,
+  syncStatus: {
+    state: "synced",
+    bytesPerSec: 0,
+    completedFiles: 0,
+    totalFiles: 0,
+    message: "Synced",
+  },
   status: "",
   dialogRequest: null,
 });
 
+export function setSyncStatus(next: SyncStatusPayload) {
+  collabStore.syncStatus = next;
+  collabStore.syncing = next.state === "indexing" || next.state === "syncing";
+}
+
 function applyState(res: CollabStateResponse) {
   collabStore.localNodeId = res.localNodeId;
+  if (res.localNodeId && collabStore.status.startsWith("Collab init:")) {
+    collabStore.status = "";
+  }
   collabStore.shares = res.shares;
   collabStore.pendingRequests = res.pendingRequests ?? [];
   collabStore.outgoingJoins = res.outgoingJoins ?? [];
   collabStore.trustedDevices = res.trustedDevices ?? [];
   collabStore.incomingOffers = res.incomingOffers ?? [];
+  collabStore.incomingDeletes = res.incomingDeletes ?? [];
   collabStore.peerStatuses = res.peerStatuses ?? [];
+  if (res.syncStatus && res.syncStatus.state) {
+    setSyncStatus(res.syncStatus);
+  }
+}
+
+export function applyCollabState(res: CollabStateResponse) {
+  applyState(res);
+}
+
+export async function respondDeleteNotice(
+  vaultPath: string,
+  noticeId: string,
+  accept: boolean
+) {
+  const res = await collabRespondDeleteNotice(vaultPath, noticeId, accept);
+  applyState(res);
+  return res;
 }
 
 export function getPeerDisplayName(nodeId: string, fallbackName = ""): string {
@@ -150,13 +189,16 @@ export async function refreshCollabState(
   vaultPath: string,
   deviceName?: string,
   avatarId?: string
-) {
-  if (!vaultPath) return;
+): Promise<boolean> {
+  if (!vaultPath) return false;
   try {
     const res = await collabGetState(vaultPath, deviceName, avatarId);
     applyState(res);
+    return Boolean(res.localNodeId);
   } catch (err) {
+    console.error("[RN_COLLAB] refreshCollabState failed", err);
     collabStore.status = `Collab init: ${String(err)}`;
+    return false;
   }
 }
 

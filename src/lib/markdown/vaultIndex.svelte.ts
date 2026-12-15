@@ -21,6 +21,32 @@ export interface PropertyGroup {
 
 const TEXT_EXTS = new Set(["md", "markdown", "txt"]);
 
+/** Live-buffer change notifications (debounced by callers), so preview
+ *  surfaces (embeds, NotePreview) can re-render when a note is edited in
+ *  another pane without being reopened. */
+const contentChangeListeners = new Set<(relPath: string) => void>();
+
+export function subscribeVaultContentChanges(
+  fn: (relPath: string) => void
+): () => void {
+  contentChangeListeners.add(fn);
+  return () => {
+    contentChangeListeners.delete(fn);
+  };
+}
+
+/** The currently mounted workspace's index (single active vault at a time),
+ *  for non-Svelte consumers (embed hydration) to read live buffer overrides. */
+let activeIndex: VaultIndex | null = null;
+
+export function setActiveVaultIndex(index: VaultIndex | null) {
+  activeIndex = index;
+}
+
+export function getActiveVaultIndex(): VaultIndex | null {
+  return activeIndex;
+}
+
 export class VaultIndex {
   files = $state<Record<string, FileMeta>>({});
   loading = $state(false);
@@ -73,6 +99,12 @@ export class VaultIndex {
   setContent(relPath: string, content: string) {
     this.overrides.set(relPath, content);
     this.files = { ...this.files, [relPath]: parseFile(content) };
+    for (const fn of [...contentChangeListeners]) fn(relPath);
+  }
+
+  /** Live open-buffer content for a note, if it is currently open/edited. */
+  getContent(relPath: string): string | undefined {
+    return this.overrides.get(relPath);
   }
 
   forget(relPath: string) {
@@ -83,6 +115,7 @@ export class VaultIndex {
       this.files = next;
     }
     this.signature = "";
+    for (const fn of [...contentChangeListeners]) fn(relPath);
   }
 
   paths(): string[] {

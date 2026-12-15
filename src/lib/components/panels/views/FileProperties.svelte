@@ -82,7 +82,7 @@
         >
           <Input bind:value={newKey} placeholder="key" aria-label="Property key" />
           <Input bind:value={newValue} placeholder="value" aria-label="Property value" />
-          <Button type="submit" class="rn-button-accent">Add</Button>
+          <Button type="submit" class="rn-btn-done" data-rn-variant="neutral">Add</Button>
         </form>
       {/if}
 

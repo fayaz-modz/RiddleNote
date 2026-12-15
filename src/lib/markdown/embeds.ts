@@ -1,0 +1,409 @@
+import { pdfRenderPage, readVaultBinaryDataUrl, readVaultFile } from "$lib/api/vault";
+import {
+  attachCodeCopyButtons,
+  buildSandboxedHtmlSrcdoc,
+  nextIframeId,
+  registerIframeContext,
+  resolveDomVaultAssets,
+  resolveHtmlStringAssets,
+  resolveVaultRelPath,
+} from "$lib/markdown/htmlUtils";
+import { extractNoteFragment, resolveLink } from "$lib/markdown/links";
+import { highlightCodeBlocks } from "$lib/markdown/codeHighlight";
+import {
+  getActiveVaultIndex,
+  subscribeVaultContentChanges,
+} from "$lib/markdown/vaultIndex.svelte";
+import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
+import { renderMarkdownToHtml } from "$lib/markdown/renderer";
+
+/**
+ * Shared hydration for `![[...]]` embed placeholders produced by the renderer
+ * (`[data-rn-embed]` elements). Used by both the reading preview
+ * (MarkdownPreview) and the live editor (EmbedWidget in livePreview.ts), so
+ * embedded notes render identically in both, including nested embeds:
+ * placeholders inside an embedded note are hydrated recursively, with
+ * sibling embeds loading in parallel.
+ *
+ * Recursion is bounded two ways:
+ * - a cycle (a note embedding itself, directly or transitively) is detected
+ *   via the ancestor chain and rendered as a notice instead of looping;
+ * - MAX_EMBED_DEPTH caps non-cyclic chains.
+ * The same note embedded twice as siblings is fine — ancestors are per-chain.
+ */
+export const MAX_EMBED_DEPTH = 10;
+
+export interface EmbedHydrationOptions {
+  vaultPath: string;
+  /** Vault-relative path of the note containing the placeholders at this level. */
+  relPath: string;
+  vaultFiles?: string[];
+  allowJs: boolean;
+  /** Normalized keys (see embedPathKey) of notes already in this embed chain. */
+  ancestors?: string[];
+  onMeasure?: () => void;
+  onOpenWikilink?: (target: string) => void;
+}
+
+/** Classify an embed target the same way the renderer does. */
+export function classifyEmbed(target: string): string {
+  const ext = target.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "html" || ext === "htm") return "html";
+  if (ext === "svg") return "svg";
+  if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
+  if (["mp4", "webm", "mov"].includes(ext)) return "video";
+  if (["mp3", "wav", "ogg", "m4a"].includes(ext)) return "audio";
+  if (ext === "pdf") return "pdf";
+  return "note";
+}
+
+/** Normalized identity key for a vault-relative path, for cycle detection. */
+export function embedPathKey(path: string): string {
+  const parts: string[] = [];
+  for (const seg of path.trim().replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join("/").toLowerCase();
+}
+
+/** Bold title shown for an embed: the heading for `[[Note#Heading]]`
+ *  section embeds, otherwise the target file's name (without `.md`). */
+export function embedTitle(kind: string, rawSrc: string, src: string): string {
+  const hashIdx = rawSrc.indexOf("#");
+  const frag = hashIdx >= 0 ? rawSrc.slice(hashIdx + 1).trim() : "";
+  if (kind === "note" && frag && !frag.startsWith("^")) {
+    try {
+      return decodeURIComponent(frag);
+    } catch {
+      return frag;
+    }
+  }
+  const base = (src.split("#")[0].split("/").pop() ?? src).trim();
+  return kind === "note" ? base.replace(/\.md$/i, "") : base;
+}
+
+function embedTitleEl(text: string): HTMLDivElement {
+  const div = document.createElement("div");
+  div.className = "rn-embed-title";
+  div.textContent = text;
+  return div;
+}
+
+/* ------------------------------------------------------------------ *
+ * Live preview invalidation: an embedded note must re-render when its
+ * target is edited in another pane (open-buffer change via VaultIndex)
+ * or changed on disk (vault-fs-changed, forwarded by Workspace via
+ * notifyPreviewFileChanged) — otherwise split views show stale embeds
+ * until reopened. Listeners self-prune once their element is detached.
+ * ------------------------------------------------------------------ */
+
+interface NoteEmbedListener {
+  key: string;
+  vaultPath: string;
+  notePath: string;
+  el: HTMLElement;
+  refresh: () => void;
+}
+
+const noteEmbedListeners = new Set<NoteEmbedListener>();
+const previewFileListeners = new Set<(changedPaths: string[]) => void>();
+let vaultContentSubscriptionInstalled = false;
+
+function pruneDisconnectedNoteListeners() {
+  for (const entry of [...noteEmbedListeners]) {
+    if (!entry.el.isConnected) noteEmbedListeners.delete(entry);
+  }
+}
+
+function notifyNoteKey(key: string) {
+  pruneDisconnectedNoteListeners();
+  for (const entry of [...noteEmbedListeners]) {
+    if (entry.key === key) entry.refresh();
+  }
+}
+
+function ensureVaultContentSubscription() {
+  if (vaultContentSubscriptionInstalled) return;
+  vaultContentSubscriptionInstalled = true;
+  subscribeVaultContentChanges((relPath) => notifyNoteKey(embedPathKey(relPath)));
+}
+
+function registerNoteEmbedListener(entry: NoteEmbedListener) {
+  ensureVaultContentSubscription();
+  pruneDisconnectedNoteListeners();
+  noteEmbedListeners.add(entry);
+}
+
+/** Subscribe to on-disk vault file changes (absolute paths). Used by
+ *  preview components (e.g. NotePreview) alongside buffer subscriptions. */
+export function subscribePreviewInvalidation(
+  fn: (changedPaths: string[]) => void
+): () => void {
+  previewFileListeners.add(fn);
+  return () => {
+    previewFileListeners.delete(fn);
+  };
+}
+
+/** Forward vault-fs-changed paths (absolute) so live embeds/previews whose
+ *  target changed on disk re-render. Called by Workspace's fs listener. */
+export function notifyPreviewFileChanged(changedPaths: string[]) {
+  const normalized = changedPaths.map((p) => p.replace(/\\/g, "/"));
+  for (const fn of [...previewFileListeners]) fn(normalized);
+  pruneDisconnectedNoteListeners();
+  for (const entry of [...noteEmbedListeners]) {
+    const abs = `${entry.vaultPath.replace(/\/+$/, "")}/${entry.notePath}`;
+    if (normalized.some((p) => p === abs || p.endsWith(`/${entry.notePath}`))) {
+      entry.refresh();
+    }
+  }
+}
+
+/** Note content for previews: live open buffer if the note is open in any
+ *  pane (split-view editing), otherwise the file on disk. */
+async function readNoteSource(
+  vaultPath: string,
+  notePath: string,
+  src: string
+): Promise<string> {
+  const index = getActiveVaultIndex();
+  const buffered = index?.getContent(notePath) ?? index?.getContent(src);
+  if (buffered !== undefined) return buffered;
+  return readVaultFile(vaultPath, notePath);
+}
+
+function embedNotice(bodyEl: HTMLElement, text: string) {
+  const div = document.createElement("div");
+  div.className = "rn-embed-notice";
+  div.textContent = text;
+  bodyEl.replaceChildren(div);
+}
+
+type ResolvedEmbedOptions = EmbedHydrationOptions & {
+  vaultFiles: string[];
+  ancestors: string[];
+  depth: number;
+};
+
+async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Promise<void> {
+  const { vaultPath: vp, relPath, vaultFiles, allowJs } = opts;
+  const kind = embedEl.dataset.rnEmbed;
+  const rawSrc = embedEl.dataset.rnSrc;
+  const bodyEl = embedEl.querySelector<HTMLElement>(".rn-embed-body");
+  if (!kind || !rawSrc || !bodyEl) return;
+
+  const src =
+    (vaultFiles.length > 0 ? resolveLink(rawSrc, vaultFiles) : null) ??
+    resolveVaultRelPath(relPath, rawSrc) ??
+    rawSrc;
+  const title = embedTitle(kind, rawSrc, src);
+  const titleNode = embedTitleEl(title);
+
+  try {
+    if (kind === "html") {
+      const rawHtml = await readVaultFile(vp, src);
+      const frameId = nextIframeId("rn-embed-frame");
+      registerIframeContext(frameId, vp, src);
+      const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(rawHtml, allowJs, frameId);
+      const finalDoc = allowJs
+        ? srcdoc
+        : await resolveHtmlStringAssets(srcdoc, vp, src);
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("sandbox", allowJs ? "allow-scripts" : "");
+      iframe.setAttribute("data-rn-iframe-id", frameId);
+      iframe.setAttribute("title", src);
+      iframe.srcdoc = finalDoc;
+      iframe.addEventListener("load", () => opts.onMeasure?.());
+      if (hadBlockedJs) {
+        const notice = document.createElement("div");
+        notice.className = "rn-js-blocked";
+        notice.textContent = "JavaScript is disabled (enable in Settings → Security)";
+        bodyEl.replaceChildren(titleNode, notice, iframe);
+      } else {
+        bodyEl.replaceChildren(titleNode, iframe);
+      }
+    } else if (kind === "svg") {
+      bodyEl.replaceChildren(titleNode);
+      bodyEl.insertAdjacentHTML("beforeend", await readVaultFile(vp, src));
+    } else if (kind === "image") {
+      const dataUrl = await readVaultBinaryDataUrl(vp, src);
+      const img = document.createElement("img");
+      img.src = dataUrl;
+      img.alt = src;
+      const w = embedEl.dataset.rnWidth;
+      const h = embedEl.dataset.rnHeight;
+      if (w) {
+        img.width = Number(w);
+        img.style.width = `${w}px`;
+        if (!h) img.style.height = "auto";
+      }
+      if (h) {
+        img.height = Number(h);
+        img.style.height = `${h}px`;
+      }
+      img.addEventListener("load", () => opts.onMeasure?.());
+      bodyEl.replaceChildren(titleNode, img);
+    } else if (kind === "video") {
+      const dataUrl = await readVaultBinaryDataUrl(vp, src);
+      const video = document.createElement("video");
+      video.src = dataUrl;
+      video.controls = true;
+      video.addEventListener("loadedmetadata", () => opts.onMeasure?.());
+      bodyEl.replaceChildren(titleNode, video);
+    } else if (kind === "audio") {
+      const dataUrl = await readVaultBinaryDataUrl(vp, src);
+      const audio = document.createElement("audio");
+      audio.src = dataUrl;
+      audio.controls = true;
+      bodyEl.replaceChildren(titleNode, audio);
+    } else if (kind === "pdf") {
+      // First-page render (hayro) instead of an iframe data URL; opening
+      // the PDF tab gives the full viewer (search/annotations/thumbs).
+      const image = await pdfRenderPage(vp, src, 0, 1.5);
+      const img = document.createElement("img");
+      img.src = `data:image/png;base64,${image.pngBase64}`;
+      img.alt = src;
+      const w = embedEl.dataset.rnWidth;
+      const h = embedEl.dataset.rnHeight;
+      if (w) {
+        img.width = Number(w);
+        img.style.width = `${w}px`;
+        if (!h) img.style.height = "auto";
+      }
+      if (h) {
+        img.height = Number(h);
+        img.style.height = `${h}px`;
+      }
+      img.addEventListener("load", () => opts.onMeasure?.());
+      bodyEl.replaceChildren(titleNode, img);
+    } else {
+      // note
+      const notePath = /\.md$/i.test(src) ? src : `${src}.md`;
+      const key = embedPathKey(notePath);
+      if (opts.ancestors.includes(key)) {
+        embedNotice(bodyEl, `Circular embed: ${rawSrc}`);
+        return;
+      }
+      if (opts.depth >= MAX_EMBED_DEPTH) {
+        embedNotice(bodyEl, `Embed nesting limit reached: ${rawSrc}`);
+        return;
+      }
+      // Render (and, on invalidation, re-render) this embedded note.
+      // Refreshes are coalesced: notifications during a render schedule
+      // exactly one more pass with the latest content.
+      const renderNote = async () => {
+        const rawMd = await readNoteSource(vp, notePath, src);
+        const sliced = extractNoteFragment(rawMd, rawSrc);
+        const sub = renderMarkdownToHtml(sliced, { allowInlineJs: allowJs });
+        const div = document.createElement("div");
+        div.className = "rn-prose rn-embed-content";
+        div.innerHTML = sub.html;
+        // Skip the title header when the content already starts with that
+        // heading (whole-note `# Title`, or a section embed's own heading) —
+        // the heading itself serves as the bold title, Obsidian-style.
+        const firstHeadingText = div
+          .querySelector("h1, h2, h3, h4, h5, h6")
+          ?.textContent?.trim();
+        const showTitle = !(
+          firstHeadingText &&
+          title &&
+          firstHeadingText.toLowerCase() === title.toLowerCase()
+        );
+        bodyEl.replaceChildren(...(showTitle ? [titleNode, div] : [div]));
+
+        attachCodeCopyButtons(div);
+        void highlightCodeBlocks(div, opts.onMeasure);
+        resolveDomVaultAssets(div, vp, notePath, opts.onMeasure);
+        for (const mermaidEl of div.querySelectorAll<HTMLElement>("[data-rn-mermaid]")) {
+          const code = mermaidEl.querySelector(".rn-mermaid-src")?.textContent ?? "";
+          if (code.trim()) {
+            void renderMermaidInto(mermaidEl, code, opts.onOpenWikilink).then(() =>
+              opts.onMeasure?.()
+            );
+          }
+        }
+
+        // Recurse: placeholders inside the embedded note (further embeds,
+        // images, …) hydrate with this note as their base path / ancestor.
+        await hydrateEmbeds(div, {
+          vaultPath: vp,
+          relPath: notePath,
+          vaultFiles,
+          allowJs,
+          ancestors: [...opts.ancestors, key],
+          depth: opts.depth + 1,
+          onMeasure: opts.onMeasure,
+          onOpenWikilink: opts.onOpenWikilink,
+        });
+      };
+
+      let rendering = false;
+      let renderPending = false;
+      const refresh = async () => {
+        if (rendering) {
+          renderPending = true;
+          return;
+        }
+        rendering = true;
+        try {
+          await renderNote();
+        } catch (err) {
+          bodyEl.textContent = `Could not load "${src}": ${String(err)}`;
+        } finally {
+          rendering = false;
+          opts.onMeasure?.();
+          if (renderPending) {
+            renderPending = false;
+            void refresh();
+          }
+        }
+      };
+      registerNoteEmbedListener({
+        key,
+        vaultPath: vp,
+        notePath,
+        el: embedEl,
+        refresh: () => void refresh(),
+      });
+      await refresh();
+    }
+  } catch (err) {
+    bodyEl.textContent = `Could not load "${src}": ${String(err)}`;
+  } finally {
+    opts.onMeasure?.();
+  }
+}
+
+/**
+ * Hydrate every unclaimed `[data-rn-embed]` placeholder under `root`.
+ * Already-claimed placeholders are skipped, so re-running after new content
+ * is inserted only loads the new ones.
+ */
+export async function hydrateEmbeds(
+  root: HTMLElement,
+  opts: EmbedHydrationOptions & { depth?: number }
+): Promise<void> {
+  // Include `root` itself: in the live editor the EmbedWidget element *is*
+  // the placeholder, and querySelectorAll only searches descendants.
+  const els: HTMLElement[] = [];
+  if (
+    root.matches("[data-rn-embed]:not([data-rn-embed-state])")
+  ) {
+    els.push(root);
+  }
+  els.push(
+    ...root.querySelectorAll<HTMLElement>("[data-rn-embed]:not([data-rn-embed-state])")
+  );
+  if (els.length === 0) return;
+  const full: ResolvedEmbedOptions = {
+    vaultFiles: [],
+    ancestors: [],
+    depth: 0,
+    ...opts,
+  };
+  // Claim synchronously before any await so concurrent calls don't double-load.
+  for (const el of els) el.dataset.rnEmbedState = "loading";
+  await Promise.all(els.map((el) => hydrateOne(el, full)));
+}

@@ -165,3 +165,15 @@ export async function collabRemoveTrustedDevice(
     peerNodeId,
   });
 }
+
+export async function collabRespondDeleteNotice(
+  vaultPath: string,
+  noticeId: string,
+  accept: boolean
+) {
+  return invoke<CollabStateResponse>("collab_respond_delete_notice", {
+    vaultPath,
+    noticeId,
+    accept,
+  });
+}

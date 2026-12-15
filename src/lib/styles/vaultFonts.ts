@@ -76,12 +76,20 @@ function getVaultFontStyleEl(): HTMLStyleElement {
   if (!el) {
     el = document.createElement("style");
     el.id = "rn-vault-fonts";
-    const userCss = document.getElementById("rn-user-css");
-    if (userCss?.parentNode) {
-      userCss.parentNode.insertBefore(el, userCss);
-    } else {
-      document.head.appendChild(el);
+    for (const id of [
+      "rn-plugin-css",
+      "rn-theme-css",
+      "rn-settings-vars",
+      "rn-user-snippets",
+      "rn-user-css",
+    ]) {
+      const target = document.getElementById(id);
+      if (target?.parentNode) {
+        target.parentNode.insertBefore(el, target);
+        return el;
+      }
     }
+    document.head.appendChild(el);
   }
   return el;
 }

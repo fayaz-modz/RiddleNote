@@ -50,3 +50,14 @@ export function clearTabDrag() {
   tabDrag.current = null;
   dropTarget.current = null;
 }
+
+/** A single file being dragged from the explorer onto a pane (to open it
+ *  there or split). Folders and multi-selections don't qualify. */
+export const explorerDrag = $state<{ current: { relPath: string } | null }>({
+  current: null,
+});
+
+export function clearExplorerDrag() {
+  explorerDrag.current = null;
+  dropTarget.current = null;
+}

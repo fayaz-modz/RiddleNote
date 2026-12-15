@@ -1,21 +1,28 @@
 <script lang="ts">
-  import { readVaultBinaryDataUrl, readVaultFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
+  import { scrollElementToCenter } from "$lib/editor/livePreview";
   import {
+    attachCodeCopyButtons,
     buildSandboxedHtmlSrcdoc,
     installIframeHeightListener,
-    nextIframeId,
     registerIframeContext,
     resolveDomVaultAssets,
     resolveHtmlStringAssets,
-    resolveVaultRelPath,
   } from "$lib/markdown/htmlUtils";
+  import { mount, unmount } from "svelte";
+  import NotePreview from "$lib/components/NotePreview.svelte";
+  import PdfViewer from "$lib/components/PdfViewer.svelte";
+  import { embedPathKey, hydrateEmbeds } from "$lib/markdown/embeds";
+  import { highlightCodeBlocks } from "$lib/markdown/codeHighlight";
+  import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
   import { renderMarkdownToHtml } from "$lib/markdown/renderer";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
+  import type { VaultEntry } from "$lib/types";
 
   interface Props {
     vaultPath: string;
     relPath?: string;
+    vaultEntries?: VaultEntry[];
     content: string;
     allowInlineJs?: boolean;
     onOpenWikilink: (target: string) => void;
@@ -25,6 +32,7 @@
   let {
     vaultPath,
     relPath = "",
+    vaultEntries = [],
     content,
     allowInlineJs = false,
     onOpenWikilink,
@@ -38,34 +46,16 @@
   let isHtmlFile = $derived(ext === "html" || ext === "htm");
   let isSvgFile = $derived(ext === "svg");
   let isPdfFile = $derived(ext === "pdf");
-  let pdfDataUrl = $state("");
-  let pdfError = $state("");
   let containerEl = $state<HTMLElement | null>(null);
+  let fnPopover = $state<{ html: string; x: number; y: number } | null>(null);
+  let fnHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let fnHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   let parsed = $derived(
     isHtmlFile || isSvgFile || isPdfFile
       ? { frontmatter: [], html: "" }
       : renderMarkdownToHtml(content, { allowInlineJs })
   );
 
-  $effect(() => {
-    if (!isPdfFile || !vaultPath || !relPath) {
-      pdfDataUrl = "";
-      pdfError = "";
-      return;
-    }
-    let cancelled = false;
-    pdfError = "";
-    void readVaultBinaryDataUrl(vaultPath, relPath)
-      .then((url) => {
-        if (!cancelled) pdfDataUrl = url;
-      })
-      .catch((err) => {
-        if (!cancelled) pdfError = `Could not load PDF: ${String(err)}`;
-      });
-    return () => {
-      cancelled = true;
-    };
-  });
   let htmlFileFrameId = $derived(`rn-html-file-${relPath || "root"}`);
   let htmlFileDoc = $derived.by(() => {
     if (!isHtmlFile) return "";
@@ -83,7 +73,16 @@
     const jsEnabled = allowInlineJs;
     if (!el || !vp || isHtmlFile || isSvgFile) return;
 
+    attachCodeCopyButtons(el);
     resolveDomVaultAssets(el, vp, relPath);
+    void highlightCodeBlocks(el);
+
+    for (const mermaidEl of el.querySelectorAll<HTMLElement>("[data-rn-mermaid]")) {
+      const code = mermaidEl.querySelector(".rn-mermaid-src")?.textContent ?? "";
+      if (code.trim()) {
+        void renderMermaidInto(mermaidEl, code, onOpenWikilink);
+      }
+    }
 
     for (const inlineFrame of el.querySelectorAll<HTMLIFrameElement>(
       "[data-rn-inline-html] iframe[data-rn-iframe-id]"
@@ -98,80 +97,44 @@
       }
     }
 
-    const embeds = el.querySelectorAll<HTMLElement>("[data-rn-embed]");
-    embeds.forEach(async (embedEl) => {
-      const kind = embedEl.dataset.rnEmbed;
-      const src = embedEl.dataset.rnSrc;
+    const vaultFiles = vaultEntries.filter((e) => !e.isDir).map((e) => e.relPath);
+    // Note embeds render as live NotePreview components (reactive to edits
+    // in other panes / disk changes); all other embed kinds go through the
+    // shared hydrator, which also expands anything nested inside them.
+    const mountedPreviews: Array<Record<string, unknown>> = [];
+    for (const embedEl of el.querySelectorAll<HTMLElement>(
+      '[data-rn-embed="note"]:not([data-rn-embed-state])'
+    )) {
+      const target = embedEl.dataset.rnSrc;
       const bodyEl = embedEl.querySelector<HTMLElement>(".rn-embed-body");
-      if (!kind || !src || !bodyEl) return;
-
-      try {
-        if (kind === "html") {
-          const resolvedSrc = resolveVaultRelPath(relPath, src) ?? src;
-          const rawHtml = await readVaultFile(vp, resolvedSrc);
-          const frameId = nextIframeId("rn-embed-frame");
-          registerIframeContext(frameId, vp, resolvedSrc);
-          const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(
-            rawHtml,
-            jsEnabled,
-            frameId
-          );
-          const finalDoc = jsEnabled
-            ? srcdoc
-            : await resolveHtmlStringAssets(srcdoc, vp, resolvedSrc);
-          const iframe = document.createElement("iframe");
-          iframe.setAttribute("sandbox", jsEnabled ? "allow-scripts" : "");
-          iframe.setAttribute("data-rn-iframe-id", frameId);
-          iframe.setAttribute("title", src);
-          iframe.srcdoc = finalDoc;
-          if (hadBlockedJs) {
-            const notice = document.createElement("div");
-            notice.className = "rn-js-blocked";
-            notice.textContent = "JavaScript is disabled (enable in Settings → Security)";
-            bodyEl.replaceChildren(notice, iframe);
-          } else {
-            bodyEl.replaceChildren(iframe);
-          }
-        } else if (kind === "svg") {
-          const rawSvg = await readVaultFile(vp, src);
-          bodyEl.innerHTML = rawSvg;
-        } else if (kind === "image") {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const img = document.createElement("img");
-          img.src = dataUrl;
-          img.alt = src;
-          bodyEl.replaceChildren(img);
-        } else if (kind === "video") {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const video = document.createElement("video");
-          video.src = dataUrl;
-          video.controls = true;
-          bodyEl.replaceChildren(video);
-        } else if (kind === "audio") {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const audio = document.createElement("audio");
-          audio.src = dataUrl;
-          audio.controls = true;
-          bodyEl.replaceChildren(audio);
-        } else if (kind === "pdf") {
-          const dataUrl = await readVaultBinaryDataUrl(vp, src);
-          const frame = document.createElement("iframe");
-          frame.src = dataUrl;
-          frame.title = src;
-          bodyEl.replaceChildren(frame);
-        } else if (kind === "note") {
-          const notePath = src.endsWith(".md") ? src : `${src}.md`;
-          const rawMd = await readVaultFile(vp, notePath);
-          const sub = renderMarkdownToHtml(rawMd);
-          const div = document.createElement("div");
-          div.style.padding = "0.75rem 1rem";
-          div.innerHTML = sub.html;
-          bodyEl.replaceChildren(div);
-        }
-      } catch (err) {
-        bodyEl.textContent = `Could not load "${src}": ${String(err)}`;
-      }
+      if (!target || !bodyEl) continue;
+      embedEl.dataset.rnEmbedState = "loading";
+      mountedPreviews.push(
+        mount(NotePreview, {
+          target: bodyEl,
+          props: {
+            vaultPath: vp,
+            relPath,
+            target,
+            vaultFiles,
+            allowInlineJs: jsEnabled,
+            ancestors: relPath ? [embedPathKey(relPath)] : [],
+            onOpenWikilink,
+          },
+        })
+      );
+    }
+    void hydrateEmbeds(el, {
+      vaultPath: vp,
+      relPath,
+      vaultFiles,
+      allowJs: jsEnabled,
+      ancestors: relPath ? [embedPathKey(relPath)] : [],
+      onOpenWikilink,
     });
+    return () => {
+      for (const preview of mountedPreviews) void unmount(preview);
+    };
   });
 
   function handleContainerClick(event: MouseEvent) {
@@ -185,7 +148,7 @@
       const targetIdx = Number(target.dataset.rnCbIndex);
       let seen = 0;
       const updated = content.replace(
-        /^(\s*[-*]\s+)\[([ xX])\]/gm,
+        /^((?:\s*(?:>\s*)*)(?:[-*+]|\d+[.)])\s+)\[([ xX])\]/gm,
         (full, prefix: string, state: string) => {
           if (seen++ === targetIdx) {
             return `${prefix}[${state.toLowerCase() === "x" ? " " : "x"}]`;
@@ -211,10 +174,67 @@
       return;
     }
 
+    const fnAnchor = target?.closest<HTMLAnchorElement>('a[href^="#rn-fn"]');
+    if (fnAnchor && containerEl) {
+      const targetId = fnAnchor.getAttribute("href")?.slice(1);
+      const dest = targetId ? containerEl.querySelector<HTMLElement>(`#${CSS.escape(targetId)}`) : null;
+      if (dest) {
+        event.preventDefault();
+        fnPopover = null;
+        if (fnHighlightTimer) clearTimeout(fnHighlightTimer);
+        for (const prev of containerEl.querySelectorAll(".is-fn-highlighted")) {
+          prev.classList.remove("is-fn-highlighted");
+        }
+        const highlightEl = dest.closest<HTMLElement>("li, .rn-footnote-ref") ?? dest;
+        void highlightEl.offsetWidth;
+        highlightEl.classList.add("is-fn-highlighted");
+        scrollElementToCenter(
+          containerEl.closest<HTMLElement>(".rn-preview-pane"),
+          highlightEl
+        );
+        fnHighlightTimer = setTimeout(() => {
+          highlightEl.classList.remove("is-fn-highlighted");
+          fnHighlightTimer = null;
+        }, 2100);
+      }
+      return;
+    }
+
     if (target instanceof HTMLImageElement && target.src) {
       event.preventDefault();
       openImageLightbox(target.src, target.alt);
     }
+  }
+
+  function handleContainerMouseOver(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    const ref = target?.closest<HTMLElement>(".rn-footnote-ref[data-rn-fn-id]");
+    if (!ref || !containerEl) return;
+    if (fnHideTimer) {
+      clearTimeout(fnHideTimer);
+      fnHideTimer = null;
+    }
+    const id = ref.dataset.rnFnId;
+    const li = id ? containerEl.querySelector<HTMLElement>(`#rn-fn-${CSS.escape(id)}`) : null;
+    if (!li) return;
+    const clone = li.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll(".rn-footnote-backref").forEach((b) => b.remove());
+    const rect = ref.getBoundingClientRect();
+    fnPopover = {
+      html: clone.innerHTML,
+      x: Math.max(12, Math.min(rect.left, window.innerWidth - 360)),
+      y: rect.bottom + 6,
+    };
+  }
+
+  function handleContainerMouseOut(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (!target?.closest(".rn-footnote-ref, .rn-footnote-popover")) return;
+    if (fnHideTimer) clearTimeout(fnHideTimer);
+    fnHideTimer = setTimeout(() => {
+      fnPopover = null;
+      fnHideTimer = null;
+    }, 180);
   }
 </script>
 
@@ -230,17 +250,7 @@
   </div>
 {:else if isPdfFile}
   <div class="rn-html-preview-wrap" data-rn-preview="pdf">
-    {#if pdfError}
-      <div class="rn-collab-alert is-error" style="margin: 1rem;">{pdfError}</div>
-    {:else if pdfDataUrl}
-      <iframe
-        class="rn-html-frame"
-        title={relPath}
-        src={pdfDataUrl}
-      ></iframe>
-    {:else}
-      <div class="rn-note-path" style="padding: 1rem;">Loading PDF…</div>
-    {/if}
+    <PdfViewer {vaultPath} {relPath} />
   </div>
 {:else if isSvgFile}
   <div class="rn-preview-pane" data-rn-preview="svg">
@@ -252,9 +262,12 @@
   {@const noteCssClasses = extractNoteCssClasses(parsed.frontmatter)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_mouse_events_have_key_events -->
   <div
     class={noteCssClasses ? `rn-preview-pane ${noteCssClasses}` : "rn-preview-pane"}
     onclick={handleContainerClick}
+    onmouseover={handleContainerMouseOver}
+    onmouseout={handleContainerMouseOut}
   >
     <article class="rn-prose" bind:this={containerEl}>
       {#if noteTitle}
@@ -276,4 +289,22 @@
       {@html parsed.html}
     </article>
   </div>
+  {#if fnPopover}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="rn-footnote-popover rn-prose"
+      style={`left: ${fnPopover.x}px; top: ${fnPopover.y}px;`}
+      onmouseenter={() => {
+        if (fnHideTimer) {
+          clearTimeout(fnHideTimer);
+          fnHideTimer = null;
+        }
+      }}
+      onmouseleave={() => {
+        fnPopover = null;
+      }}
+    >
+      {@html fnPopover.html}
+    </div>
+  {/if}
 {/if}

@@ -3,6 +3,12 @@
   import QRCode from "qrcode";
   import jsQR from "jsqr";
   import { Button } from "@ui-sdk/svelte/button";
+  import {
+    Dialog,
+    DialogBackdrop,
+    DialogContent,
+    DialogTitle,
+  } from "@ui-sdk/svelte/dialog";
   import { Input } from "@ui-sdk/svelte/input";
   import {
     SegmentedControl,
@@ -97,6 +103,7 @@
   let activeScanShareId = $state<string | null>(null);
 
   let scanning = $state(false);
+  let scanTarget = $state<"join" | "peer">("join");
   let videoEl = $state<HTMLVideoElement | null>(null);
   let mediaStream: MediaStream | null = null;
   let scanRaf = 0;
@@ -229,8 +236,9 @@
 
   onDestroy(() => stopScanner());
 
-  async function startScanner() {
+  async function startScanner(target: "join" | "peer" = "join") {
     errorText = "";
+    scanTarget = target;
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "environment" },
@@ -251,8 +259,18 @@
             const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
             const code = jsQR(imageData.data, imageData.width, imageData.height);
             if (code?.data) {
-              joinInput = code.data;
+              const scanned = code.data.trim();
               stopScanner();
+              if (scanTarget === "peer") {
+                const dev = parseDevicePayload(scanned);
+                if (dev) {
+                  newPeerKey = dev.nodeId;
+                  if (dev.name && !newPeerName.trim()) newPeerName = dev.name;
+                  void addPeer();
+                  return;
+                }
+              }
+              joinInput = scanned;
               void handleJoinRaw();
               return;
             }
@@ -304,27 +322,33 @@
 
   async function addPeer() {
     errorText = "";
+    statusText = "";
     const key = newPeerKey.trim();
     if (!key) return;
-    const share = await ensureShareCreated();
-    if (!share) return;
-    if (share.peers.some((p) => p.nodeId === key)) {
-      errorText = "Device / user already added";
-      return;
+    try {
+      const share = await ensureShareCreated();
+      if (!share) return;
+      if (share.peers.some((p) => p.nodeId === key)) {
+        errorText = "Device / user already added";
+        return;
+      }
+      const nextPeer: SharePeerPermission = {
+        nodeId: key,
+        name: newPeerName.trim() || `Peer ${key.slice(0, 6)}`,
+        role: "editor",
+        allowedPaths: [],
+      };
+      await saveCollabShare(vaultPath, {
+        ...share,
+        peers: [...share.peers, nextPeer],
+      });
+      await pushShareToPeer(vaultPath, share.id, key, deviceName);
+      newPeerKey = "";
+      newPeerName = "";
+      statusText = "Added device and sent share invitation";
+    } catch (err) {
+      errorText = String(err);
     }
-    const nextPeer: SharePeerPermission = {
-      nodeId: key,
-      name: newPeerName.trim() || `Peer ${key.slice(0, 6)}`,
-      role: "editor",
-      allowedPaths: [],
-    };
-    await saveCollabShare(vaultPath, {
-      ...share,
-      peers: [...share.peers, nextPeer],
-    });
-    newPeerKey = "";
-    newPeerName = "";
-    statusText = "Added peer to share";
   }
 
   async function updatePeerRole(nodeId: string, role: "editor" | "viewer") {
@@ -362,11 +386,72 @@
     });
   }
 
+  function parseDevicePayload(raw: string): { nodeId: string; name?: string } | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (
+          typeof parsed.nodeId === "string" &&
+          parsed.nodeId.trim() &&
+          typeof parsed.id !== "string"
+        ) {
+          const name =
+            typeof parsed.device === "string"
+              ? parsed.device.trim()
+              : typeof parsed.name === "string"
+                ? parsed.name.trim()
+                : undefined;
+          return { nodeId: parsed.nodeId.trim(), name: name || undefined };
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (/^[a-f0-9]{64}$/i.test(trimmed) || /^[a-z2-7]{52}$/i.test(trimmed)) {
+      return { nodeId: trimmed };
+    }
+    return null;
+  }
+
+  async function addScannedDevice(nodeId: string, name?: string) {
+    const share = await ensureShareCreated();
+    if (!share) return;
+    if (share.peers.some((p) => p.nodeId === nodeId)) {
+      statusText = `Device ${name || nodeId.slice(0, 8)} is already added`;
+      return;
+    }
+    const nextPeer: SharePeerPermission = {
+      nodeId,
+      name: name?.trim() || `Peer ${nodeId.slice(0, 6)}`,
+      role: "editor",
+      allowedPaths: [],
+    };
+    await saveCollabShare(vaultPath, {
+      ...share,
+      peers: [...share.peers, nextPeer],
+    });
+    await pushShareToPeer(vaultPath, share.id, nodeId, deviceName);
+    statusText = `Added ${nextPeer.name} and sent share invitation`;
+  }
+
   async function handleJoinRaw() {
     errorText = "";
     statusText = "";
     const raw = joinInput.trim();
     if (!raw) return;
+    const device = parseDevicePayload(raw);
+    if (device) {
+      try {
+        await addScannedDevice(device.nodeId, device.name);
+        joinInput = "";
+        mode = "share";
+      } catch (err) {
+        errorText = String(err);
+      }
+      return;
+    }
     try {
       const res = await requestCollabJoin(vaultPath, raw, deviceName);
       const parsed = parseInviteLink(raw);
@@ -411,7 +496,7 @@
         return;
       }
       try {
-        const nextCfg = await createVault(vName, newVaultParentDir || null);
+        const nextCfg = await createVault(vName, newVaultParentDir || null, false);
         const targetVault = nextCfg.activeVaultPath;
         const shareEntry = collabStore.shares.find((s) => s.id === scanJoin.shareId);
         if (targetVault && shareEntry) {
@@ -724,20 +809,12 @@
           {#if scanning}
             <Button onclick={stopScanner}>Stop camera</Button>
           {:else}
-            <Button onclick={startScanner}>
+            <Button onclick={() => void startScanner("join")}>
               <Camera size={14} />
               <span>Scan QR</span>
             </Button>
           {/if}
         </div>
-        {#if scanning}
-          <video
-            bind:this={videoEl}
-            playsinline
-            muted
-            class="rn-qr-scanner-video"
-          ></video>
-        {/if}
       </div>
     </div>
   {:else}
@@ -780,7 +857,8 @@
                     <span>Accept</span>
                   </Button>
                   <Button
-                    class="rn-ctx-danger"
+                    class="rn-btn-cancel"
+                    data-rn-variant="cancel"
                     onclick={() => void rejectRequest(pending.id)}
                   >
                     <X size={14} />
@@ -815,7 +893,7 @@
         <div class="rn-row" style="justify-content: space-between; width: 100%; flex-wrap: wrap; gap: 0.4rem;">
           <div class="rn-row">
             <Button
-              class={inviteMethod === "link" ? "rn-button-accent" : ""}
+              class={inviteMethod === "link" ? "rn-btn-neutral" : ""}
               title="Invite Link"
               aria-label="Invite Link"
               onclick={() => (inviteMethod = "link")}
@@ -823,7 +901,7 @@
               <LinkSimple size={15} />
             </Button>
             <Button
-              class={inviteMethod === "qr" ? "rn-button-accent" : ""}
+              class={inviteMethod === "qr" ? "rn-btn-neutral" : ""}
               title="QR Code"
               aria-label="QR Code"
               onclick={() => (inviteMethod = "qr")}
@@ -831,7 +909,7 @@
               <QrCode size={15} />
             </Button>
             <Button
-              class={inviteMethod === "key" ? "rn-button-accent" : ""}
+              class={inviteMethod === "key" ? "rn-btn-neutral" : ""}
               title="Iroh Key"
               aria-label="Iroh Key"
               onclick={() => (inviteMethod = "key")}
@@ -911,7 +989,16 @@
             placeholder="Paste peer Iroh key"
             aria-label="Peer iroh key"
           />
-          <Button class="rn-button-accent" onclick={() => void addPeer()}>
+          <button
+            type="button"
+            class="rn-icon-btn"
+            title="Scan device QR code"
+            aria-label="Scan device QR code"
+            onclick={() => void startScanner("peer")}
+          >
+            <QrCode size={16} />
+          </button>
+          <Button class="rn-btn-neutral" data-rn-variant="neutral" onclick={() => void addPeer()}>
             Add
           </Button>
         </div>
@@ -1050,7 +1137,7 @@
               </div>
               <div class="rn-row" style="gap: 0.3rem; position: relative;">
                 <Button
-                  class={alreadyAdded ? "" : "rn-button-accent"}
+                  class={alreadyAdded ? "" : "rn-btn-neutral"}
                   onclick={() =>
                     void pushShareToPeer(
                       vaultPath,
@@ -1100,6 +1187,29 @@
   {/if}
 </div>
 
+<Dialog
+  open={scanning}
+  onOpenChange={(open) => {
+    if (!open) stopScanner();
+  }}
+>
+  <DialogBackdrop />
+  <DialogContent class="rn-qr-dialog">
+    <div class="rn-modal-head">
+      <DialogTitle>Scan QR Code</DialogTitle>
+      <Button class="rn-btn-cancel" data-rn-variant="cancel" onclick={stopScanner}>
+        Cancel
+      </Button>
+    </div>
+    <video
+      bind:this={videoEl}
+      playsinline
+      muted
+      class="rn-qr-scanner-video"
+    ></video>
+  </DialogContent>
+</Dialog>
+
 <svelte:window onclick={() => (trustedMenu = null)} />
 
 {#if trustedMenu}
@@ -1108,7 +1218,8 @@
     class="rn-context-menu"
     role="menu"
     tabindex="-1"
-    style={`left: ${tm.left}px; top: ${tm.top}px; width: 160px; z-index: 90;`}
+    style={`left: ${tm.left}px; top: ${tm.top}px; width: 160px; z-index: 1500;`}
+    onpointerdown={(e) => e.stopPropagation()}
     onclick={(e) => e.stopPropagation()}
     onkeydown={(e) => {
       if (e.key === "Escape") trustedMenu = null;
@@ -1119,9 +1230,10 @@
       class="rn-ctx-item"
       role="menuitem"
       onclick={() => {
+        const { nodeId, displayName } = tm;
         trustedMenu = null;
-        renamingDeviceId = tm.nodeId;
-        deviceAliasDraft = tm.displayName;
+        renamingDeviceId = nodeId;
+        deviceAliasDraft = displayName;
       }}
     >
       <PencilSimple size={14} />
@@ -1132,8 +1244,9 @@
       class="rn-ctx-item rn-ctx-danger"
       role="menuitem"
       onclick={() => {
+        const { nodeId } = tm;
         trustedMenu = null;
-        void removeTrustedDevice(vaultPath, tm.nodeId);
+        void removeTrustedDevice(vaultPath, nodeId);
       }}
     >
       <Trash size={14} />

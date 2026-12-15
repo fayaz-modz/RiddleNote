@@ -33,6 +33,7 @@
   } from "$lib/markdown/propertyTypes";
   import type { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
   import { clampAbsoluteMenu, clampFixedMenu } from "$lib/utils/clampMenu";
+  import { readClipboardText } from "$lib/utils/clipboard";
 
   interface Props {
     vaultPath: string;
@@ -264,6 +265,68 @@
     y: number;
   } | null>(null);
   let propMenuSubmenu = $state(false);
+  let propFlyout = $state<{ left: number; top: number; maxHeight: number } | null>(null);
+  let propFlyoutEl = $state<HTMLElement | null>(null);
+  let propFlyoutCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function cancelPropFlyoutClose() {
+    if (propFlyoutCloseTimer) {
+      clearTimeout(propFlyoutCloseTimer);
+      propFlyoutCloseTimer = null;
+    }
+  }
+
+  function schedulePropFlyoutClose() {
+    cancelPropFlyoutClose();
+    propFlyoutCloseTimer = setTimeout(() => {
+      propMenuSubmenu = false;
+      propFlyout = null;
+      propFlyoutCloseTimer = null;
+    }, 160);
+  }
+
+  /** Fixed-position flyout (like the editor context menu's): inside the
+   *  scrolling/clamped menu box it would be clipped and scroll with it. */
+  function openPropFlyout(anchorEl: HTMLElement) {
+    cancelPropFlyoutClose();
+    const rect = anchorEl.getBoundingClientRect();
+    const margin = 8;
+    const estWidth = 200;
+    const spaceRight = window.innerWidth - rect.right - margin;
+    const spaceLeft = rect.left - margin;
+    const spaceBelow = window.innerHeight - rect.top - margin;
+    const spaceAbove = rect.top - margin;
+    propMenuSubmenu = true;
+    propFlyout = {
+      left: Math.max(
+        margin,
+        Math.min(
+          spaceRight >= estWidth || spaceRight >= spaceLeft ? rect.right - 2 : rect.left - estWidth + 2,
+          window.innerWidth - estWidth - margin
+        )
+      ),
+      top: Math.max(margin, rect.top),
+      maxHeight: Math.max(120, Math.max(spaceBelow, spaceAbove)),
+    };
+    requestAnimationFrame(() => {
+      const el = propFlyoutEl;
+      if (!el || !propMenuSubmenu) return;
+      const size = el.getBoundingClientRect();
+      const left =
+        spaceRight >= size.width || spaceRight >= spaceLeft
+          ? rect.right - 2
+          : rect.left - size.width + 2;
+      const top =
+        spaceBelow >= size.height || spaceBelow >= spaceAbove
+          ? rect.top
+          : Math.max(margin, rect.bottom - size.height);
+      propFlyout = {
+        left: Math.max(margin, Math.min(left, window.innerWidth - size.width - margin)),
+        top: Math.max(margin, Math.min(top, window.innerHeight - size.height - margin)),
+        maxHeight: Math.max(120, Math.max(spaceBelow, spaceAbove)),
+      };
+    });
+  }
   let sheetView = $state<"main" | "type">("main");
 
   function openPropMenu(
@@ -281,10 +344,35 @@
   }
 
   function closePropMenu() {
+    cancelPropFlyoutClose();
     propMenu = null;
     propMenuSubmenu = false;
+    propFlyout = null;
     sheetView = "main";
   }
+
+  let propMenuEl = $state<HTMLElement | null>(null);
+
+  // Dismiss on any outside pointerdown / Escape (incl. opening another
+  // surface's menu), so this menu never coexists with e.g. the editor's.
+  $effect(() => {
+    if (!propMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (propMenuEl?.contains(t) || propFlyoutEl?.contains(t)) return;
+      closePropMenu();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closePropMenu();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  });
 
   async function copyProp(key: string, value: string) {
     try {
@@ -302,7 +390,7 @@
 
   async function pasteIntoProp(key: string) {
     try {
-      const text = (await navigator.clipboard.readText()).trim();
+      const text = ((await readClipboardText()) ?? "").trim();
       if (text) {
         const colon = text.indexOf(":");
         const val =
@@ -768,6 +856,7 @@
 
 {#if propMenu && !isMobile}
   <div
+    bind:this={propMenuEl}
     class="rn-context-menu rn-prop-menu"
     style={`left: ${propMenu.x}px; top: ${propMenu.y}px;`}
     use:clampFixedMenu={propMenu}
@@ -781,39 +870,23 @@
     <div
       class="rn-prop-submenu-wrap"
       role="none"
-      onmouseenter={() => (propMenuSubmenu = true)}
-      onmouseleave={() => (propMenuSubmenu = false)}
+      onmouseenter={(e) => {
+        cancelPropFlyoutClose();
+        const btn = e.currentTarget.querySelector<HTMLElement>("button");
+        if (btn) openPropFlyout(btn);
+      }}
+      onmouseleave={schedulePropFlyoutClose}
     >
       <button
         type="button"
         class="rn-ctx-item"
         class:is-open={propMenuSubmenu}
-        onclick={() => (propMenuSubmenu = true)}
+        onclick={(e) => openPropFlyout(e.currentTarget)}
       >
         <Info size={15} />
         <span>Property type</span>
         <CaretRight size={12} class="rn-ctx-chevron" />
       </button>
-      {#if propMenuSubmenu}
-        <div class="rn-context-menu rn-prop-flyout" role="menu" use:clampAbsoluteMenu={propMenuSubmenu}>
-          {#each PROPERTY_TYPE_OPTIONS as opt (opt.type)}
-            <button
-              type="button"
-              class="rn-ctx-item"
-              onclick={() => {
-                setPropType(propMenu!.key, propMenu!.value, opt.type);
-                closePropMenu();
-              }}
-            >
-              {@render propIcon(opt.type, 15)}
-              <span>{opt.label}</span>
-              {#if propMenu.type === opt.type}
-                <Check size={14} class="rn-ctx-chevron" />
-              {/if}
-            </button>
-          {/each}
-        </div>
-      {/if}
     </div>
 
     <button
@@ -854,6 +927,39 @@
       <span>Remove</span>
     </button>
   </div>
+
+  {#if propMenuSubmenu && propFlyout}
+    <div
+      bind:this={propFlyoutEl}
+      class="rn-context-menu rn-prop-flyout"
+      role="menu"
+      tabindex="-1"
+      style={`left: ${propFlyout.left}px; top: ${propFlyout.top}px; max-height: ${propFlyout.maxHeight}px;`}
+      onmouseenter={cancelPropFlyoutClose}
+      onmouseleave={schedulePropFlyoutClose}
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") schedulePropFlyoutClose();
+      }}
+    >
+      {#each PROPERTY_TYPE_OPTIONS as opt (opt.type)}
+        <button
+          type="button"
+          class="rn-ctx-item"
+          onclick={() => {
+            setPropType(propMenu!.key, propMenu!.value, opt.type);
+            closePropMenu();
+          }}
+        >
+          {@render propIcon(opt.type, 15)}
+          <span>{opt.label}</span>
+          {#if propMenu!.type === opt.type}
+            <Check size={14} class="rn-ctx-chevron" />
+          {/if}
+        </button>
+      {/each}
+    </div>
+  {/if}
 {/if}
 
 {#if propMenu && isMobile}
