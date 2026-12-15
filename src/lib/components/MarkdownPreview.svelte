@@ -17,6 +17,9 @@
   import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
   import { renderMarkdownToHtml } from "$lib/markdown/renderer";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
+  import { getActiveVaultIndex } from "$lib/markdown/vaultIndex.svelte";
+  import { buildVaultTables, createRiddleHost, queryResultTable, renderRiddleViewInto, riddleSrcdoc } from "$lib/markdown/riddle";
+  import { formatDbValue, vaultQuery } from "$lib/api/database";
   import type { VaultEntry } from "$lib/types";
 
   interface Props {
@@ -65,6 +68,84 @@
     return buildSandboxedHtmlSrcdoc(content, allowInlineJs, htmlFileFrameId).srcdoc;
   });
 
+  // ---- sql: / js: executable blocks (P2) -----------------------------------
+
+  async function hydrateSqlBlocks(el: HTMLElement) {
+    const blocks = el.querySelectorAll<HTMLElement>(
+      "[data-rn-sql]:not([data-rn-done]), [data-rn-sql-inline]:not([data-rn-done])"
+    );
+    for (const block of blocks) {
+      block.dataset.rnDone = "true";
+      const inline = block.hasAttribute("data-rn-sql-inline");
+      const src =
+        block.querySelector(".rn-sql-src-inline, .rn-sql-src")?.textContent ?? "";
+      try {
+        const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), src);
+        if (!block.isConnected) continue;
+        const single =
+          inline && res.rows.length === 1 && res.rows[0].length === 1
+            ? formatDbValue(res.rows[0][0])
+            : null;
+        if (single !== null) {
+          block.replaceChildren(document.createTextNode(single));
+          continue;
+        }
+        block.replaceChildren(queryResultTable(res));
+        if (res.truncated) {
+          const note = document.createElement("div");
+          note.className = "rn-sql-note";
+          note.textContent = "… (result truncated)";
+          block.appendChild(note);
+        }
+      } catch (e) {
+        if (!block.isConnected) continue;
+        const errBox = document.createElement("div");
+        errBox.className = "rn-sql-error";
+        errBox.textContent = String(e);
+        const pre = document.createElement("pre");
+        pre.className = inline ? "rn-sql-src-inline" : "rn-sql-src";
+        pre.textContent = src;
+        block.replaceChildren(errBox, pre);
+      }
+    }
+  }
+
+  type RiddleFrameEntry = { block: HTMLElement; iframe: HTMLIFrameElement; result: HTMLElement };
+
+  function hydrateJsBlocks(el: HTMLElement, frames: Map<string, RiddleFrameEntry>, jsEnabled: boolean) {
+    let idx = 0;
+    const blocks = el.querySelectorAll<HTMLElement>(
+      "[data-rn-js]:not([data-rn-done]), [data-rn-js-inline]:not([data-rn-done])"
+    );
+    for (const block of blocks) {
+      block.dataset.rnDone = "true";
+      const inline = block.hasAttribute("data-rn-js-inline");
+      const code = block.querySelector(".rn-js-src-inline, .rn-js-src")?.textContent ?? "";
+      if (!jsEnabled) {
+        const note = document.createElement("span");
+        note.className = "rn-sql-error";
+        note.textContent = "JavaScript is disabled in Settings → Security (js: blocks are shown as code).";
+        const pre = document.createElement("pre");
+        pre.className = inline ? "rn-js-src-inline" : "rn-js-src";
+        pre.textContent = code;
+        block.replaceChildren(note, pre);
+        continue;
+      }
+      const iframe = document.createElement("iframe");
+      iframe.className = "rn-js-frame";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.title = "js block";
+      iframe.style.height = "1px";
+      iframe.style.opacity = "0.01";
+      iframe.srcdoc = riddleSrcdoc(code, relPath ?? "", inline);
+      const result = document.createElement(inline ? "span" : "div");
+      result.className = "rn-js-result";
+      block.replaceChildren(iframe, result);
+      const key = `js-${idx++}`;
+      frames.set(key, { block, iframe, result });
+    }
+  }
+
   $effect(() => {
     installIframeHeightListener();
     const el = containerEl;
@@ -83,6 +164,37 @@
         void renderMermaidInto(mermaidEl, code, onOpenWikilink);
       }
     }
+
+    void hydrateSqlBlocks(el);
+    const riddleHost = createRiddleHost({ vaultPath: vp, relPath: relPath ?? "", vaultEntries });
+    const riddleFrames = new Map<string, RiddleFrameEntry>();
+    hydrateJsBlocks(el, riddleFrames, jsEnabled);
+    const onRiddleMessage = (event: MessageEvent) => {
+      const d = event.data as Record<string, unknown> | null;
+      if (!d || typeof d !== "object") return;
+      let entry: RiddleFrameEntry | undefined;
+      for (const v of riddleFrames.values()) {
+        if (event.source === v.iframe.contentWindow) { entry = v; break; }
+      }
+      if (!entry) return;
+      if (d.type === "rn-riddle-call") {
+        const target = entry;
+        const args = d as Record<string, unknown>;
+        void (async () => {
+          try {
+            const result = await riddleHost.handle(String(d.method ?? ""), args);
+            target.iframe.contentWindow?.postMessage(
+              { type: "rn-riddle-response", id: d.id, result }, "*");
+          } catch (e) {
+            target.iframe.contentWindow?.postMessage(
+              { type: "rn-riddle-response", id: d.id, error: String(e) }, "*");
+          }
+        })();
+      } else if (d.type === "rn-riddle-view") {
+        renderRiddleViewInto(entry.result, d);
+      }
+    };
+    window.addEventListener("message", onRiddleMessage);
 
     for (const inlineFrame of el.querySelectorAll<HTMLIFrameElement>(
       "[data-rn-inline-html] iframe[data-rn-iframe-id]"
@@ -133,6 +245,7 @@
       onOpenWikilink,
     });
     return () => {
+      window.removeEventListener("message", onRiddleMessage);
       for (const preview of mountedPreviews) void unmount(preview);
     };
   });

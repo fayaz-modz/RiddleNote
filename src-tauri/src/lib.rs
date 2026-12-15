@@ -1,4 +1,5 @@
 mod android_storage;
+pub mod database;
 mod pdf;
 mod status_bar;
 mod collab;
@@ -65,6 +66,23 @@ pub fn run() {
             collab::collab_respond_share_offer,
             collab::collab_remove_trusted_device,
             collab::collab_respond_delete_notice,
+            database::db_create,
+            database::db_open,
+            database::db_add_table,
+            database::db_add_column,
+            database::db_rename_table,
+            database::db_drop_table,
+            database::db_rename_column,
+            database::db_drop_column,
+            database::db_insert_row,
+            database::db_update_cells,
+            database::db_delete_row,
+            database::db_restore_row,
+            database::db_dump_hash,
+            database::db_query,
+            database::db_exec,
+            database::db_list_rows,
+            database::vault_query,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

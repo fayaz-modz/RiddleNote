@@ -53,6 +53,7 @@
     type PaneNode,
   } from "$lib/panels/types";
   import NoteEditor from "../NoteEditor.svelte";
+  import DatabaseGrid from "../DatabaseGrid.svelte";
   import SidebarView from "./views/SidebarView.svelte";
 
   interface Props {
@@ -892,6 +893,9 @@
     </div>
 
     <div class="rn-pane-body">
+      {#if activeDocRelPath.toLowerCase().endsWith(".rdb")}
+        <DatabaseGrid vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
+      {:else}
       {#key activeDocRelPath}
         <NoteEditor
           vaultPath={ctx.vaultPath}
@@ -919,6 +923,7 @@
             ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
         />
       {/key}
+      {/if}
     </div>
   {:else if activeTab?.kind === "view" && activeTab.view}
     <div class="rn-pane-body">

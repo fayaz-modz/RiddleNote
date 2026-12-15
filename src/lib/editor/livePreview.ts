@@ -45,6 +45,15 @@ import {
 } from "$lib/markdown/renderer";
 import { getTaskStatus, type TaskStatus } from "$lib/markdown/taskStatus";
 import type { VaultEntry } from "$lib/types";
+import {
+  buildVaultTables,
+  createRiddleHost,
+  queryResultTable,
+  renderRiddleViewInto,
+  riddleSrcdoc,
+} from "$lib/markdown/riddle";
+import { formatDbValue, vaultQuery } from "$lib/api/database";
+import { getActiveVaultIndex, subscribeVaultContentChanges } from "$lib/markdown/vaultIndex.svelte";
 import { focusTableFromOutside, TableWidget } from "./tableWidget";
 
 export interface PreviewFootnoteItem {
@@ -617,6 +626,287 @@ class MermaidWidget extends WidgetType {
   ignoreEvent(event: Event) {
     const target = event.target as HTMLElement | null;
     return Boolean(target?.closest(".node.internal-link"));
+  }
+}
+
+
+function attachRiddleIframe(
+  iframe: HTMLIFrameElement,
+  opts: { vaultPath: string; relPath: string; vaultEntries: VaultEntry[] },
+  onView: (data: Record<string, unknown>) => void
+): () => void {
+  const host = createRiddleHost(opts);
+  const handler = (event: MessageEvent) => {
+    if (event.source !== iframe.contentWindow) return;
+    const d = event.data as Record<string, unknown> | null;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "rn-riddle-call") {
+      void (async () => {
+        try {
+          const result = await host.handle(String(d.method ?? ""), d);
+          iframe.contentWindow?.postMessage(
+            { type: "rn-riddle-response", id: d.id, result },
+            "*"
+          );
+        } catch (e) {
+          iframe.contentWindow?.postMessage(
+            { type: "rn-riddle-response", id: d.id, error: String(e) },
+            "*"
+          );
+        }
+      })();
+    } else if (d.type === "rn-riddle-view") {
+      onView(d);
+    }
+  };
+  window.addEventListener("message", handler);
+  return () => window.removeEventListener("message", handler);
+}
+
+async function runSqlInto(
+  container: HTMLElement,
+  code: string,
+  view: EditorView,
+  asTable: boolean
+) {
+  try {
+    const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), code);
+    if (!container.isConnected) return;
+    if (!asTable && res.rows.length === 1 && res.rows[0].length === 1) {
+      container.textContent = formatDbValue(res.rows[0][0]);
+    } else {
+      container.replaceChildren(queryResultTable(res));
+      if (res.truncated) {
+        const note = document.createElement("div");
+        note.className = "rn-sql-note";
+        note.textContent = "… (result truncated)";
+        container.appendChild(note);
+      }
+    }
+  } catch (e) {
+    if (!container.isConnected) return;
+    container.className = "rn-sql-error";
+    container.textContent = String(e);
+  }
+  view.requestMeasure();
+}
+
+/** ```sql: / ```js: fenced block in Live Preview, collapsed to its result. */
+class ExecBlockWidget extends WidgetType {
+  detach: (() => void) | null = null;
+  unsubVault: (() => void) | null = null;
+  refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    readonly kind: "sql" | "js",
+    readonly code: string,
+    readonly sourcePos: number,
+    readonly vaultPath: string,
+    readonly relPath: string,
+    readonly allowJs: boolean,
+    readonly vaultKey: string,
+    readonly vaultEntries: VaultEntry[]
+  ) {
+    super();
+  }
+
+  eq(other: ExecBlockWidget) {
+    return (
+      other.kind === this.kind &&
+      other.code === this.code &&
+      other.sourcePos === this.sourcePos &&
+      other.allowJs === this.allowJs &&
+      other.vaultPath === this.vaultPath &&
+      other.relPath === this.relPath &&
+      other.vaultKey === this.vaultKey
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const wrap = document.createElement("div");
+    wrap.className = `cm-rn-block-wrap rn-exec-widget rn-exec-${this.kind}`;
+    const head = document.createElement("div");
+    head.className = "rn-exec-head";
+    const label = document.createElement("span");
+    label.className = "rn-exec-label";
+    label.textContent = this.kind === "sql" ? "SQL query" : "JS query";
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "rn-exec-edit";
+    editBtn.textContent = "Edit source";
+    editBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    editBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (view.state.readOnly) return;
+      view.dispatch({
+        selection: { anchor: this.sourcePos },
+        scrollIntoView: true,
+      });
+      view.focus();
+    });
+    head.append(label, editBtn);
+    const result = document.createElement("div");
+    result.className = "rn-exec-result";
+    wrap.append(head, result);
+
+    if (this.kind === "sql") {
+      result.textContent = "Running…";
+      void runSqlInto(result, this.code, view, true);
+    } else if (!this.allowJs) {
+      result.className = "rn-sql-error";
+      result.textContent =
+        "JavaScript is disabled in Settings → Security (js: blocks are shown as code).";
+    } else {
+      const iframe = document.createElement("iframe");
+      iframe.className = "rn-js-frame";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.title = "js block";
+      iframe.style.height = "1px";
+      iframe.style.opacity = "0.01";
+      iframe.srcdoc = riddleSrcdoc(this.code, this.relPath, false);
+      const viewBox = document.createElement("div");
+      viewBox.className = "rn-js-result";
+      wrap.append(iframe, viewBox);
+      this.detach = attachRiddleIframe(
+        iframe,
+        { vaultPath: this.vaultPath, relPath: this.relPath, vaultEntries: this.vaultEntries },
+        (d) => {
+          renderRiddleViewInto(viewBox, d);
+          view.requestMeasure();
+        }
+      );
+    }
+
+    // Re-run when any note in the vault changes (index updates are debounced
+    // by callers; we debounce again before hitting the query engine).
+    this.unsubVault = subscribeVaultContentChanges(() => {
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => {
+        if (!wrap.isConnected) return;
+        if (this.kind === "sql") {
+          void runSqlInto(result, this.code, view, true);
+        } else if (this.allowJs) {
+          const fr = wrap.querySelector("iframe");
+          if (fr) fr.srcdoc = riddleSrcdoc(this.code, this.relPath, false);
+        }
+      }, 600);
+    });
+
+    wrap.addEventListener("mousedown", (e) => {
+      if (view.state.readOnly) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest("a,button")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({
+        selection: { anchor: this.sourcePos },
+        scrollIntoView: true,
+      });
+      view.focus();
+    });
+    return wrap;
+  }
+
+  ignoreEvent(event: Event) {
+    const target = event.target as HTMLElement | null;
+    return Boolean(target?.closest("a"));
+  }
+
+  destroy() {
+    this.detach?.();
+    this.detach = null;
+    this.unsubVault?.();
+    this.unsubVault = null;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+  }
+}
+
+/** Inline `sql: …` / `js: …` line in Live Preview, replaced by its result. */
+class ExecInlineWidget extends WidgetType {
+  detach: (() => void) | null = null;
+  unsubVault: (() => void) | null = null;
+  refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    readonly kind: "sql" | "js",
+    readonly code: string,
+    readonly sourcePos: number,
+    readonly vaultPath: string,
+    readonly relPath: string,
+    readonly allowJs: boolean,
+    readonly vaultKey: string,
+    readonly vaultEntries: VaultEntry[]
+  ) {
+    super();
+  }
+
+  eq(other: ExecInlineWidget) {
+    return (
+      other.kind === this.kind &&
+      other.code === this.code &&
+      other.sourcePos === this.sourcePos &&
+      other.allowJs === this.allowJs &&
+      other.vaultPath === this.vaultPath &&
+      other.relPath === this.relPath &&
+      other.vaultKey === this.vaultKey
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const span = document.createElement("span");
+    span.className = `rn-exec-inline rn-exec-inline-${this.kind}`;
+    span.title = `${this.kind}: ${this.code}`;
+    if (this.kind === "sql") {
+      span.textContent = "…";
+      void runSqlInto(span, this.code, view, false);
+    } else if (!this.allowJs) {
+      span.className += " rn-sql-error";
+      span.textContent = "(js disabled)";
+    } else {
+      const iframe = document.createElement("iframe");
+      iframe.className = "rn-js-frame";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.title = "js inline";
+      iframe.style.height = "1px";
+      iframe.style.opacity = "0.01";
+      iframe.srcdoc = riddleSrcdoc(this.code, this.relPath, true);
+      const result = document.createElement("span");
+      result.className = "rn-js-result";
+      span.append(iframe, result);
+      this.detach = attachRiddleIframe(
+        iframe,
+        { vaultPath: this.vaultPath, relPath: this.relPath, vaultEntries: this.vaultEntries },
+        (d) => {
+          renderRiddleViewInto(result, d);
+          view.requestMeasure();
+        }
+      );
+    }
+    this.unsubVault = subscribeVaultContentChanges(() => {
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => {
+        if (!span.isConnected) return;
+        if (this.kind === "sql") {
+          void runSqlInto(span, this.code, view, false);
+        } else if (this.allowJs) {
+          const fr = span.querySelector("iframe");
+          if (fr) fr.srcdoc = riddleSrcdoc(this.code, this.relPath, true);
+        }
+      }, 600);
+    });
+    return span;
+  }
+
+  destroy() {
+    this.detach?.();
+    this.detach = null;
+    this.unsubVault?.();
+    this.unsubVault = null;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
   }
 }
 
@@ -1697,6 +1987,41 @@ function buildDecorations(
       }
     }
 
+    // Executable ```sql: / ```js: fenced blocks (collapsed to their result)
+    const execFence = trimmed.match(/^```(sql|js):$/);
+    if (execFence) {
+      let endLineNo = lineNo + 1;
+      const buf: string[] = [];
+      while (endLineNo <= doc.lines && !doc.line(endLineNo).text.trim().startsWith("```")) {
+        buf.push(doc.line(endLineNo).text);
+        endLineNo++;
+      }
+      if (endLineNo <= doc.lines) {
+        const endLine = doc.line(endLineNo);
+        const code = buf.join("\n").trim();
+        const entriesNow = callbacks.getVaultEntries?.() ?? [];
+        const widget = new ExecBlockWidget(
+          execFence[1] as "sql" | "js", code, line.from, vaultPath, relPath, allowJs,
+          entriesNow.map((e) => e.relPath).join("|"), entriesNow
+        );
+        const inside = cursorOverlaps(line.from, endLine.to);
+        if (!inside) {
+          pushCollapsedBlock(line.from, endLine.to, widget);
+        } else {
+          for (let k = lineNo; k <= endLineNo; k++) {
+            const l = doc.line(k);
+            items.push({ from: l.from, to: l.from, deco: Decoration.line({ class: "cm-rn-codeblock-line" }) });
+          }
+          items.push({
+            from: endLine.to, to: endLine.to,
+            deco: Decoration.widget({ widget, block: true, side: 1 }),
+          });
+        }
+        lineNo = endLineNo + 1;
+        continue;
+      }
+    }
+
     // Fenced code blocks ``` ... ```
     if (trimmed.startsWith("```")) {
       let endLineNo = lineNo + 1;
@@ -2411,6 +2736,35 @@ function buildDecorations(
             side: 1,
           }),
         });
+      }
+    }
+
+    // Inline executable sql:/js: at line start (whole line is the expression)
+    {
+      const execInline = line.text.match(/^(sql|js):[ \t]+(\S.*)$/);
+      if (execInline && !fenceLineSet.has(lineNo)) {
+        const start = line.from;
+        const end = line.to;
+        if (!overlapsProtected(start, end)) {
+          protectedRanges.push({ from: start, to: end });
+          if (!cursorOverlaps(start, end)) {
+            const entriesNow = callbacks.getVaultEntries?.() ?? [];
+            items.push({
+              from: start, to: end,
+              deco: Decoration.replace({
+                widget: new ExecInlineWidget(
+                  execInline[1] as "sql" | "js", execInline[2].trim(), start, vaultPath, relPath, allowJs,
+                  entriesNow.map((e) => e.relPath).join("|"), entriesNow
+                ),
+              }),
+            });
+          } else {
+            items.push({
+              from: start, to: line.from + execInline[1].length + 1,
+              deco: Decoration.mark({ class: "cm-rn-syntax" }),
+            });
+          }
+        }
       }
     }
 

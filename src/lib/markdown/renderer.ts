@@ -544,6 +544,18 @@ export function renderMarkdownToHtml(
     })
   );
 
+  // Inline executable syntax at line start: `sql: SELECT …` / `js: <expr>`
+  // (escape with `sql\:` / `js\:`; hydrated by MarkdownPreview like fences)
+  processed = mapOutsideCode(processed, (part) =>
+    part
+      .replace(/(^|\n)sql:[ \t]+([^\n]+)/g, (_m, lead: string, code: string) =>
+        `${lead}${stash(`<span class="rn-sql-inline" data-rn-sql-inline="true"><code class="rn-sql-src-inline">${escapeHtml(code.trim())}</code></span>`)}`
+      )
+      .replace(/(^|\n)js:[ \t]+([^\n]+)/g, (_m, lead: string, code: string) =>
+        `${lead}${stash(`<span class="rn-js-inline" data-rn-js-inline="true"><code class="rn-js-src-inline">${escapeHtml(code.trim())}</code></span>`)}`
+      )
+  );
+
   // Obsidian-style wikilinks [[note|alias]]
   processed = mapOutsideCode(processed, (part) =>
     part.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, rawTarget: string, alias?: string) => {
@@ -557,6 +569,24 @@ export function renderMarkdownToHtml(
         `<button type="button" class="rn-wikilink" data-rn-link="wikilink" data-rn-wikilink="${escapeHtml(target)}">${label}</button>`
       );
     })
+  );
+
+  // Executable sql: fenced blocks (hydrated by MarkdownPreview via vault_query)
+  processed = processed.replace(
+    /```sql:\r?\n([\s\S]*?)```/g,
+    (_m, rawBody: string) =>
+      stash(
+        `<div class="rn-sql-block" data-rn-sql="true"><pre class="rn-sql-src">${escapeHtml(rawBody.trim())}</pre></div>`
+      )
+  );
+
+  // Executable js: fenced blocks (sandboxed iframe + riddle bridge in preview)
+  processed = processed.replace(
+    /```js:\r?\n([\s\S]*?)```/g,
+    (_m, rawBody: string) =>
+      stash(
+        `<div class="rn-js-block" data-rn-js="true"><pre class="rn-js-src">${escapeHtml(rawBody.trim())}</pre></div>`
+      )
   );
 
   // Mermaid diagram fenced blocks: ```mermaid

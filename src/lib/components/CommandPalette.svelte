@@ -35,6 +35,7 @@
 
   const actions = [
     { value: "action:new-note", label: "New note", shortcut: "mod+n" },
+    { value: "action:new-database", label: "New database", shortcut: "" },
     { value: "action:settings", label: "Open settings", shortcut: "mod+," },
     { value: "action:toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     { value: "action:graph", label: "Open local graph", shortcut: "" },

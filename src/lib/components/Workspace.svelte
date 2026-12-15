@@ -121,6 +121,7 @@
     writeVaultFile,
     writeVaultSettings,
   } from "$lib/api/vault";
+  import { dbAbsolutePath, dbCreate } from "$lib/api/database";
   import {
     VaultIndex,
     getActiveVaultIndex,
@@ -1715,19 +1716,20 @@
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
     const textExts = ["md", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
     const isPdf = ext === "pdf";
-    if (!textExts.includes(ext) && !isPdf) {
+    const isDb = ext === "rdb";
+    if (!textExts.includes(ext) && !isPdf && !isDb) {
       statusMsg = `Binary asset: ${relPath} (embed via ![[${relPath}]])`;
       return;
     }
 
     if (!tabs.some((tab) => tab.relPath === relPath)) {
-      const content = isPdf ? "" : await readVaultFile(vaultPath, relPath);
+      const content = isPdf || isDb ? "" : await readVaultFile(vaultPath, relPath);
       const name = relPath.split("/").pop() ?? relPath;
       tabs = [
         ...tabs,
         { relPath, name, content, savedContent: content, dirty: false },
       ];
-      if (!isPdf) {
+      if (!isPdf && !isDb) {
         index.setContent(relPath, content);
       }
     }
@@ -1989,6 +1991,9 @@
       case "action:new-note":
         startCreateEntry("note");
         break;
+      case "action:new-database":
+        void createDatabase();
+        break;
       case "action:settings":
         settingsOpen = true;
         break;
@@ -2055,6 +2060,24 @@
       idx += 1;
     }
     return `${base} (${idx}).md`;
+  }
+
+  async function createDatabase() {
+    if (!vaultPath) return;
+    const existing = new Set(entries.map((e) => e.relPath.toLowerCase()));
+    let rel = ".riddlenote/databases/Untitled database.rdb";
+    let idx = 0;
+    while (existing.has(rel.toLowerCase())) {
+      idx += 1;
+      rel = `.riddlenote/databases/Untitled database (${idx}).rdb`;
+    }
+    try {
+      await dbCreate(dbAbsolutePath(vaultPath, rel));
+      await refreshTree();
+      await openFile(rel, layout.focusedPaneId);
+    } catch (e) {
+      statusMsg = `Create database failed: ${String(e)}`;
+    }
   }
 
   async function createNote(paneId: string) {

@@ -1,4 +1,5 @@
 import { extractFrontmatter } from "./renderer";
+import { getTaskStatus } from "./taskStatus";
 
 export interface BlockRef {
   id: string;
@@ -9,6 +10,21 @@ export interface BlockRef {
 export interface HeadingRef {
   level: number;
   text: string;
+  line: number;
+}
+
+export interface TaskRef {
+  text: string;
+  /** Raw marker char inside brackets (" " = unchecked). */
+  marker: string;
+  /** Status label (Todo/Done/In progress/…). */
+  status: string;
+  /** Whether the status reads as completed. */
+  done: boolean;
+  checked: boolean;
+  line: number;
+  /** Text of the enclosing heading, "" if none. */
+  heading: string;
 }
 
 export interface FileMeta {
@@ -17,6 +33,7 @@ export interface FileMeta {
   properties: Array<{ key: string; value: string }>;
   headings: HeadingRef[];
   blocks: BlockRef[];
+  tasks: TaskRef[];
 }
 
 export interface LinkRef {
@@ -61,14 +78,54 @@ export function extractTags(body: string): string[] {
 export function extractHeadings(body: string): HeadingRef[] {
   const out: HeadingRef[] = [];
   let inFence = false;
-  for (const line of body.split(/\r?\n/)) {
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (/^\s*(?:```|~~~)/.test(line)) {
       inFence = !inFence;
       continue;
     }
     if (inFence) continue;
     const m = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
-    if (m) out.push({ level: m[1].length, text: m[2].trim() });
+    if (m) out.push({ level: m[1].length, text: m[2].trim(), line: i + 1 });
+  }
+  return out;
+}
+
+/** Checklist/task items (`- [ ] …`, `1. [/] …`, `> - [x] …`), fenced-code aware. */
+export function extractTasks(body: string): TaskRef[] {
+  const out: TaskRef[] = [];
+  let inFence = false;
+  let heading = "";
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const h = line.match(/^#{1,6}\s+(.+?)\s*#*$/);
+    if (h) {
+      heading = h[1].trim();
+      continue;
+    }
+    // unwrap blockquote prefixes: `> - [ ] task`, `>> - [ ] task`
+    line = line.replace(/^(\s*)>\s?/, "$1");
+    const m = line.match(/^\s*(?:[-*+]|\d+[.)])\s+\[([^\]]+)\](\s+)(.*)$/);
+    if (!m) continue;
+    const marker = m[1];
+    const status = getTaskStatus(marker);
+    if (!status) continue;
+    out.push({
+      text: m[3].trim(),
+      marker: status.marker,
+      status: status.label,
+      done: status.done,
+      checked: status.done,
+      line: i + 1,
+      heading,
+    });
   }
   return out;
 }
@@ -175,6 +232,7 @@ export function parseFile(content: string): FileMeta {
     properties,
     headings: extractHeadings(body),
     blocks: extractBlocks(body),
+    tasks: extractTasks(body),
   };
 }
 
