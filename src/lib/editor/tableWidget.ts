@@ -9,6 +9,7 @@ import {
   resolveDomVaultAssets,
   sanitizeHtmlForNoJs,
 } from "$lib/markdown/htmlUtils";
+import { escapeHtmlText as escapeHtml } from "$lib/markdown/escapeHtml";
 import { openImageLightbox } from "./imageLightbox.svelte";
 import { readClipboardText, writeClipboardText } from "$lib/utils/clipboard";
 import { mountRiddleExec } from "$lib/markdown/riddle";
@@ -160,7 +161,7 @@ function padRow(row: string[], count: number): string[] {
   return [...row, ...Array<string>(Math.max(0, count - row.length)).fill("")];
 }
 
-export function parseTable(source: string): TableModel {
+function parseTable(source: string): TableModel {
   const lines = source.split("\n").filter((line) => line.trim());
   const firstRow = splitRow(lines[0] ?? "");
   const align = splitRow(lines[1] ?? "").map((cell) =>
@@ -203,7 +204,7 @@ function parseRowSpans(source: string, baseOffset: number): CellSpan[][] {
   return result;
 }
 
-export function serializeTable(model: TableModel): string {
+function serializeTable(model: TableModel): string {
   const count = columnCount(model);
   const escape = (value: string) =>
     value.replace(/\|/g, "\\|").replace(/\n/g, " ").trim();
@@ -260,13 +261,6 @@ function mdOffsetToDomOffset(mdText: string, mdOffset: number): number {
     }
   }
   return dom;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 }
 
 function escapeAttr(text: string): string {

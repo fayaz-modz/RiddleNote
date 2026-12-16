@@ -47,19 +47,7 @@ export interface EmbedHydrationOptions {
   onOpenWikilink?: (target: string) => void;
 }
 
-/** Classify an embed target the same way the renderer does. */
-export function classifyEmbed(target: string): string {
-  const base = target.split("#")[0];
-  const ext = base.split(".").pop()?.toLowerCase() ?? "";
-  if (ext === "rdb") return "database";
-  if (ext === "html" || ext === "htm") return "html";
-  if (ext === "svg") return "svg";
-  if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
-  if (["mp4", "webm", "mov"].includes(ext)) return "video";
-  if (["mp3", "wav", "ogg", "m4a"].includes(ext)) return "audio";
-  if (ext === "pdf") return "pdf";
-  return "note";
-}
+export { classifyEmbed } from "./embedKind";
 
 /** Normalized identity key for a vault-relative path, for cycle detection. */
 export function embedPathKey(path: string): string {

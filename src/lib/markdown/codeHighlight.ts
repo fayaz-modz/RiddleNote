@@ -3,6 +3,7 @@ import { HighlightStyle, ensureSyntaxTree, syntaxTree, type LanguageSupport } fr
 import { EditorState } from "@codemirror/state";
 import { highlightTree } from "@lezer/highlight";
 import { tags } from "@lezer/highlight";
+import { escapeHtmlText as escapeHtml } from "./escapeHtml";
 
 /**
  * Syntax highlighting for *rendered* HTML code blocks (`<pre><code>`), which
@@ -51,10 +52,6 @@ export const embedHighlightStyle = HighlightStyle.define([
     class: "tok-meta",
   },
 ]);
-
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
 
 const supportCache = new Map<string, Promise<LanguageSupport | null>>();
 

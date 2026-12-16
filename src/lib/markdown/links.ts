@@ -1,4 +1,4 @@
-import { extractFrontmatter } from "./renderer";
+import { extractFrontmatter } from "./frontmatter";
 import { getTaskStatus } from "./taskStatus";
 
 export interface BlockRef {

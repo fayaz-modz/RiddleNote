@@ -114,11 +114,13 @@
     attachCodeCopyButtons,
     resolveDomVaultAssets,
   } from "$lib/markdown/htmlUtils";
+  import { escapeHtml } from "$lib/markdown/escapeHtml";
   import {
-    escapeHtml,
+    buildFrontmatterDoc,
     extractFrontmatter,
-    renderFootnoteItemHtml,
-  } from "$lib/markdown/renderer";
+    frontmatterBlock,
+  } from "$lib/markdown/frontmatter";
+  import { renderFootnoteItemHtml } from "$lib/markdown/renderer";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
@@ -309,9 +311,9 @@
   function getBodyStartPos(doc: EditorView["state"]["doc"]): number {
     if (!isMarkdown) return 0;
     const text = doc.toString();
-    const fm = text.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    const fm = frontmatterBlock(text);
     if (!fm) return 0;
-    return Math.max(0, Math.min(fm[0].length, doc.length));
+    return Math.max(0, Math.min(fm.length, doc.length));
   }
 
   function focusFieldAtEnd(el: HTMLElement) {
@@ -371,7 +373,7 @@
     if (rawCode || view.state.readOnly) return false;
     const doc = view.state.doc;
     const text = doc.toString();
-    const hasFrontmatter = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(text);
+    const hasFrontmatter = frontmatterBlock(text) !== null;
     if (key === "Mod-Home") {
       if (!hasFrontmatter) return false;
       const pos = getBodyStartPos(doc);
@@ -1736,41 +1738,6 @@
       }
     }
   });
-
-  function buildFrontmatterDoc(
-    docText: string,
-    entries: Array<{ key: string; value: string }>
-  ): { text: string; prevHeader: string; nextHeader: string } {
-    const nextHeader =
-      entries.length === 0
-        ? ""
-        : `---\n${entries
-            .map((e) => (e.value ? `${e.key}: ${e.value}` : `${e.key}:`))
-            .join("\n")}\n---`;
-    const prevMatch = docText.match(/^---\r?\n[\s\S]*?\r?\n---/);
-    if (prevMatch) {
-      const prevHeader = prevMatch[0];
-      const rest = docText.slice(prevMatch[0].length);
-      if (!nextHeader) {
-        // Removing the last property also drops the blank line(s) that
-        // separated the YAML block from the note body.
-        return {
-          text: rest.replace(/^(?:\r?\n)+/, ""),
-          prevHeader,
-          nextHeader,
-        };
-      }
-      // Preserve the exact newline spacing between the closing delimiter and
-      // the note body (users may leave multiple empty lines there).
-      return { text: `${nextHeader}${rest}`, prevHeader, nextHeader };
-    }
-    if (!nextHeader) return { text: docText, prevHeader: "", nextHeader: "" };
-    return {
-      text: `${nextHeader}\n\n${docText}`,
-      prevHeader: "",
-      nextHeader,
-    };
-  }
 
   function rebuildFrontmatter(entries: Array<{ key: string; value: string }>) {
     if (!cmView) {

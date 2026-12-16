@@ -34,6 +34,7 @@ import {
   resolveCalloutSpec,
 } from "$lib/markdown/calloutTypes";
 import { classifyEmbed, embedPathKey, hydrateEmbeds } from "$lib/markdown/embeds";
+import { frontmatterBlock } from "$lib/markdown/frontmatter";
 import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
 import {
   findInlineMathMatches,
@@ -1774,11 +1775,11 @@ function buildDecorations(
   let frontmatterEndLine = 0;
   {
     const fullText = getDocLines().join("\n");
-    const fm = fullText.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    const fm = frontmatterBlock(fullText);
     if (fm) {
       // Only the YAML block itself is hidden. Any blank lines between the
       // closing delimiter and the note body stay visible/editable.
-      frontmatterEndLine = doc.lineAt(fm[0].length - 1).number;
+      frontmatterEndLine = doc.lineAt(fm.length - 1).number;
     }
   }
 

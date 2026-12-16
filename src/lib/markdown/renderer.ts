@@ -13,11 +13,9 @@ import {
   sanitizeHtmlForNoJs,
   scanHtmlBlock,
 } from "./htmlUtils";
-
-export interface ParsedFrontmatter {
-  entries: Array<{ key: string; value: string }>;
-  body: string;
-}
+import { escapeHtml } from "./escapeHtml";
+import { classifyEmbed } from "./embedKind";
+import { extractFrontmatter } from "./frontmatter";
 
 export type CustomComponentHandler = (
   name: string,
@@ -57,14 +55,6 @@ export function renderCustomComponentBlock(name: string, rawBody: string): strin
     </div>
     <pre><code>${escapeHtml(rawBody.trim())}</code></pre>
   </div>`;
-}
-
-export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 /**
@@ -110,39 +100,6 @@ function stashHtmlElements(
     }
   }
   return out + input.slice(lastEnd);
-}
-
-export function extractFrontmatter(markdown: string): ParsedFrontmatter {
-  const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n*/);
-  if (!match) {
-    return { entries: [], body: markdown };
-  }
-  const entries: Array<{ key: string; value: string }> = [];
-  for (const line of match[1].split(/\r?\n/)) {
-    const idx = line.indexOf(":");
-    if (idx > 0) {
-      const key = line.slice(0, idx).trim();
-      const value = line.slice(idx + 1).trim();
-      if (key) entries.push({ key, value });
-    }
-  }
-  return {
-    entries,
-    body: markdown.slice(match[0].length),
-  };
-}
-
-function classifyEmbed(target: string): string {
-  const base = target.split("#")[0];
-  const ext = base.split(".").pop()?.toLowerCase() ?? "";
-  if (ext === "rdb") return "database";
-  if (ext === "html" || ext === "htm") return "html";
-  if (ext === "svg") return "svg";
-  if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
-  if (["mp4", "webm", "mov"].includes(ext)) return "video";
-  if (["mp3", "wav", "ogg", "m4a"].includes(ext)) return "audio";
-  if (ext === "pdf") return "pdf";
-  return "note";
 }
 
 function parseKeyValueProps(raw: string): Record<string, string> {
@@ -748,133 +705,3 @@ export function renderMarkdownToHtml(
   return { frontmatter: entries, html };
 }
 
-export interface MarkdownBlock {
-  index: number;
-  raw: string;
-}
-
-export function splitMarkdownBlocks(body: string): MarkdownBlock[] {
-  const lines = body.split(/\r?\n/);
-  const blocks: MarkdownBlock[] = [];
-  let current: string[] = [];
-  let inFence = false;
-  let inMath = false;
-
-  const flush = () => {
-    if (current.length > 0) {
-      blocks.push({ index: blocks.length, raw: current.join("\n") });
-      current = [];
-    }
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-
-    if (trimmed.startsWith("```")) {
-      current.push(line);
-      if (inFence) {
-        inFence = false;
-        flush();
-      } else {
-        inFence = true;
-      }
-      continue;
-    }
-
-    if (inFence) {
-      current.push(line);
-      continue;
-    }
-
-    if (trimmed === "$$") {
-      current.push(line);
-      if (inMath) {
-        inMath = false;
-        flush();
-      } else {
-        inMath = true;
-      }
-      continue;
-    }
-
-    if (inMath) {
-      current.push(line);
-      continue;
-    }
-
-    if (trimmed === "") {
-      flush();
-      continue;
-    }
-
-    if (/^#{1,6}\s/.test(trimmed)) {
-      flush();
-      blocks.push({ index: blocks.length, raw: line });
-      continue;
-    }
-
-    current.push(line);
-  }
-
-  flush();
-  return blocks;
-}
-
-export function renderInlineMarkdown(text: string): string {
-  let out = escapeHtml(text);
-  out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
-  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  out = out.replace(
-    /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
-    (_m, target: string, alias?: string) =>
-      `<button type="button" class="rn-wikilink" data-rn-link="wikilink" data-rn-wikilink="${target}">${alias || target}</button>`
-  );
-  return out;
-}
-
-export function renderLiveLineHtml(line: string): {
-  html: string;
-  lineClass: string;
-} {
-  if (line.trim() === "") {
-    return { html: "<br>", lineClass: "rn-ce-line" };
-  }
-
-  const hMatch = line.match(/^(#{1,6})\s+(.*)$/);
-  if (hMatch) {
-    const level = hMatch[1].length;
-    return {
-      html: renderInlineMarkdown(hMatch[2]) || "<br>",
-      lineClass: `rn-ce-line rn-ce-h${level}`,
-    };
-  }
-
-  if (/^---+$/.test(line.trim())) {
-    return {
-      html: `<span class="rn-ce-hr"></span>`,
-      lineClass: "rn-ce-line",
-    };
-  }
-
-  const bqMatch = line.match(/^>\s?(.*)$/);
-  if (bqMatch) {
-    return {
-      html: renderInlineMarkdown(bqMatch[1]) || "<br>",
-      lineClass: "rn-ce-line rn-ce-quote",
-    };
-  }
-
-  const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
-  if (ulMatch) {
-    return {
-      html: `<span class="rn-ce-bullet">•</span> ${renderInlineMarkdown(ulMatch[2])}`,
-      lineClass: "rn-ce-line rn-ce-list",
-    };
-  }
-
-  return {
-    html: renderInlineMarkdown(line),
-    lineClass: "rn-ce-line",
-  };
-}
