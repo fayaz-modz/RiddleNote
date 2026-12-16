@@ -16,27 +16,14 @@
   import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
   import { foldedRanges, unfoldEffect } from "@codemirror/language";
   import { languages } from "@codemirror/language-data";
-  import { listen } from "@tauri-apps/api/event";
-  import * as Y from "yjs";
-  import { yCollab } from "y-codemirror.next";
-  import {
-    Awareness,
-    applyAwarenessUpdate,
-    encodeAwarenessUpdate,
-  } from "y-protocols/awareness";
-  import {
-    collabOpenDoc,
-    collabSendAwareness,
-    collabSendDocUpdate,
-  } from "$lib/api/collab";
   import {
     collabStore,
     findOutOfScopeLinks,
     findShareForPath,
-    shareLocalPath,
     shareRelativePath,
     shouldStoreImageAsBase64,
   } from "$lib/collab/collab.svelte";
+  import { startLiveCollabSession } from "$lib/collab/liveSession";
   import { Compartment, EditorState, Prec, StateEffect } from "@codemirror/state";
   import { EditorView, keymap } from "@codemirror/view";
   import { createRiddlenoteAutocomplete } from "$lib/editor/autocomplete";
@@ -1368,215 +1355,30 @@
       yCollabDocActive = false;
       return;
     }
-    const shareSnapshot = untrack(() => activeCollabShare);
-
-    let cancelled = false;
-    let yCollabAttached = false;
-    const ydoc = new Y.Doc();
-    const ytext = ydoc.getText("content");
-    const awareness = new Awareness(ydoc);
-    const shortId = untrack(() => collabStore.localNodeId.slice(0, 6) || "Me");
-    const myColor = untrack(() => collabColorForId(collabStore.localNodeId || shortId));
-    awareness.setLocalStateField("user", {
-      name: untrack(() => deviceName) || shortId,
-      color: myColor.color,
-      colorLight: myColor.light,
+    const stop = startLiveCollabSession({
+      view,
+      currentView: () => cmView,
+      compartment: collabCompartment,
+      shareId,
+      shareRel,
+      vaultPath: vp,
+      relPath: rp,
+      shareSnapshot: untrack(() => activeCollabShare),
+      localNodeId: collabStore.localNodeId,
+      deviceName,
+      colorForId: collabColorForId,
+      computeMinimalDiff,
+      bytesToBase64,
+      base64ToBytes,
+      onActiveChange: (active) => {
+        yCollabDocActive = active;
+      },
+      onApplyExternalBody: (fn) => {
+        applyExternalBodyToYDoc = fn;
+      },
+      untrack,
     });
-
-    let unlistenUpdate: (() => void) | null = null;
-    let unlistenAwareness: (() => void) | null = null;
-    let unlistenPresence: (() => void) | null = null;
-    let pendingYUpdates: Uint8Array[] = [];
-    let yUpdateTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingAwarenessIds = new Set<number>();
-    let awarenessTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const flushYUpdates = () => {
-      if (yUpdateTimer) {
-        clearTimeout(yUpdateTimer);
-        yUpdateTimer = null;
-      }
-      if (pendingYUpdates.length === 0) return;
-      const merged =
-        pendingYUpdates.length === 1
-          ? pendingYUpdates[0]
-          : Y.mergeUpdates(pendingYUpdates);
-      pendingYUpdates = [];
-      void collabSendDocUpdate(vp, shareRel, shareId, bytesToBase64(merged));
-    };
-
-    const flushAwareness = () => {
-      if (awarenessTimer) {
-        clearTimeout(awarenessTimer);
-        awarenessTimer = null;
-      }
-      if (cancelled || pendingAwarenessIds.size === 0) {
-        pendingAwarenessIds.clear();
-        return;
-      }
-      const ids = Array.from(pendingAwarenessIds);
-      pendingAwarenessIds.clear();
-      const encoded = encodeAwarenessUpdate(awareness, ids);
-      void collabSendAwareness(vp, shareRel, shareId, bytesToBase64(encoded));
-    };
-
-    const broadcastCurrentAwareness = () => {
-      if (cancelled) return;
-      const encoded = encodeAwarenessUpdate(awareness, [ydoc.clientID]);
-      void collabSendAwareness(vp, shareRel, shareId, bytesToBase64(encoded));
-    };
-
-    const onYUpdate = (update: Uint8Array, origin: unknown) => {
-      if (origin === "remote" || cancelled) return;
-      pendingYUpdates.push(update);
-      if (!yUpdateTimer) {
-        yUpdateTimer = setTimeout(flushYUpdates, 60);
-      }
-    };
-    const onAwarenessUpdate = (
-      changes: { added: number[]; updated: number[]; removed: number[] },
-      origin: unknown
-    ) => {
-      if (origin === "remote" || cancelled) return;
-      for (const id of changes.added) pendingAwarenessIds.add(id);
-      for (const id of changes.updated) pendingAwarenessIds.add(id);
-      for (const id of changes.removed) pendingAwarenessIds.add(id);
-      if (pendingAwarenessIds.size === 0) return;
-      if (!awarenessTimer) {
-        awarenessTimer = setTimeout(flushAwareness, 60);
-      }
-    };
-
-    ydoc.on("update", onYUpdate);
-    awareness.on("update", onAwarenessUpdate);
-
-    void (async () => {
-      try {
-        const beforeDoc = view.state.doc.toString();
-        const init = await collabOpenDoc(
-          vp,
-          shareId,
-          shareRel,
-          beforeDoc.replace(/\r\n/g, "\n")
-        );
-        if (cancelled || cmView !== view) return;
-        Y.applyUpdate(ydoc, base64ToBytes(init.updateB64), "remote");
-
-        const currentDoc = view.state.doc.toString();
-        let yRaw = ytext.toString();
-        if (currentDoc !== beforeDoc) {
-          // User typed while collabOpenDoc was waiting: merge local delta onto Y.Text instead of discarding keystrokes.
-          const diff = computeMinimalDiff(beforeDoc, currentDoc);
-          ydoc.transact(() => {
-            if (diff.to > diff.from) ytext.delete(diff.from, diff.to - diff.from);
-            if (diff.insert.length > 0) ytext.insert(diff.from, diff.insert);
-          }, "local-init");
-          yRaw = ytext.toString();
-        }
-        const yStr = yRaw;
-        if (currentDoc !== yStr) {
-          const sel = view.state.selection.main;
-          const maxPos = yStr.length;
-          view.dispatch({
-            changes: { from: 0, to: view.state.doc.length, insert: yStr },
-            selection: {
-              anchor: Math.min(sel.anchor, maxPos),
-              head: Math.min(sel.head, maxPos),
-            },
-          });
-        }
-
-        view.dispatch({
-          effects: collabCompartment.reconfigure(
-            yCollab(ytext, awareness, { undoManager: false })
-          ),
-        });
-        applyExternalBodyToYDoc = (nextBody: string) => {
-          const curY = ytext.toString();
-          if (curY === nextBody) return;
-          const diff = computeMinimalDiff(curY, nextBody);
-          ydoc.transact(() => {
-            if (diff.to > diff.from) ytext.delete(diff.from, diff.to - diff.from);
-            if (diff.insert.length > 0) ytext.insert(diff.from, diff.insert);
-          }, "external-reload");
-        };
-        yCollabAttached = true;
-        yCollabDocActive = true;
-        broadcastCurrentAwareness();
-
-        unlistenUpdate = await listen<{
-          shareId: string;
-          relPath: string;
-          updateB64: string;
-        }>("collab-doc-update", (ev) => {
-          if (cancelled || ev.payload.shareId !== shareId) return;
-          if (
-            ev.payload.relPath !== shareRel &&
-            (!shareSnapshot || shareLocalPath(shareSnapshot, ev.payload.relPath) !== rp)
-          ) {
-            return;
-          }
-          Y.applyUpdate(ydoc, base64ToBytes(ev.payload.updateB64), "remote");
-        });
-
-        unlistenAwareness = await listen<{
-          shareId: string;
-          relPath: string;
-          updateB64: string;
-        }>("collab-awareness", (ev) => {
-          if (cancelled || ev.payload.shareId !== shareId) return;
-          if (
-            ev.payload.relPath !== shareRel &&
-            (!shareSnapshot || shareLocalPath(shareSnapshot, ev.payload.relPath) !== rp)
-          ) {
-            return;
-          }
-          applyAwarenessUpdate(
-            awareness,
-            base64ToBytes(ev.payload.updateB64),
-            "remote"
-          );
-        });
-
-        // Whenever another peer opens this same file, share our full Yjs state + cursor right away.
-        unlistenPresence = await listen<{
-          shareId: string;
-          relPath: string;
-        }>("collab-presence", (ev) => {
-          if (cancelled || ev.payload.shareId !== shareId) return;
-          if (ev.payload.relPath !== shareRel) return;
-          const fullState = Y.encodeStateAsUpdate(ydoc);
-          void collabSendDocUpdate(vp, shareRel, shareId, bytesToBase64(fullState));
-          broadcastCurrentAwareness();
-        });
-      } catch {
-        // Fallback to local editing if iroh collab doc init fails.
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      yCollabDocActive = false;
-      applyExternalBodyToYDoc = null;
-      flushYUpdates();
-      if (awarenessTimer) {
-        clearTimeout(awarenessTimer);
-        awarenessTimer = null;
-      }
-      if (yCollabAttached) {
-        awareness.setLocalState(null);
-      }
-      ydoc.off("update", onYUpdate);
-      awareness.off("update", onAwarenessUpdate);
-      unlistenUpdate?.();
-      unlistenAwareness?.();
-      unlistenPresence?.();
-      awareness.destroy();
-      ydoc.destroy();
-      if (cmView === view) {
-        view.dispatch({ effects: collabCompartment.reconfigure([]) });
-      }
-    };
+    return stop;
   });
 
   $effect(() => {
