@@ -27,6 +27,12 @@ import type {
   SyncStatusPayload,
   TrustedDevice,
 } from "$lib/types";
+import {
+  effectiveShareScopePath,
+  shareLocalPath as shareLocalPathPure,
+  shareLocalRoot as shareLocalRootPure,
+  shareRelativePath as shareRelativePathPure,
+} from "./sharePaths";
 
 export interface ShareDialogRequest {
   scope: ShareScope;
@@ -408,18 +414,7 @@ export function buildInviteLink(share: ShareEntry): string {
 
 /** Local root of a share: the owner uses the target, a receiver uses its mount. */
 export function shareLocalRoot(share: ShareEntry): string {
-  if (share.scope === "file") {
-    if (share.ownerNodeId && share.ownerNodeId === collabStore.localNodeId) {
-      return "";
-    }
-    return (share.localRoot ?? "").replace(/^\/+|\/+$/g, "");
-  }
-  const target = share.targetPath.replace(/^\/+|\/+$/g, "");
-  if (share.ownerNodeId && share.ownerNodeId === collabStore.localNodeId) {
-    return target;
-  }
-  const local = (share.localRoot ?? "").replace(/^\/+|\/+$/g, "");
-  return local || target;
+  return shareLocalRootPure(share, collabStore.localNodeId);
 }
 
 export interface ShareOverlap {
@@ -428,27 +423,6 @@ export interface ShareOverlap {
   circular: boolean;
   existingPath: string;
   candidatePath: string;
-}
-
-function cleanScopePath(p: string): string {
-  return (p ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-}
-
-function effectiveShareScopePath(
-  scope: "vault" | "folder" | "file",
-  localRoot: string,
-  targetPath: string
-): string {
-  const root = cleanScopePath(localRoot);
-  const target = cleanScopePath(targetPath);
-  if (scope === "file") {
-    if (root && target) return `${root}/${target}`;
-    return root || target;
-  }
-  if (scope === "folder") {
-    return root || target;
-  }
-  return root;
 }
 
 function sharePeerNodeIds(share: ShareEntry): string[] {
@@ -522,20 +496,24 @@ export function findOverlappingShares(candidate: {
 
 /** Local vault path -> path relative to the share root (the wire format). */
 export function shareRelativePath(share: ShareEntry, relPath: string): string {
-  const root = shareLocalRoot(share);
-  const clean = relPath.replace(/^\/+|\/+$/g, "");
-  if (root && (clean === root || clean.startsWith(`${root}/`))) {
-    return clean === root ? "" : clean.slice(root.length + 1);
-  }
-  return clean;
+  return shareRelativePathPure(share, collabStore.localNodeId, relPath);
 }
 
 /** Share-relative path -> local vault path. */
 export function shareLocalPath(share: ShareEntry, relPath: string): string {
-  const root = shareLocalRoot(share);
-  const clean = relPath.replace(/^\/+|\/+$/g, "");
-  if (!root) return clean;
-  return clean ? `${root}/${clean}` : root;
+  return shareLocalPathPure(share, collabStore.localNodeId, relPath);
+}
+
+/** Longest-root folder Share containing `clean` (already slash-cleaned), if any. */
+function findFolderShareForPath(clean: string): ShareEntry | null {
+  const folderMatches = collabStore.shares
+    .filter((s) => {
+      if (s.scope !== "folder") return false;
+      const folder = shareLocalRoot(s);
+      return !!folder && (clean === folder || clean.startsWith(`${folder}/`));
+    })
+    .sort((a, b) => shareLocalRoot(b).length - shareLocalRoot(a).length);
+  return folderMatches[0] ?? null;
 }
 
 export function findShareForPath(relPath: string): ShareEntry | null {
@@ -549,14 +527,8 @@ export function findShareForPath(relPath: string): ShareEntry | null {
   });
   if (fileMatch) return fileMatch;
 
-  const folderMatches = collabStore.shares
-    .filter((s) => {
-      if (s.scope !== "folder") return false;
-      const folder = shareLocalRoot(s);
-      return !!folder && (clean === folder || clean.startsWith(`${folder}/`));
-    })
-    .sort((a, b) => shareLocalRoot(b).length - shareLocalRoot(a).length);
-  if (folderMatches.length > 0) return folderMatches[0];
+  const folderMatch = findFolderShareForPath(clean);
+  if (folderMatch) return folderMatch;
 
   return collabStore.shares.find((s) => s.scope === "vault") ?? null;
 }
@@ -577,13 +549,7 @@ export function isOutOfSharedFolder(
   rawTarget: string
 ): { outOfScope: boolean; folderPath: string; resolvedTarget: string } {
   const clean = noteRelPath.replace(/^\/+|\/+$/g, "");
-  const folderShare = collabStore.shares
-    .filter((s) => {
-      if (s.scope !== "folder") return false;
-      const folder = shareLocalRoot(s);
-      return !!folder && (clean === folder || clean.startsWith(`${folder}/`));
-    })
-    .sort((a, b) => shareLocalRoot(b).length - shareLocalRoot(a).length)[0];
+  const folderShare = findFolderShareForPath(clean);
 
   if (!folderShare) {
     return { outOfScope: false, folderPath: "", resolvedTarget: rawTarget };
@@ -616,11 +582,7 @@ export function findOutOfScopeLinks(
   markdown: string
 ): Array<{ raw: string; resolved: string; folderPath: string }> {
   const clean = noteRelPath.replace(/^\/+|\/+$/g, "");
-  const hasFolderShare = collabStore.shares.some((s) => {
-    if (s.scope !== "folder") return false;
-    const folder = shareLocalRoot(s);
-    return !!folder && (clean === folder || clean.startsWith(`${folder}/`));
-  });
+  const hasFolderShare = !!findFolderShareForPath(clean);
   if (!hasFolderShare) return [];
 
   const warnings: Array<{ raw: string; resolved: string; folderPath: string }> = [];

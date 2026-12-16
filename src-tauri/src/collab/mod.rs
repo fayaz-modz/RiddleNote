@@ -1,7 +1,9 @@
 pub mod crdt;
 pub mod docs_sync;
+pub mod paths;
 pub mod types;
 
+pub use paths::*;
 pub use types::*;
 
 use std::collections::{HashMap, HashSet};

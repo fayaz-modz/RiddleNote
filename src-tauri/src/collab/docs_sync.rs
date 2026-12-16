@@ -19,11 +19,12 @@ use super::crdt::{
     apply_text_diff, apply_updates, doc_full_state, doc_is_empty_sv, doc_text, new_device_doc,
     seed_doc_if_empty,
 };
+use super::paths::{clean_rel, share_base_dir};
 use super::types::{
-    clean_rel, collect_share_files, conflict_duplicate_rel_path,
+    collect_share_files, conflict_duplicate_rel_path,
     is_authorized_for_path, is_text_rel_path, load_collab_file, load_docs_sync_state,
     load_local_sync_profile, merge_json_settings, now_unix_secs, save_collab_file,
-    save_docs_sync_state, share_base_dir, share_peer_set,
+    save_docs_sync_state, share_peer_set,
     CollabFileState, CollabSyncResult, DocDeleteOp, DocMembersManifest, DocRenameOp,
     IncomingDeleteNotice, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
     TrustedDevice,
