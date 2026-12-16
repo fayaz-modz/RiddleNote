@@ -1114,7 +1114,9 @@
 
   $effect(() => {
     const host = cmHostEl;
-    const key = `${stableVaultPath}::${stableRelPath}::${rawCode ? "raw" : "live"}`;
+    // Keyed by vault/mode only: a rename keeps the same tab and editor state.
+    // Switching notes remounts this component via its tab-id key in DockPane.
+    const key = `${stableVaultPath}::${rawCode ? "raw" : "live"}`;
 
     if (!isMarkdown || !host) {
       previewFootnotes = [];

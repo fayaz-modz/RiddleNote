@@ -431,11 +431,24 @@ pub(crate) struct DocRenameOp {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct LocalDeleteTombstone {
+    pub share_id: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DocsSyncLocalState {
     #[serde(default)]
     pub seen_delete_ids: Vec<String>,
     #[serde(default)]
     pub seen_rename_ids: Vec<String>,
+    /// Locally applied deletions. While a path is tombstoned, remote CRDT/blob
+    /// entries for it must not be restored to disk.
+    #[serde(default)]
+    pub local_delete_tombstones: Vec<LocalDeleteTombstone>,
     /// Keyed by `"{share_id}|{author_id}|{rel_path}"` -> applied blob hash hex
     #[serde(default)]
     pub applied_crdt_hashes: HashMap<String, String>,

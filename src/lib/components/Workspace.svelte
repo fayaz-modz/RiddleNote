@@ -1226,6 +1226,39 @@
       scheduleTabReload();
     });
 
+    unlistenVaultRenames = await listen<{
+      vaultPath?: string;
+      renames?: { oldRel: string; newRel: string }[];
+    }>("vault-fs-renamed", (event) => {
+      const payload = event.payload;
+      if (!payload || !Array.isArray(payload.renames)) return;
+      const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (
+        payload.vaultPath &&
+        vaultPath &&
+        norm(payload.vaultPath) !== norm(vaultPath)
+      ) {
+        return;
+      }
+      const moved = payload.renames
+        .filter(
+          (m) =>
+            m &&
+            typeof m.oldRel === "string" &&
+            typeof m.newRel === "string" &&
+            m.oldRel &&
+            m.newRel
+        )
+        .map((m) => ({
+          oldRel: m.oldRel.replace(/\\/g, "/"),
+          newRel: m.newRel.replace(/\\/g, "/"),
+        }));
+      if (moved.length === 0) return;
+      applyPathRemapping(moved);
+      scheduleTreeRefresh();
+      scheduleTabReload();
+    });
+
     unlistenAssetEvents = await listen<string[]>("vault-assets-changed", (event) => {
       const paths = (event.payload ?? []).map((p) => p.replace(/\\/g, "/"));
       if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
@@ -1595,6 +1628,7 @@
   }
 
   let unlistenVaultEvents: (() => void) | null = null;
+  let unlistenVaultRenames: (() => void) | null = null;
   let unlistenAssetEvents: (() => void) | null = null;
   let unlistenCollabEvents: (() => void) | null = null;
   let unlistenCollabPresence: (() => void) | null = null;
@@ -1627,6 +1661,8 @@
     saveLayoutToBrowser();
     unlistenVaultEvents?.();
     unlistenVaultEvents = null;
+    unlistenVaultRenames?.();
+    unlistenVaultRenames = null;
     unlistenAssetEvents?.();
     unlistenAssetEvents = null;
     unlistenCollabEvents?.();
@@ -2487,6 +2523,17 @@
 
   function applyPathRemapping(moved: MovedEntry[]) {
     if (moved.length === 0) return;
+    // Carry pending save timers over to the new path so a rename never writes
+    // the old path back to disk.
+    const dirtyMoved: string[] = [];
+    for (const tab of tabs) {
+      const nextRel = remapPath(tab.relPath, moved);
+      if (nextRel === tab.relPath) continue;
+      const wasPending = tabSave.isPending(tab.relPath);
+      if (wasPending) tabSave.clearPending(tab.relPath);
+      tabSave.cancelTimer(tab.relPath);
+      if (tab.dirty || wasPending) dirtyMoved.push(nextRel);
+    }
     tabs = tabs.map((tab) => {
       const nextRel = remapPath(tab.relPath, moved);
       if (nextRel === tab.relPath) return tab;
@@ -2496,6 +2543,9 @@
         name: nextRel.split("/").pop() ?? nextRel,
       };
     });
+    for (const rel of dirtyMoved) {
+      setTabPendingEdit(rel, true);
+    }
     layout.remapPaths((relPath) => remapPath(relPath, moved));
     if (activeNotePath) {
       activeNotePath = remapPath(activeNotePath, moved);

@@ -202,7 +202,6 @@ export async function refreshCollabState(
     applyState(res);
     return Boolean(res.localNodeId);
   } catch (err) {
-    console.error("[RN_COLLAB] refreshCollabState failed", err);
     collabStore.status = `Collab init: ${String(err)}`;
     return false;
   }

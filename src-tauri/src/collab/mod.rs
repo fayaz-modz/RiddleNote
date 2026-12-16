@@ -5,6 +5,7 @@ pub mod types;
 
 pub use paths::*;
 pub use types::*;
+use docs_sync::add_local_delete_tombstone;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -224,7 +225,11 @@ fn share_ticket_sync_for_peer(
         doc_ticket: share.doc_ticket.clone(),
         owner_author_id: share.owner_author_id.clone(),
         owner_name: share.owner_name.clone(),
-        peers: share.peers.clone(),
+        peers: if is_owner {
+            peers_including_owner(&share.owner_node_id, &share.owner_name, &share.peers)
+        } else {
+            share.peers.clone()
+        },
     })
 }
 
@@ -271,10 +276,14 @@ fn apply_share_ticket_updates(
             changed = true;
         }
         if from_owner && !info.peers.is_empty() {
+            // Owner's ticket may predate owner-in-peers or omit the owner; never
+            // drop the owner from the receiver's peer list.
+            let merged =
+                peers_including_owner(&share.owner_node_id, &share.owner_name, &info.peers);
             let cur_json = serde_json::to_string(&share.peers).unwrap_or_default();
-            let next_json = serde_json::to_string(&info.peers).unwrap_or_default();
+            let next_json = serde_json::to_string(&merged).unwrap_or_default();
             if cur_json != next_json {
-                share.peers = info.peers.clone();
+                share.peers = merged;
                 changed = true;
             }
         }
@@ -326,6 +335,45 @@ fn upsert_trusted_device(
     true
 }
 
+/// True when this is a receiver share that is still waiting for the user to
+/// choose where to mount it (pending/accepted outgoing join, empty local root).
+/// A vault-scope receiver mounted at the vault root also has an empty local
+/// root, so the outgoing join status is the deciding signal.
+pub(crate) fn is_share_pending_mount(
+    state: &CollabFileState,
+    share: &ShareEntry,
+    local_node_id: &str,
+) -> bool {
+    if share.owner_node_id == local_node_id || !share.local_root.trim().is_empty() {
+        return false;
+    }
+    state
+        .outgoing_joins
+        .iter()
+        .any(|j| j.share_id == share.id && j.status != "mounted")
+}
+
+fn peers_including_owner(
+    owner_node_id: &str,
+    owner_name: &str,
+    peers: &[SharePeerPermission],
+) -> Vec<SharePeerPermission> {
+    let mut out = peers.to_vec();
+    if !owner_node_id.is_empty() && !out.iter().any(|p| p.node_id == owner_node_id) {
+        out.push(SharePeerPermission {
+            node_id: owner_node_id.to_string(),
+            name: if owner_name.is_empty() {
+                "Owner".to_string()
+            } else {
+                owner_name.to_string()
+            },
+            role: "editor".to_string(),
+            allowed_paths: Vec::new(),
+        });
+    }
+    out
+}
+
 fn clear_removed_trusted(state: &mut CollabFileState, node_id: &str) {
     state
         .removed_trusted_devices
@@ -372,46 +420,29 @@ impl CollabEngine {
         fs::create_dir_all(&blobs_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&docs_dir).map_err(|e| e.to_string())?;
 
-        eprintln!("[RN_COLLAB] ensure_node start app_data={}", app_data.display());
         let secret_key = load_or_create_secret_key(app)?;
         let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
             .secret_key(secret_key.clone())
             .bind()
             .await
-            .map_err(|e| {
-                let msg = format!("Failed to bind iroh endpoint: {e}");
-                eprintln!("[RN_COLLAB] {msg}");
-                msg
-            })?;
+            .map_err(|e| format!("Failed to bind iroh endpoint: {e}"))?;
         let node_id_str = endpoint.id().to_string();
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let fs_store = FsStore::load(&blobs_dir)
             .await
-            .map_err(|e| {
-                let msg = format!("Failed to load iroh blob store: {e}");
-                eprintln!("[RN_COLLAB] {msg}");
-                msg
-            })?;
+            .map_err(|e| format!("Failed to load iroh blob store: {e}"))?;
         let blob_store: iroh_blobs::api::Store = fs_store.into();
         let blobs_proto = BlobsProtocol::new(&blob_store, None);
 
         let docs = Docs::persistent(docs_dir)
             .spawn(endpoint.clone(), blob_store.clone(), gossip.clone())
             .await
-            .map_err(|e| {
-                let msg = format!("Failed to start iroh-docs engine: {e}");
-                eprintln!("[RN_COLLAB] {msg}");
-                msg
-            })?;
+            .map_err(|e| format!("Failed to start iroh-docs engine: {e}"))?;
         let my_author = docs
             .author_default()
             .await
-            .map_err(|e| {
-                let msg = format!("Failed to load iroh-docs default author: {e}");
-                eprintln!("[RN_COLLAB] {msg}");
-                msg
-            })?;
+            .map_err(|e| format!("Failed to load iroh-docs default author: {e}"))?;
 
         let sync_handler = SyncProtocolHandler {
             app: app.clone(),
@@ -425,7 +456,6 @@ impl CollabEngine {
             .accept(SYNC_ALPN, sync_handler)
             .spawn();
 
-        eprintln!("[RN_COLLAB] ensure_node ready node_id={node_id_str}");
         let node = Arc::new(IrohNode {
             endpoint,
             secret_key,
@@ -1060,7 +1090,7 @@ impl CollabEngine {
                             .shares
                             .iter()
                             .find(|s| s.id == share_id)
-                            .map(|s| !s.local_root.trim().is_empty())
+                            .map(|s| !is_share_pending_mount(&state, s, &local_id))
                             .unwrap_or(false);
                         let _ = save_collab_file(&vp, &state);
                         self.emit_state(app, &vp).await;
@@ -1647,6 +1677,9 @@ impl CollabEngine {
             {
                 continue;
             }
+            if is_share_pending_mount(&state, share, &node.node_id_str) {
+                continue;
+            }
             let _ = self.ensure_topic_sender(app, share).await;
             let _ = self.ensure_share_doc(app, vault_path, &share.id).await;
         }
@@ -1727,10 +1760,8 @@ impl CollabEngine {
                             let guard = engine.inner.node.lock().await;
                             guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
                         };
-                        for share in state.shares {
-                            if share.owner_node_id != node_id
-                                && share.local_root.trim().is_empty()
-                            {
+                        for share in &state.shares {
+                            if is_share_pending_mount(&state, share, &node_id) {
                                 continue;
                             }
                             if let Ok(res) = engine.reconcile_share_doc(&app_c, &vp, &share.id).await {
@@ -2209,9 +2240,7 @@ pub async fn collab_set_open_file(
         presence.clear();
         if !rel_path.is_empty() {
             for share in &state.shares {
-                if share.owner_node_id != node.node_id_str
-                    && share.local_root.trim().is_empty()
-                {
+                if is_share_pending_mount(&state, share, &node.node_id_str) {
                     continue;
                 }
                 let root = local_root_for_share(share, &node.node_id_str);
@@ -2649,6 +2678,11 @@ pub async fn collab_respond_share_offer(
 
         state.shares.retain(|s| s.id != share.id);
         state.shares.push(share.clone());
+        for join in &mut state.outgoing_joins {
+            if join.share_id == share.id {
+                join.status = "mounted".to_string();
+            }
+        }
         save_collab_file(&vault_path, &state)?;
 
         let _ = engine
@@ -2737,10 +2771,9 @@ pub async fn collab_respond_delete_notice(
     let notice = state.incoming_deletes.remove(idx);
 
     if accept {
-        let vault_rel = state
-            .shares
-            .iter()
-            .find(|s| s.id == notice.share_id)
+        let share = state.shares.iter().find(|s| s.id == notice.share_id).cloned();
+        let vault_rel = share
+            .as_ref()
             .map(|s| share_rel_to_vault_rel(s, &node.node_id_str, &notice.rel_path))
             .unwrap_or_else(|| clean_rel(&notice.rel_path));
         if let Some(target) = resolve_vault_rel_target(&vault_path, &vault_rel) {
@@ -2753,6 +2786,34 @@ pub async fn collab_respond_delete_notice(
                 "vault-fs-changed",
                 vec![target.to_string_lossy().to_string()],
             );
+        }
+        if let Some(share) = &share {
+            let mut sync_state = load_docs_sync_state(&vault_path);
+            add_local_delete_tombstone(
+                &mut sync_state,
+                &share.id,
+                &notice.rel_path,
+                notice.is_dir,
+                notice.created_at,
+            );
+            save_docs_sync_state(&vault_path, &sync_state);
+            engine
+                .forget_local_deleted_paths(
+                    &vault_path,
+                    &share.id,
+                    &notice.rel_path,
+                    notice.is_dir,
+                )
+                .await;
+            engine
+                .erase_own_path_entries(
+                    &app,
+                    &vault_path,
+                    &share.id,
+                    &notice.rel_path,
+                    notice.is_dir,
+                )
+                .await;
         }
     }
     save_collab_file(&vault_path, &state)?;
@@ -2786,6 +2847,7 @@ pub fn notify_local_rename(
         };
         let mut sync_state = load_docs_sync_state(&vp);
         let mut sync_dirty = false;
+        let mut pending_renames: Vec<(ShareEntry, DocRenameOp)> = Vec::new();
 
         for share in &state.shares {
             let Some(old_share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &old_r) else {
@@ -2806,6 +2868,16 @@ pub fn notify_local_rename(
             if !sync_state.seen_rename_ids.contains(&op_id) {
                 sync_state.seen_rename_ids.push(op_id.clone());
             }
+            let created_at = now_unix_secs();
+            // The old path no longer exists locally after rename; tombstone it so
+            // remote CRDT/blob entries do not restore a duplicate copy.
+            add_local_delete_tombstone(
+                &mut sync_state,
+                &share.id,
+                &old_share_rel,
+                is_dir,
+                created_at,
+            );
             sync_dirty = true;
             let op = DocRenameOp {
                 id: op_id,
@@ -2813,12 +2885,18 @@ pub fn notify_local_rename(
                 new_path: new_share_rel,
                 is_dir,
                 sender_node_id: node.node_id_str.clone(),
-                created_at: now_unix_secs(),
+                created_at,
             };
-            engine.publish_rename_op(&app_c, &vp, share, &op).await;
+            pending_renames.push((share.clone(), op));
         }
         if sync_dirty {
             save_docs_sync_state(&vp, &sync_state);
+        }
+        for (share, op) in pending_renames {
+            engine.publish_rename_op(&app_c, &vp, &share, &op).await;
+            engine
+                .forget_local_deleted_paths(&vp, &share.id, &op.old_path, op.is_dir)
+                .await;
         }
     });
 }
@@ -2845,6 +2923,7 @@ pub fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(String,
         };
         let mut sync_state = load_docs_sync_state(&vp);
         let mut sync_dirty = false;
+        let mut to_publish: Vec<(ShareEntry, DocDeleteOp)> = Vec::new();
 
         for (vault_rel, is_dir) in items_vec {
             for share in &state.shares {
@@ -2858,6 +2937,17 @@ pub fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(String,
                 if !sync_state.seen_delete_ids.contains(&op_id) {
                     sync_state.seen_delete_ids.push(op_id.clone());
                 }
+                let created_at = now_unix_secs();
+                add_local_delete_tombstone(
+                    &mut sync_state,
+                    &share.id,
+                    &share_rel,
+                    is_dir,
+                    created_at,
+                );
+                engine
+                    .forget_local_deleted_paths(&vp, &share.id, &share_rel, is_dir)
+                    .await;
                 sync_dirty = true;
                 let op = DocDeleteOp {
                     id: op_id,
@@ -2866,13 +2956,16 @@ pub fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(String,
                     sender_node_id: node.node_id_str.clone(),
                     sender_name: engine.inner.local_device_name.read().await.clone(),
                     sender_avatar_id: engine.inner.local_avatar_id.read().await.clone(),
-                    created_at: now_unix_secs(),
+                    created_at,
                 };
-                engine.publish_delete_op(&app_c, &vp, share, &op).await;
+                to_publish.push((share.clone(), op));
             }
         }
         if sync_dirty {
             save_docs_sync_state(&vp, &sync_state);
+        }
+        for (share, op) in to_publish {
+            engine.publish_delete_op(&app_c, &vp, &share, &op).await;
         }
     });
 }

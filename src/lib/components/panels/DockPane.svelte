@@ -900,7 +900,7 @@
       {#if activeDocRelPath.toLowerCase().endsWith(".rdb")}
         <DatabaseGrid vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
       {:else if activeDocument}
-      {#key activeDocRelPath}
+      {#key activeTab?.id ?? activeDocRelPath}
         <NoteEditor
           vaultPath={ctx.vaultPath}
           relPath={activeDocRelPath}
