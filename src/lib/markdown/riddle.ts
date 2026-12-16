@@ -20,6 +20,7 @@ import {
   dbOpenSchema,
   dbQuery,
   formatDbValue,
+  plainDbCellValue,
   vaultQuery,
   type DbQueryResult,
   type VaultTempTable,
@@ -618,15 +619,6 @@ export interface RiddleHostOptions {
   vaultEntries: VaultEntry[];
 }
 
-function plainCell(v: unknown): unknown {
-  if (v && typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    if ("$ref_uuid" in o) return o.key ?? null;
-    if ("$ref" in o) return o.$ref ?? null;
-  }
-  return v;
-}
-
 export function createRiddleHost(opts: RiddleHostOptions) {
   const index = () => getActiveVaultIndex();
 
@@ -710,7 +702,7 @@ export function createRiddleHost(opts: RiddleHostOptions) {
           rows: page.rows.map((r) => {
             const out: Record<string, unknown> = { rowId: r.rowId };
             for (const [colId, v] of Object.entries(r.values)) {
-              out[nameById.get(colId) ?? colId] = plainCell(v);
+              out[nameById.get(colId) ?? colId] = plainDbCellValue(v);
             }
             return out;
           }),

@@ -286,3 +286,38 @@ export function formatDbValue(v: unknown): string {
   }
   return String(v);
 }
+
+/**
+ * Reference values on the wire. The Rust layer encodes a foreign-key
+ * reference as `{ $ref_uuid: <target row id>, key: <display key> }` (see
+ * `json_input_to_value` in database.rs); that encoding is the sync format
+ * and must not change. These helpers are the single frontend statement of
+ * it — construction and each consumer's parsing, preserved verbatim.
+ */
+export function dbRefValue(rowId: string, key: unknown): { $ref_uuid: string; key: unknown } {
+  return { $ref_uuid: rowId, key };
+}
+
+export function parseDbRefUuid(v: unknown): string | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  return typeof o.$ref_uuid === "string" ? o.$ref_uuid : null;
+}
+
+export function parseDbRefKey(v: unknown): unknown {
+  if (!v || typeof v !== "object") return v;
+  const o = v as Record<string, unknown>;
+  if ("key" in o) return o.key;
+  if ("$ref" in o) return o.$ref;
+  return null;
+}
+
+/** Unwrap a cell value for script consumption: refs become their key. */
+export function plainDbCellValue(v: unknown): unknown {
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    if ("$ref_uuid" in o) return o.key ?? null;
+    if ("$ref" in o) return o.$ref ?? null;
+  }
+  return v;
+}

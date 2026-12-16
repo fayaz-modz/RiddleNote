@@ -10,6 +10,7 @@ import {
   sanitizeHtmlForNoJs,
 } from "$lib/markdown/htmlUtils";
 import { escapeHtmlText as escapeHtml } from "$lib/markdown/escapeHtml";
+import { parseClipboardGrid } from "$lib/utils/clipboardGrid";
 import { openImageLightbox } from "./imageLightbox.svelte";
 import { readClipboardText, writeClipboardText } from "$lib/utils/clipboard";
 import { mountRiddleExec } from "$lib/markdown/riddle";
@@ -609,11 +610,6 @@ function placeCaretAtX(
     edge === "start" || edge === "top" ? 0 : len,
     edge === "start" || edge === "top" ? 0 : len
   );
-}
-
-function parseClipboardGrid(text: string): string[][] {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
-  return normalized.split("\n").map((line) => line.split("\t"));
 }
 
 export function focusTableFromOutside(

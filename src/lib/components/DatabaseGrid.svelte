@@ -83,14 +83,18 @@
     dbRenameColumn,
     dbSetColumnIndexed,
     dbRestoreRow,
+    dbRefValue,
     dbRenameTable,
     dbUpdateCells,
     formatDbValue,
+    parseDbRefKey,
+    parseDbRefUuid,
     subscribeDbChanges,
     type DbColumn,
     type DbSchema,
   } from "$lib/api/database";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
+  import { parseDbClipboardGrid } from "$lib/utils/clipboardGrid";
   import { readClipboardText, writeClipboardText } from "$lib/utils/clipboard";
 
   interface Props {
@@ -319,24 +323,10 @@
     return `${col.targetTableId ?? ""}|${col.targetColumnId ?? ""}`;
   }
 
-  function parseRefUuid(v: unknown): string | null {
-    if (!v || typeof v !== "object") return null;
-    const o = v as Record<string, unknown>;
-    return typeof o.$ref_uuid === "string" ? o.$ref_uuid : null;
-  }
-
-  function parseRefKey(v: unknown): unknown {
-    if (!v || typeof v !== "object") return v;
-    const o = v as Record<string, unknown>;
-    if ("key" in o) return o.key;
-    if ("$ref" in o) return o.$ref;
-    return null;
-  }
-
   function refDisplay(col: DbColumn, v: unknown): { text: string; broken: boolean } {
     const target = refTargets[refKey(col)];
-    const uuid = parseRefUuid(v);
-    const stored = formatDbValue(parseRefKey(v));
+    const uuid = parseDbRefUuid(v);
+    const stored = formatDbValue(parseDbRefKey(v));
     if (target && uuid) {
       const match = target.options.find((o) => o.rowId === uuid);
       if (match) return { text: match.label, broken: false };
@@ -656,7 +646,7 @@
     const clickY = rect && event ? event.clientY - rect.top : -1;
     let text = "";
     if (col.kind === "ref") {
-      text = parseRefUuid(current) ?? "";
+      text = parseDbRefUuid(current) ?? "";
     } else if (col.kind === "date" || col.kind === "datetime" || col.kind === "time") {
       text = typeof current === "string" ? current : formatDbValue(current);
       if (col.kind === "datetime") text = text.replace(" ", "T");
@@ -965,7 +955,7 @@
     await applyUpdate(
       ed.rowId,
       col,
-      { $ref_uuid: opt.rowId, key: opt.key },
+      dbRefValue(opt.rowId, opt.key),
       undefined,
       true,
       "Edit reference"
@@ -1096,7 +1086,7 @@
       const opt = target?.options.find(
         (o) => o.label === text || o.rowId === text || String(o.key ?? "") === text
       );
-      return opt ? { $ref_uuid: opt.rowId, key: opt.key } : PASTE_SKIP;
+      return opt ? dbRefValue(opt.rowId, opt.key) : PASTE_SKIP;
     }
     if (col.kind === "bool" || col.kind === "checkbox") {
       if (/^(true|1|yes)$/i.test(text)) return true;
@@ -1160,12 +1150,6 @@
     await applyCellUpdates(updates, "Clear cells");
   }
 
-  function parseClipboardGrid(text: string): string[][] {
-    const lines = text.replace(/\r\n?/g, "\n").split("\n");
-    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-    return lines.map((l) => l.split("\t"));
-  }
-
   async function pasteGridAt(r: number, c: number, grid: string[][]) {
     if (!currentTable || grid.length === 0) return;
     const box = rangeBoxOf();
@@ -1216,7 +1200,7 @@
   }
 
   async function pasteTextAt(r: number, c: number, text: string) {
-    const grid = parseClipboardGrid(text);
+    const grid = parseDbClipboardGrid(text);
     const isGrid = grid.length > 1 || (grid[0]?.length ?? 0) > 1;
     if (isGrid) {
       await pasteGridAt(r, c, grid);
@@ -1517,7 +1501,7 @@
     const col = columns[p.col];
     const row = rows[p.row];
     if (!col || !row) return;
-    const grid = parseClipboardGrid(text);
+    const grid = parseDbClipboardGrid(text);
     const isGrid = grid.length > 1 || (grid[0]?.length ?? 0) > 1;
     if (isGrid) {
       if (editing) editing = null;
