@@ -17,7 +17,7 @@ import {
 import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
 import { renderMarkdownToHtml } from "$lib/markdown/renderer";
 import { mount, unmount } from "svelte";
-import DatabaseEmbed from "$lib/components/DatabaseEmbed.svelte";
+import DatabaseGrid from "$lib/components/DatabaseGrid.svelte";
 
 /**
  * Shared hydration for `![[...]]` embed placeholders produced by the renderer
@@ -85,6 +85,37 @@ function embedTitleEl(text: string): HTMLDivElement {
   div.className = "rn-embed-title";
   div.textContent = text;
   return div;
+}
+
+export interface EmbedPostProcessOptions {
+  vaultPath: string;
+  /** Vault-relative path of the note the HTML belongs to (asset base). */
+  relPath: string;
+  onMeasure?: () => void;
+  onOpenWikilink?: (target: string) => void;
+}
+
+/**
+ * The post-processing every rendered note goes through, wherever it is
+ * shown: code-copy buttons, vault asset resolution, syntax highlighting,
+ * and mermaid diagrams. One implementation for the reading preview, the
+ * live editor's embeds, and standalone note previews.
+ */
+export function postProcessRenderedHtml(
+  el: HTMLElement,
+  opts: EmbedPostProcessOptions
+): void {
+  attachCodeCopyButtons(el);
+  resolveDomVaultAssets(el, opts.vaultPath, opts.relPath, opts.onMeasure);
+  void highlightCodeBlocks(el, opts.onMeasure);
+  for (const mermaidEl of el.querySelectorAll<HTMLElement>("[data-rn-mermaid]")) {
+    const code = mermaidEl.querySelector(".rn-mermaid-src")?.textContent ?? "";
+    if (code.trim()) {
+      void renderMermaidInto(mermaidEl, code, opts.onOpenWikilink).then(() =>
+        opts.onMeasure?.()
+      );
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -207,12 +238,13 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
       bodyEl.replaceChildren(titleNode);
       const host = document.createElement("div");
       bodyEl.appendChild(host);
-      const component = mount(DatabaseEmbed, {
+      const component = mount(DatabaseGrid, {
         target: host,
         props: {
           vaultPath: vp,
-          dbRelPath: src,
+          relPath: src,
           tableRef,
+          embedded: true,
           onLayout: opts.onMeasure,
         },
       });
@@ -337,17 +369,12 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
         );
         bodyEl.replaceChildren(...(showTitle ? [titleNode, div] : [div]));
 
-        attachCodeCopyButtons(div);
-        void highlightCodeBlocks(div, opts.onMeasure);
-        resolveDomVaultAssets(div, vp, notePath, opts.onMeasure);
-        for (const mermaidEl of div.querySelectorAll<HTMLElement>("[data-rn-mermaid]")) {
-          const code = mermaidEl.querySelector(".rn-mermaid-src")?.textContent ?? "";
-          if (code.trim()) {
-            void renderMermaidInto(mermaidEl, code, opts.onOpenWikilink).then(() =>
-              opts.onMeasure?.()
-            );
-          }
-        }
+        postProcessRenderedHtml(div, {
+          vaultPath: vp,
+          relPath: notePath,
+          onMeasure: opts.onMeasure,
+          onOpenWikilink: opts.onOpenWikilink,
+        });
 
         // Recurse: placeholders inside the embedded note (further embeds,
         // images, …) hydrate with this note as their base path / ancestor.

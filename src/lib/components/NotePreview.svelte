@@ -1,20 +1,15 @@
 <script lang="ts">
   import { readVaultFile } from "$lib/api/vault";
-  import { highlightCodeBlocks } from "$lib/markdown/codeHighlight";
   import {
     MAX_EMBED_DEPTH,
     embedPathKey,
     embedTitle,
     hydrateEmbeds,
+    postProcessRenderedHtml,
     subscribePreviewInvalidation,
   } from "$lib/markdown/embeds";
-  import {
-    attachCodeCopyButtons,
-    resolveDomVaultAssets,
-    resolveVaultRelPath,
-  } from "$lib/markdown/htmlUtils";
+  import { resolveVaultRelPath } from "$lib/markdown/htmlUtils";
   import { extractNoteFragment, resolveLink } from "$lib/markdown/links";
-  import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
   import { renderMarkdownToHtml } from "$lib/markdown/renderer";
   import {
     getActiveVaultIndex,
@@ -154,13 +149,7 @@
     const html = sub?.html;
     const el = contentEl;
     if (!html || !el) return;
-    attachCodeCopyButtons(el);
-    resolveDomVaultAssets(el, vaultPath, notePath);
-    void highlightCodeBlocks(el);
-    for (const mermaidEl of el.querySelectorAll<HTMLElement>("[data-rn-mermaid]")) {
-      const code = mermaidEl.querySelector(".rn-mermaid-src")?.textContent ?? "";
-      if (code.trim()) void renderMermaidInto(mermaidEl, code, onOpenWikilink);
-    }
+    postProcessRenderedHtml(el, { vaultPath, relPath: notePath, onOpenWikilink });
     void hydrateEmbeds(el, {
       vaultPath,
       relPath: notePath,

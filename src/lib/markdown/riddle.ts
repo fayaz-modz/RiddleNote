@@ -752,17 +752,7 @@ export function mountRiddleExec(
         try {
           const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), code);
           if (cancelled) return;
-          if (res.rows.length === 1 && res.rows[0].length === 1) {
-            target.textContent = formatDbValue(res.rows[0][0]);
-          } else {
-            target.replaceChildren(queryResultTable(res));
-            if (res.truncated) {
-              const note = document.createElement("div");
-              note.className = "rn-sql-note";
-              note.textContent = "… (result truncated)";
-              target.appendChild(note);
-            }
-          }
+          renderSqlQueryResult(target, res, true);
         } catch (e) {
           if (cancelled) return;
           target.classList.add("rn-sql-error");
@@ -789,34 +779,11 @@ export function mountRiddleExec(
     const resultBox = document.createElement("span");
     resultBox.className = "rn-js-result";
     target.append(iframe, resultBox);
-    const host = createRiddleHost(opts);
-    const handler = (event: MessageEvent) => {
-      if (event.source !== iframe.contentWindow) return;
-      const d = event.data as Record<string, unknown> | null;
-      if (!d || typeof d !== "object") return;
-      if (d.type === "rn-riddle-call") {
-        void (async () => {
-          try {
-            const result = await host.handle(String(d.method ?? ""), d);
-            iframe.contentWindow?.postMessage(
-              { type: "rn-riddle-response", id: d.id, result },
-              "*"
-            );
-          } catch (e) {
-            iframe.contentWindow?.postMessage(
-              { type: "rn-riddle-response", id: d.id, error: String(e) },
-              "*"
-            );
-          }
-        })();
-      } else if (d.type === "rn-riddle-view") {
-        if (cancelled) return;
-        renderRiddleViewInto(resultBox, d);
-        onAfter?.();
-      }
-    };
-    window.addEventListener("message", handler);
-    detachHost = () => window.removeEventListener("message", handler);
+    detachHost = attachRiddleIframe(iframe, opts, (d) => {
+      if (cancelled) return;
+      renderRiddleViewInto(resultBox, d);
+      onAfter?.();
+    });
   };
 
   render();
@@ -835,5 +802,157 @@ export function mountRiddleExec(
     detachHost = null;
     if (refreshTimer) clearTimeout(refreshTimer);
     unsub();
+  };
+}
+
+// ---------------------------------------------------------------------------
+// shared exec plumbing (reading preview blocks, live-preview widgets, tables)
+// ---------------------------------------------------------------------------
+
+/**
+ * Route one sandboxed riddle iframe's messages to a host: `rn-riddle-call`
+ * requests are answered via postMessage, `rn-riddle-view` payloads go to
+ * `onView`. Returns a detach function removing the window listener.
+ */
+export function attachRiddleIframe(
+  iframe: HTMLIFrameElement,
+  opts: { vaultPath: string; relPath: string; vaultEntries: VaultEntry[] },
+  onView: (data: Record<string, unknown>) => void
+): () => void {
+  const host = createRiddleHost(opts);
+  const handler = (event: MessageEvent) => {
+    if (event.source !== iframe.contentWindow) return;
+    const d = event.data as Record<string, unknown> | null;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "rn-riddle-call") {
+      void (async () => {
+        try {
+          const result = await host.handle(String(d.method ?? ""), d);
+          iframe.contentWindow?.postMessage(
+            { type: "rn-riddle-response", id: d.id, result },
+            "*"
+          );
+        } catch (e) {
+          iframe.contentWindow?.postMessage(
+            { type: "rn-riddle-response", id: d.id, error: String(e) },
+            "*"
+          );
+        }
+      })();
+    } else if (d.type === "rn-riddle-view") {
+      onView(d);
+    }
+  };
+  window.addEventListener("message", handler);
+  return () => window.removeEventListener("message", handler);
+}
+
+/**
+ * Render a vault-query result into a container: a single-cell result as
+ * plain text when `singleAsText`, otherwise a result table plus the
+ * truncation note. Error rendering stays with each caller.
+ */
+export function renderSqlQueryResult(
+  container: HTMLElement,
+  res: DbQueryResult,
+  singleAsText: boolean
+): void {
+  if (singleAsText && res.rows.length === 1 && res.rows[0].length === 1) {
+    container.replaceChildren(document.createTextNode(formatDbValue(res.rows[0][0])));
+    return;
+  }
+  container.replaceChildren(queryResultTable(res));
+  if (res.truncated) {
+    const note = document.createElement("div");
+    note.className = "rn-sql-note";
+    note.textContent = "… (result truncated)";
+    container.appendChild(note);
+  }
+}
+
+export interface RiddleBlockHydrationOptions {
+  vaultPath: string;
+  relPath: string;
+  allowJs: boolean;
+  vaultEntries: VaultEntry[];
+}
+
+/**
+ * Hydrate every unclaimed `sql:`/`js:` block (fenced or inline) under `el`
+ * for the reading preview. Returns a cleanup detaching the js listeners.
+ * Blocks inside embedded notes are deliberately not handled here — the
+ * embeds pipeline has never run exec fences, and that omission is
+ * preserved.
+ */
+export function hydrateRiddleBlocks(
+  el: HTMLElement,
+  opts: RiddleBlockHydrationOptions
+): () => void {
+  const detachFns: Array<() => void> = [];
+
+  void (async () => {
+    const blocks = el.querySelectorAll<HTMLElement>(
+      "[data-rn-sql]:not([data-rn-done]), [data-rn-sql-inline]:not([data-rn-done])"
+    );
+    for (const block of blocks) {
+      block.dataset.rnDone = "true";
+      const inline = block.hasAttribute("data-rn-sql-inline");
+      const src =
+        block.querySelector(".rn-sql-src-inline, .rn-sql-src")?.textContent ?? "";
+      try {
+        const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), src);
+        if (!block.isConnected) continue;
+        renderSqlQueryResult(block, res, inline);
+      } catch (e) {
+        if (!block.isConnected) continue;
+        const errBox = document.createElement("div");
+        errBox.className = "rn-sql-error";
+        errBox.textContent = String(e);
+        const pre = document.createElement("pre");
+        pre.className = inline ? "rn-sql-src-inline" : "rn-sql-src";
+        pre.textContent = src;
+        block.replaceChildren(errBox, pre);
+      }
+    }
+  })();
+
+  const blocks = el.querySelectorAll<HTMLElement>(
+    "[data-rn-js]:not([data-rn-done]), [data-rn-js-inline]:not([data-rn-done])"
+  );
+  for (const block of blocks) {
+    block.dataset.rnDone = "true";
+    const inline = block.hasAttribute("data-rn-js-inline");
+    const code = block.querySelector(".rn-js-src-inline, .rn-js-src")?.textContent ?? "";
+    if (!opts.allowJs) {
+      const note = document.createElement("span");
+      note.className = "rn-sql-error";
+      note.textContent = "JavaScript is disabled in Settings → Security (js: blocks are shown as code).";
+      const pre = document.createElement("pre");
+      pre.className = inline ? "rn-js-src-inline" : "rn-js-src";
+      pre.textContent = code;
+      block.replaceChildren(note, pre);
+      continue;
+    }
+    const iframe = document.createElement("iframe");
+    iframe.className = "rn-js-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.title = "js block";
+    iframe.style.height = "1px";
+    iframe.style.opacity = "0.01";
+    iframe.srcdoc = riddleSrcdoc(code, opts.relPath, inline);
+    const result = document.createElement(inline ? "span" : "div");
+    result.className = "rn-js-result";
+    block.replaceChildren(iframe, result);
+    detachFns.push(
+      attachRiddleIframe(
+        iframe,
+        { vaultPath: opts.vaultPath, relPath: opts.relPath, vaultEntries: opts.vaultEntries },
+        (d) => renderRiddleViewInto(result, d)
+      )
+    );
+  }
+
+  return () => {
+    for (const detach of detachFns) detach();
   };
 }
