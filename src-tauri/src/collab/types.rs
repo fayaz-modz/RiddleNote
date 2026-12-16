@@ -175,6 +175,11 @@ pub struct CollabFileState {
     pub outgoing_joins: Vec<OutgoingJoin>,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
+    /// Node IDs explicitly untrusted by the user. Automatic paths
+    /// (author-claim resolution, share offers, pings) must not resurrect
+    /// these; only explicit re-approval/re-add clears the tombstone.
+    #[serde(default)]
+    pub removed_trusted_devices: Vec<String>,
     #[serde(default)]
     pub incoming_offers: Vec<DirectShareOffer>,
     #[serde(default)]
@@ -555,7 +560,7 @@ pub fn effective_vault_scope_path(share: &ShareEntry, local_node_id: &str) -> St
 pub fn share_base_dir(vault_path: &str, share: &ShareEntry, local_node_id: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(vault_path)
         .canonicalize()
-        .map_err(|e| format!("Invalid vault path: {e}"))?;
+        .map_err(|e| format!("Invalid vault path \"{vault_path}\": {e}"))?;
     let local_root = local_root_for_share(share, local_node_id);
     Ok(if local_root.is_empty() {
         root
@@ -802,7 +807,7 @@ pub fn collect_share_files(
 pub fn collab_file_path(vault_path: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(vault_path)
         .canonicalize()
-        .map_err(|e| format!("Invalid vault path: {e}"))?;
+        .map_err(|e| format!("Invalid vault path \"{vault_path}\": {e}"))?;
     let meta = root.join(".riddlenote");
     fs::create_dir_all(&meta).map_err(|e| e.to_string())?;
     Ok(meta.join("collab.json"))
@@ -826,7 +831,7 @@ pub fn save_collab_file(vault_path: &str, state: &CollabFileState) -> Result<(),
 pub fn docs_sync_state_path(vault_path: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(vault_path)
         .canonicalize()
-        .map_err(|e| format!("Invalid vault path: {e}"))?;
+        .map_err(|e| format!("Invalid vault path \"{vault_path}\": {e}"))?;
     let meta = root.join(".riddlenote");
     fs::create_dir_all(&meta).map_err(|e| e.to_string())?;
     Ok(meta.join("collab-docs-state.json"))

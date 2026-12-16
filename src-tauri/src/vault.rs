@@ -196,6 +196,22 @@ pub(crate) fn load_config(app: &AppHandle) -> Result<AppConfig, String> {
             let _ = save_config(app, &cfg);
         }
     }
+    // If the active vault folder no longer exists (moved/deleted) but its
+    // parent is still reachable, clear it so startup falls back to the
+    // vault picker/onboarding instead of a Workspace whose every command
+    // fails with "Invalid vault path". When the parent is unreachable too
+    // (e.g. Android storage permission not granted yet), keep the path.
+    if let Some(active) = cfg.active_vault_path.clone() {
+        let active_path = PathBuf::from(&active);
+        let parent_reachable = active_path
+            .parent()
+            .map(|parent| parent.is_dir())
+            .unwrap_or(false);
+        if parent_reachable && !active_path.is_dir() {
+            cfg.active_vault_path = None;
+            let _ = save_config(app, &cfg);
+        }
+    }
     Ok(cfg)
 }
 

@@ -128,6 +128,7 @@
     setActiveVaultIndex,
   } from "$lib/markdown/vaultIndex.svelte";
   import { notifyPreviewFileChanged } from "$lib/markdown/embeds";
+  import { notifyDbFileChanged } from "$lib/api/database";
   import {
     loadLayeredSettings,
     persistLayeredSettings,
@@ -1208,6 +1209,7 @@
           ? [raw.replace(/\\/g, "/")]
           : [];
       notifyPreviewFileChanged(paths);
+      notifyDbFileChanged(paths);
       if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
         void refreshVaultFonts();
       }
@@ -2367,7 +2369,9 @@
       [...rels].map(async (relPath) => {
         if (tabs.some((tab) => tab.relPath === relPath)) return;
         try {
-          const content = await readVaultFile(vaultPath, relPath);
+          const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
+          const content =
+            ext === "rdb" || ext === "pdf" ? "" : await readVaultFile(vaultPath, relPath);
           loaded.push({
             relPath,
             name: relPath.split("/").pop() ?? relPath,
@@ -4141,7 +4145,7 @@
           {code.length > 3 ? `${code.slice(0, 3)}-${code.slice(3)}` : code}
         </span>
         <div class="rn-collab-request-info">
-          <strong>{req.requesterName || req.requesterNodeId.slice(0, 8)}</strong>
+          <strong>{getPeerDisplayName(req.requesterNodeId, req.requesterName)}</strong>
           <span class="rn-note-path">wants to join {req.shareName}</span>
         </div>
         <div class="rn-row">

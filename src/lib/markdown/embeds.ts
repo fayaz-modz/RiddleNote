@@ -16,6 +16,8 @@ import {
 } from "$lib/markdown/vaultIndex.svelte";
 import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
 import { renderMarkdownToHtml } from "$lib/markdown/renderer";
+import { mount, unmount } from "svelte";
+import DatabaseEmbed from "$lib/components/DatabaseEmbed.svelte";
 
 /**
  * Shared hydration for `![[...]]` embed placeholders produced by the renderer
@@ -47,7 +49,9 @@ export interface EmbedHydrationOptions {
 
 /** Classify an embed target the same way the renderer does. */
 export function classifyEmbed(target: string): string {
-  const ext = target.split(".").pop()?.toLowerCase() ?? "";
+  const base = target.split("#")[0];
+  const ext = base.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "rdb") return "database";
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "svg") return "svg";
   if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
@@ -73,6 +77,10 @@ export function embedPathKey(path: string): string {
 export function embedTitle(kind: string, rawSrc: string, src: string): string {
   const hashIdx = rawSrc.indexOf("#");
   const frag = hashIdx >= 0 ? rawSrc.slice(hashIdx + 1).trim() : "";
+  if (kind === "database") {
+    const base = (src.split("#")[0].split("/").pop() ?? src).replace(/\.rdb$/i, "");
+    return frag ? `${base} › ${frag}` : base;
+  }
   if (kind === "note" && frag && !frag.startsWith("^")) {
     try {
       return decodeURIComponent(frag);
@@ -194,15 +202,43 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
   const bodyEl = embedEl.querySelector<HTMLElement>(".rn-embed-body");
   if (!kind || !rawSrc || !bodyEl) return;
 
+  const hashIdx = rawSrc.indexOf("#");
+  const resolveTarget =
+    kind === "database" && hashIdx >= 0 ? rawSrc.slice(0, hashIdx).trim() : rawSrc;
   const src =
-    (vaultFiles.length > 0 ? resolveLink(rawSrc, vaultFiles) : null) ??
-    resolveVaultRelPath(relPath, rawSrc) ??
-    rawSrc;
+    (vaultFiles.length > 0 ? resolveLink(resolveTarget, vaultFiles) : null) ??
+    resolveVaultRelPath(relPath, resolveTarget) ??
+    resolveTarget;
   const title = embedTitle(kind, rawSrc, src);
   const titleNode = embedTitleEl(title);
 
   try {
-    if (kind === "html") {
+    if (kind === "database") {
+      const tableRef =
+        hashIdx >= 0 ? decodeURIComponent(rawSrc.slice(hashIdx + 1).trim()) : "";
+      bodyEl.replaceChildren(titleNode);
+      const host = document.createElement("div");
+      bodyEl.appendChild(host);
+      const component = mount(DatabaseEmbed, {
+        target: host,
+        props: {
+          vaultPath: vp,
+          dbRelPath: src,
+          tableRef,
+          onLayout: opts.onMeasure,
+        },
+      });
+      const doc = embedEl.ownerDocument;
+      if (doc.body) {
+        const observer = new MutationObserver(() => {
+          if (!embedEl.isConnected) {
+            observer.disconnect();
+            void unmount(component);
+          }
+        });
+        observer.observe(doc.body, { childList: true, subtree: true });
+      }
+    } else if (kind === "html") {
       const rawHtml = await readVaultFile(vp, src);
       const frameId = nextIframeId("rn-embed-frame");
       registerIframeContext(frameId, vp, src);

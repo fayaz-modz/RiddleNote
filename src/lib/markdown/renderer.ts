@@ -133,7 +133,9 @@ export function extractFrontmatter(markdown: string): ParsedFrontmatter {
 }
 
 function classifyEmbed(target: string): string {
-  const ext = target.split(".").pop()?.toLowerCase() ?? "";
+  const base = target.split("#")[0];
+  const ext = base.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "rdb") return "database";
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "svg") return "svg";
   if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
@@ -544,17 +546,21 @@ export function renderMarkdownToHtml(
     })
   );
 
-  // Inline executable syntax at line start: `sql: SELECT …` / `js: <expr>`
-  // (escape with `sql\:` / `js\:`; hydrated by MarkdownPreview like fences)
-  processed = mapOutsideCode(processed, (part) =>
-    part
-      .replace(/(^|\n)sql:[ \t]+([^\n]+)/g, (_m, lead: string, code: string) =>
-        `${lead}${stash(`<span class="rn-sql-inline" data-rn-sql-inline="true"><code class="rn-sql-src-inline">${escapeHtml(code.trim())}</code></span>`)}`
-      )
-      .replace(/(^|\n)js:[ \t]+([^\n]+)/g, (_m, lead: string, code: string) =>
-        `${lead}${stash(`<span class="rn-js-inline" data-rn-js-inline="true"><code class="rn-js-src-inline">${escapeHtml(code.trim())}</code></span>`)}`
-      )
-  );
+  // Inline executable code spans: `sql: SELECT …` / `js: <expr>`
+  // (backtick-wrapped so the end is unambiguous; hydrated by MarkdownPreview).
+  processed = processed
+    .split(/(```[\s\S]*?```)/g)
+    .map((part) => {
+      if (part.startsWith("```")) return part;
+      return part.replace(/`(sql|js):[ \t]+([^`\n]+)`/g, (_m, kind: string, raw: string) => {
+        const body = escapeHtml(raw.trim());
+        const cls = kind === "sql" ? "rn-sql-inline" : "rn-js-inline";
+        const attr = kind === "sql" ? "data-rn-sql-inline" : "data-rn-js-inline";
+        const srcCls = kind === "sql" ? "rn-sql-src-inline" : "rn-js-src-inline";
+        return stash(`<span class="${cls}" ${attr}="true"><code class="${srcCls}">${body}</code></span>`);
+      });
+    })
+    .join("");
 
   // Obsidian-style wikilinks [[note|alias]]
   processed = mapOutsideCode(processed, (part) =>
@@ -730,6 +736,11 @@ export function renderMarkdownToHtml(
       : "";
     return `<li class="rn-task-item" data-rn-task="${marker}"><span class="cm-rn-marker-status" data-rn-status="${marker}" title="${escapeHtml(status.label)}">${icon}</span>`;
   });
+  let rnTaskIndex = 0;
+  html = html.replace(
+    /<li class="rn-task-(?:item|star)"/g,
+    (m) => `${m} data-rn-task-index="${rnTaskIndex++}"`
+  );
   for (const t of tokens) {
     html = html.replaceAll(t.placeholder, t.html);
   }

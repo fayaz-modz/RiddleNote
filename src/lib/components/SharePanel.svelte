@@ -53,6 +53,7 @@
     requestCollabJoin,
     respondCollabJoin,
     saveCollabShare,
+    shareLocalRoot,
     setPeerDisplayName,
     syncCollabShare,
     type ShareDialogRequest,
@@ -156,12 +157,23 @@
       return collabStore.shares.find((s) => s.id === req.shareId) ?? null;
     }
     const cleanTarget = req.targetPath.replace(/^\/+|\/+$/g, "");
+    const clean = (p: string) => p.replace(/^\/+|\/+$/g, "");
     return (
       collabStore.shares.find(
-        (s) =>
-          s.scope === req.scope &&
-          s.targetPath.replace(/^\/+|\/+$/g, "") === cleanTarget
-      ) ?? null
+        (s) => s.scope === req.scope && clean(s.targetPath) === cleanTarget
+      ) ??
+      // Receiver shares: the explorer passes the LOCAL mount path, which
+      // differs from the owner's targetPath (e.g. a vault mounted as a
+      // subfolder). Match by local root instead.
+      (cleanTarget
+        ? (collabStore.shares.find((s) => {
+            const root = clean(shareLocalRoot(s));
+            return (
+              root === cleanTarget ||
+              (root !== "" && clean(`${root}/${clean(s.targetPath)}`) === cleanTarget)
+            );
+          }) ?? null)
+        : null)
     );
   });
 
@@ -172,6 +184,10 @@
     }
     return collabStore.outgoingJoins[collabStore.outgoingJoins.length - 1] ?? null;
   });
+
+  let visibleTrustedDevices = $derived(
+    collabStore.trustedDevices.filter((d) => d.nodeId !== collabStore.localNodeId)
+  );
 
   let relatedPending = $derived(
     collabStore.pendingRequests.filter(
@@ -342,7 +358,8 @@
         ...share,
         peers: [...share.peers, nextPeer],
       });
-      await pushShareToPeer(vaultPath, share.id, key, deviceName);
+      if (newPeerName.trim()) setPeerDisplayName(key, newPeerName.trim());
+      await pushShareToPeer(vaultPath, share.id, key, nextPeer.name);
       newPeerKey = "";
       newPeerName = "";
       statusText = "Added device and sent share invitation";
@@ -416,6 +433,10 @@
   }
 
   async function addScannedDevice(nodeId: string, name?: string) {
+    if (!vaultPath.trim()) {
+      errorText = "No vault is open. Open or create a vault first, then scan again.";
+      return;
+    }
     const share = await ensureShareCreated();
     if (!share) return;
     if (share.peers.some((p) => p.nodeId === nodeId)) {
@@ -432,13 +453,17 @@
       ...share,
       peers: [...share.peers, nextPeer],
     });
-    await pushShareToPeer(vaultPath, share.id, nodeId, deviceName);
+    await pushShareToPeer(vaultPath, share.id, nodeId, nextPeer.name);
     statusText = `Added ${nextPeer.name} and sent share invitation`;
   }
 
   async function handleJoinRaw() {
     errorText = "";
     statusText = "";
+    if (!vaultPath.trim()) {
+      errorText = "No vault is open. Open or create a vault first, then scan again.";
+      return;
+    }
     const raw = joinInput.trim();
     if (!raw) return;
     const device = parseDevicePayload(raw);
@@ -464,7 +489,10 @@
       joinInput = "";
       mode = "scan";
     } catch (err) {
-      errorText = String(err);
+      const msg = String(err);
+      errorText = msg.includes("Invalid vault path")
+        ? `The current vault folder could not be found (${vaultPath}). Reopen it from the vault manager, then scan again.`
+        : msg;
     }
   }
 
@@ -502,6 +530,15 @@
         if (targetVault && shareEntry) {
           await collabSaveShare(targetVault, { ...shareEntry, localRoot: "" });
         }
+        // Leave scan mode before switching vaults: the new vault has no
+        // outgoing join, so staying in "scan" would render the
+        // "invitation could not be queued yet" waiting card forever.
+        // (In Settings this panel stays mounted across the switch;
+        // closeShareDialog only dismisses the standalone dialog.)
+        activeScanShareId = null;
+        mounted = true;
+        mode = "share";
+        statusText = "Vault created — this share is now syncing into it in the background.";
         closeShareDialog();
         onSwitchVault?.(nextCfg);
       } catch (err) {
@@ -841,7 +878,7 @@
               <div class="rn-row" style="justify-content: space-between; width: 100%;">
                 <div style="min-width: 0; flex: 1 1 140px;">
                   <div class="rn-setting-title">
-                    {pending.requesterName || pending.requesterNodeId.slice(0, 8)}
+                    {getPeerDisplayName(pending.requesterNodeId, pending.requesterName)}
                   </div>
                   <div class="rn-note-path">wants to join {pending.shareName}</div>
                 </div>
@@ -1083,10 +1120,10 @@
         {/each}
       </div>
 
-      {#if collabStore.trustedDevices.length > 0}
+      {#if visibleTrustedDevices.length > 0}
         <div class="rn-settings-group-title">Trusted devices</div>
         <div class="rn-settings-group">
-          {#each collabStore.trustedDevices as device (device.nodeId)}
+          {#each visibleTrustedDevices as device (device.nodeId)}
             {@const dStatus = collabStore.peerStatuses.find((ps) => ps.nodeId === device.nodeId)}
             {@const alreadyAdded = activeShare.peers.some((p) => p.nodeId === device.nodeId)}
             {@const displayName = getPeerDisplayName(device.nodeId, dStatus?.name || device.name)}
@@ -1143,7 +1180,7 @@
                       vaultPath,
                       activeShare.id,
                       device.nodeId,
-                      deviceName
+                      displayName
                     )}
                 >
                   <UserPlus size={13} />

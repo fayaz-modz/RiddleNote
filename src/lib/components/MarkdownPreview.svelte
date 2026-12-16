@@ -16,6 +16,7 @@
   import { highlightCodeBlocks } from "$lib/markdown/codeHighlight";
   import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
   import { renderMarkdownToHtml } from "$lib/markdown/renderer";
+  import { getTaskStatus, isTaskMarker } from "$lib/markdown/taskStatus";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { getActiveVaultIndex } from "$lib/markdown/vaultIndex.svelte";
   import { buildVaultTables, createRiddleHost, queryResultTable, renderRiddleViewInto, riddleSrcdoc } from "$lib/markdown/riddle";
@@ -250,26 +251,89 @@
     };
   });
 
+  const TASK_STATUS_ORDER = [
+    " ", "x", "/", "-", ">", "<", "?", "!", "i", "l", "b", "u", "d", '"', "n", "p", "c", "*",
+  ];
+  let statusMenu = $state<{ x: number; y: number; index: number; current: string } | null>(null);
+
+  function setTaskMarker(index: number, marker: string) {
+    if (!onChange) return;
+    let seen = 0;
+    const updated = content.replace(
+      /^((?:\s*(?:>\s*)*)(?:[-*+]|\d+[.)])\s+)\[([^\]\n])\]/gm,
+      (full, prefix: string, state: string) => {
+        if (!isTaskMarker(state)) return full;
+        if (seen++ === index) return `${prefix}[${marker}]`;
+        return full;
+      }
+    );
+    onChange(updated);
+  }
+
+  function openTaskStatusMenu(index: number, current: string, x: number, y: number) {
+    if (!onChange) return;
+    statusMenu = {
+      index,
+      current: current.toLowerCase(),
+      x: Math.max(8, Math.min(x, window.innerWidth - 230)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 360)),
+    };
+  }
+
+  function handleContainerContextMenu(event: MouseEvent) {
+    if (!containerEl || !onChange) return;
+    const target = event.target as Element | null;
+    const li = target?.closest?.("li.rn-task-item, li.rn-task-star") as HTMLElement | null;
+    if (!li) return;
+    const isTask =
+      (target instanceof HTMLInputElement && target.type === "checkbox") ||
+      Boolean(target?.closest(".cm-rn-marker-status, .cm-rn-star"));
+    if (!isTask || li.dataset.rnTaskIndex === undefined) return;
+    event.preventDefault();
+    const current = li.dataset.rnTask ?? (li.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked ? "x" : " ");
+    openTaskStatusMenu(Number(li.dataset.rnTaskIndex), current, event.clientX, event.clientY);
+  }
+
   function handleContainerClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
+    const markerEl = target?.closest?.(".cm-rn-marker-status, .cm-rn-star") as HTMLElement | null;
+    if (markerEl && containerEl && onChange) {
+      const li = markerEl.closest("li.rn-task-item, li.rn-task-star") as HTMLElement | null;
+      if (li?.dataset.rnTaskIndex !== undefined) {
+        event.preventDefault();
+        const rect = markerEl.getBoundingClientRect();
+        openTaskStatusMenu(
+          Number(li.dataset.rnTaskIndex),
+          li.dataset.rnTask ?? " ",
+          rect.left,
+          rect.bottom + 4
+        );
+        return;
+      }
+    }
     if (
       target instanceof HTMLInputElement &&
       target.type === "checkbox" &&
       target.dataset.rnCbIndex !== undefined &&
       onChange
     ) {
-      const targetIdx = Number(target.dataset.rnCbIndex);
-      let seen = 0;
-      const updated = content.replace(
-        /^((?:\s*(?:>\s*)*)(?:[-*+]|\d+[.)])\s+)\[([ xX])\]/gm,
-        (full, prefix: string, state: string) => {
-          if (seen++ === targetIdx) {
-            return `${prefix}[${state.toLowerCase() === "x" ? " " : "x"}]`;
+      const li = target.closest("li.rn-task-item") as HTMLElement | null;
+      if (li?.dataset.rnTaskIndex !== undefined) {
+        setTaskMarker(Number(li.dataset.rnTaskIndex), target.checked ? " " : "x");
+      } else {
+        const targetIdx = Number(target.dataset.rnCbIndex);
+        let seen = 0;
+        const updated = content.replace(
+          /^((?:\s*(?:>\s*)*)(?:[-*+]|\d+[.)])\s+)\[([ xX])\]/gm,
+          (full, prefix: string, state: string) => {
+            if (seen++ === targetIdx) {
+              return `${prefix}[${state.toLowerCase() === "x" ? " " : "x"}]`;
+            }
+            return full;
           }
-          return full;
-        }
-      );
-      onChange(updated);
+        );
+        onChange(updated);
+      }
       return;
     }
 
@@ -379,6 +443,7 @@
   <div
     class={noteCssClasses ? `rn-preview-pane ${noteCssClasses}` : "rn-preview-pane"}
     onclick={handleContainerClick}
+    oncontextmenu={handleContainerContextMenu}
     onmouseover={handleContainerMouseOver}
     onmouseout={handleContainerMouseOut}
   >
@@ -402,6 +467,57 @@
       {@html parsed.html}
     </article>
   </div>
+  {#if statusMenu}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="rn-preview-status-backdrop"
+      onclick={() => (statusMenu = null)}
+      oncontextmenu={(e) => {
+        e.preventDefault();
+        statusMenu = null;
+      }}
+    >
+      <div
+        class="rn-preview-status-menu"
+        role="menu"
+        style={`left: ${statusMenu.x}px; top: ${statusMenu.y}px;`}
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => {
+          if (e.key === "Escape") statusMenu = null;
+        }}
+      >
+        {#each TASK_STATUS_ORDER as marker (marker)}
+          {@const status = getTaskStatus(marker)}
+          {#if status}
+            <button
+              type="button"
+              class="rn-preview-status-item"
+              class:is-active={status.marker === statusMenu.current}
+              role="menuitem"
+              title={status.label}
+              onclick={() => {
+                const menu = statusMenu;
+                statusMenu = null;
+                if (menu) setTaskMarker(menu.index, status.marker);
+              }}
+            >
+              <span class="rn-preview-status-icon" data-rn-status={status.marker}>
+                {#if status.marker === "*"}
+                  <span class="cm-rn-star">★</span>
+                {:else if status.icon}
+                  <svg class="cm-rn-status-icon" viewBox="0 0 256 256" aria-hidden="true">
+                    <path fill="currentColor" d={status.icon} />
+                  </svg>
+                {/if}
+              </span>
+              <span class="rn-preview-status-label">{status.label}</span>
+            </button>
+          {/if}
+        {/each}
+      </div>
+    </div>
+  {/if}
   {#if fnPopover}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div

@@ -292,6 +292,13 @@ fn upsert_trusted_device(
     if node_id.trim().is_empty() {
         return false;
     }
+    if state
+        .removed_trusted_devices
+        .iter()
+        .any(|id| id == node_id)
+    {
+        return false;
+    }
     if let Some(existing) = state.trusted_devices.iter_mut().find(|d| d.node_id == node_id) {
         let mut changed = false;
         if !name.trim().is_empty() && existing.name != name {
@@ -315,6 +322,12 @@ fn upsert_trusted_device(
         trusted_at: now_unix_secs(),
     });
     true
+}
+
+fn clear_removed_trusted(state: &mut CollabFileState, node_id: &str) {
+    state
+        .removed_trusted_devices
+        .retain(|id| id != node_id);
 }
 
 fn resolve_vault_rel_target(vault_path: &str, rel_path: &str) -> Option<PathBuf> {
@@ -1240,6 +1253,19 @@ impl CollabEngine {
         local_node_id: &str,
     ) -> Result<CollabStateResponse, String> {
         let mut state = load_collab_file(vault_path)?;
+        // Prune trusted entries that can never be contacted: ourselves
+        // (added by author-claim resolution) and legacy pseudo node ids
+        // from before real EndpointIds were used (they fail to parse).
+        let trusted_before = state.trusted_devices.len();
+        let removed_trusted = state.removed_trusted_devices.clone();
+        state.trusted_devices.retain(|d| {
+            d.node_id != local_node_id
+                && !removed_trusted.contains(&d.node_id)
+                && d.node_id.parse::<EndpointId>().is_ok()
+        });
+        if state.trusted_devices.len() != trusted_before {
+            let _ = save_collab_file(vault_path, &state);
+        }
         let now = now_unix_secs();
         let peer_statuses = {
             let mut map = self.inner.peer_statuses.lock().await;
@@ -2044,6 +2070,7 @@ pub async fn collab_respond_join(
     let req_item = state.pending_requests.remove(idx);
 
     if accept {
+        clear_removed_trusted(&mut state, &req_item.requester_node_id);
         upsert_trusted_device(
             &mut state,
             &req_item.requester_node_id,
@@ -2454,6 +2481,7 @@ pub async fn collab_push_share_to_peer(
         .unwrap_or("Peer")
         .to_string();
     let peer_avatar = avatar_id.unwrap_or_default();
+    clear_removed_trusted(&mut state, &clean_peer);
     upsert_trusted_device(&mut state, &clean_peer, &peer_label, &peer_avatar);
 
     let Some(share) = state.shares.iter_mut().find(|s| s.id == share_id) else {
@@ -2556,6 +2584,7 @@ pub async fn collab_respond_share_offer(
                 .retain(|s| s.id == offer.share_id || !sup_set.contains(&s.id));
         }
 
+        clear_removed_trusted(&mut state, &offer.owner_node_id);
         upsert_trusted_device(
             &mut state,
             &offer.owner_node_id,
@@ -2644,6 +2673,13 @@ pub async fn collab_remove_trusted_device(
     let node = engine.ensure_node(&app).await?;
     let mut state = load_collab_file(&vault_path)?;
     state.trusted_devices.retain(|d| d.node_id != peer_node_id);
+    if !state
+        .removed_trusted_devices
+        .iter()
+        .any(|id| id == &peer_node_id)
+    {
+        state.removed_trusted_devices.push(peer_node_id.clone());
+    }
 
     let mut owned_updated_shares = Vec::new();
     for share in &mut state.shares {
@@ -2842,6 +2878,21 @@ pub fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_trusted_device_stays_removed_until_explicit_retrust() {
+        let mut state = CollabFileState::default();
+        assert!(upsert_trusted_device(&mut state, "peer1", "Phone", ""));
+        state.trusted_devices.retain(|d| d.node_id != "peer1");
+        state.removed_trusted_devices.push("peer1".to_string());
+        // Automatic paths (author claims, offers, pings) must not resurrect it.
+        assert!(!upsert_trusted_device(&mut state, "peer1", "Phone", ""));
+        assert!(state.trusted_devices.is_empty());
+        // Explicit re-approval/re-add clears the tombstone first.
+        clear_removed_trusted(&mut state, "peer1");
+        assert!(upsert_trusted_device(&mut state, "peer1", "Phone", ""));
+        assert_eq!(state.trusted_devices.len(), 1);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn smoke_iroh_docs_startup_and_state() {

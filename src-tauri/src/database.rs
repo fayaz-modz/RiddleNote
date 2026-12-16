@@ -150,6 +150,13 @@ pub fn json_input_to_value(j: &JsonValue) -> Value {
         }
         JsonValue::String(s) => Value::Text(s.clone()),
         JsonValue::Object(m) => {
+            if let Some(k) = m.get("$ref_uuid") {
+                let uuid = if k.is_null() { None } else { Some(k.as_str().unwrap_or_default().to_string()) };
+                let key = m.get("key").or_else(|| m.get("$ref"));
+                if let Some(key) = key {
+                    return Value::Ref { uuid, key: Box::new(json_input_to_value(key)) };
+                }
+            }
             if let Some(k) = m.get("$ref") {
                 return Value::RefKey(Box::new(json_input_to_value(k)));
             }
@@ -347,6 +354,8 @@ pub struct ColumnInfo {
     pub kind: String,
     pub target_table_id: Option<String>,
     pub target_column_id: Option<String>,
+    #[serde(default)]
+    pub indexed: bool,
     pub dropped: bool,
     pub ver_token: Vec<u8>,
 }
@@ -418,7 +427,7 @@ CREATE TABLE IF NOT EXISTS _rn_schema_tables(table_id TEXT PRIMARY KEY, name TEX
   dedup_mode TEXT, dropped INT DEFAULT 0, ver_token BLOB);
 CREATE TABLE IF NOT EXISTS _rn_schema_columns(column_id TEXT PRIMARY KEY, table_id TEXT,
   ordinal INT, name TEXT, kind TEXT, target_table_id TEXT, target_column_id TEXT,
-  dropped INT DEFAULT 0, ver_token BLOB);
+  indexed INT DEFAULT 0, dropped INT DEFAULT 0, ver_token BLOB);
 CREATE INDEX IF NOT EXISTS _rn_schema_columns_table ON _rn_schema_columns(table_id, ordinal);
 CREATE TABLE IF NOT EXISTS _rn_delta(_seq_row INTEGER PRIMARY KEY AUTOINCREMENT,
   op_id TEXT UNIQUE, origin TEXT, seq INT, bundle TEXT, bidx INT, bcount INT,
@@ -511,6 +520,19 @@ impl Database {
         conn.pragma_update(None, "temp_store", "FILE")?;
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         conn.execute_batch(META_DDL)?;
+        // Additive migration: databases created before the column existed.
+        {
+            let names: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(_rn_schema_columns)")?;
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !names.iter().any(|c| c == "indexed") {
+                conn.execute_batch(
+                    "ALTER TABLE _rn_schema_columns ADD COLUMN indexed INT DEFAULT 0",
+                )?;
+            }
+        }
         if create {
             let db_id = new_id();
             conn.execute(
@@ -622,7 +644,7 @@ impl Database {
 
     pub fn columns(&self, table_id: &str) -> DbResult<Vec<ColumnInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,dropped,ver_token \
+            "SELECT column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,dropped,ver_token,indexed \
              FROM _rn_schema_columns WHERE table_id=?1 ORDER BY ordinal")?;
         let rows = stmt.query_map(params![table_id], |r| {
             Ok(ColumnInfo {
@@ -635,6 +657,7 @@ impl Database {
                 target_column_id: r.get(6)?,
                 dropped: r.get::<_, i64>(7)? != 0,
                 ver_token: r.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
+                indexed: r.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0) != 0,
             })
         })?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -676,7 +699,7 @@ impl Database {
 
     fn column_by_id(&self, column_id: &str) -> DbResult<Option<ColumnInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,dropped,ver_token \
+            "SELECT column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,dropped,ver_token,indexed \
              FROM _rn_schema_columns WHERE column_id=?1")?;
         let mut rows = stmt.query(params![column_id])?;
         if let Some(r) = rows.next()? {
@@ -690,6 +713,7 @@ impl Database {
                 target_column_id: r.get(6)?,
                 dropped: r.get::<_, i64>(7)? != 0,
                 ver_token: r.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
+                indexed: r.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0) != 0,
             }))
         } else {
             Ok(None)
@@ -741,6 +765,16 @@ impl Database {
                 self.conn.execute_batch(&format!(
                     "CREATE INDEX IF NOT EXISTS {} ON {}(_rn_hash) WHERE _deleted=0",
                     qident(&format!("idx_hash_{table_id}")), qident(&tname)))?;
+            }
+        }
+        for c in &cols {
+            let idx_name = format!("idx_{}_{}", table_id, c.ordinal);
+            if c.indexed && !c.dropped {
+                self.conn.execute_batch(&format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {}({}) WHERE _deleted=0 AND _rn_dup_of IS NULL",
+                    qident(&idx_name), qident(&tname), qident(&format!("c{}", c.ordinal))))?;
+            } else {
+                self.conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", qident(&idx_name)))?;
             }
         }
         Ok(())
@@ -949,6 +983,13 @@ impl Database {
                           json!({"ordinal": c.ordinal})))
     }
 
+    pub fn set_column_indexed(&mut self, table_ref: &str, column_ref: &str, indexed: bool) -> DbResult<Bundle> {
+        let t = self.resolve_table(table_ref)?;
+        let c = self.resolve_column(&t.table_id, column_ref)?;
+        Ok(self.schema_op("schema_set_column_indexed", &t.table_id, Some(c.column_id),
+                          json!({"indexed": indexed})))
+    }
+
     // -- apply -------------------------------------------------------------------
 
     fn maybe_fail(&mut self) -> DbResult<()> {
@@ -1148,6 +1189,7 @@ impl Database {
                 let kind = op.value.get("kind").and_then(|x| x.as_str()).unwrap_or("text");
                 let tt = op.value.get("target_table_id").and_then(|x| x.as_str()).map(|s| s.to_string());
                 let tc = op.value.get("target_column_id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                let indexed = op.value.get("indexed").and_then(|x| x.as_bool()).unwrap_or(false);
                 // Ordinal is carried in the op: a peer that already learned
                 // this column (same id) keeps one registry row; bundle guard
                 // makes whole-op reapply a no-op in practice.
@@ -1156,9 +1198,9 @@ impl Database {
                     params![col_id], |r| r.get(0))?;
                 if exists == 0 {
                     self.conn.execute(
-                        "INSERT INTO _rn_schema_columns(column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,dropped,ver_token) \
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8)",
-                        params![col_id, op.table_id, ordinal, name, kind, tt, tc, tok_vec])?;
+                        "INSERT INTO _rn_schema_columns(column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,indexed,dropped,ver_token) \
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9)",
+                        params![col_id, op.table_id, ordinal, name, kind, tt, tc, if indexed { 1 } else { 0 }, tok_vec])?;
                 }
                 self.ensure_physical_table(&op.table_id)?;
             }
@@ -1201,6 +1243,19 @@ impl Database {
                             params![tok_vec, col_id])?;
                     }
                 }
+                self.ensure_physical_table(&op.table_id)?;
+            }
+            "schema_set_column_indexed" => {
+                let col_id = op.column_id.clone().unwrap_or_default();
+                if let Some(c) = self.column_by_id(&col_id)? {
+                    if tok_vec.as_slice() > c.ver_token.as_slice() {
+                        let idx = op.value.get("indexed").and_then(|x| x.as_bool()).unwrap_or(false);
+                        self.conn.execute(
+                            "UPDATE _rn_schema_columns SET indexed=?1,ver_token=?2 WHERE column_id=?3",
+                            params![if idx { 1 } else { 0 }, tok_vec, col_id])?;
+                    }
+                }
+                self.ensure_physical_table(&op.table_id)?;
             }
             other => return err(format!("unknown schema op {other}")),
         }
@@ -1600,10 +1655,11 @@ impl Database {
                     // the sender's slot and may collide with a local column).
                     let local_ordinal = self.max_ordinal(&c.table_id)?;
                     self.conn.execute(
-                        "INSERT INTO _rn_schema_columns(column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,dropped,ver_token) \
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        "INSERT INTO _rn_schema_columns(column_id,table_id,ordinal,name,kind,target_table_id,target_column_id,indexed,dropped,ver_token) \
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![c.column_id, c.table_id, local_ordinal, c.name, c.kind,
                                 c.target_table_id, c.target_column_id,
+                                if c.indexed { 1 } else { 0 },
                                 if c.dropped { 1 } else { 0 }, c.ver_token])?;
                 }
             }
@@ -2983,6 +3039,15 @@ impl Database {
             }
         }
         temp.execute_batch("COMMIT")?;
+        for c in &cols {
+            if c.indexed {
+                temp.execute_batch(&format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {}({})",
+                    qident(&format!("idx_temp_{}_{}", table_id, c.ordinal)),
+                    qident(&tinfo.name),
+                    qident(&c.name)))?;
+            }
+        }
         Ok(())
     }
 
@@ -3217,7 +3282,10 @@ impl Database {
         let table = self.resolve_table(table_ref)?;
         let cols: Vec<ColumnInfo> = self.columns(&table.table_id)?.into_iter().filter(|c| !c.dropped).collect();
         let columns_json: Vec<JsonValue> = cols.iter().map(|c| {
-            json!({"columnId": c.column_id, "name": c.name, "kind": c.kind, "ordinal": c.ordinal})
+            json!({
+                "columnId": c.column_id, "name": c.name, "kind": c.kind, "ordinal": c.ordinal,
+                "targetTableId": c.target_table_id, "targetColumnId": c.target_column_id, "indexed": c.indexed
+            })
         }).collect();
         if !self.physical_exists(&table.table_id)? || cols.is_empty() {
             return Ok(RowsPage { columns: columns_json, rows: Vec::new(), next_cursor: None });
@@ -3320,7 +3388,10 @@ pub fn db_open(path: String, node_id: String) -> Result<JsonValue, String> {
         }
         let cols: Vec<JsonValue> = db.columns(&t.table_id).map_err(|e| e.to_string())?
             .iter().filter(|c| !c.dropped)
-            .map(|c| json!({"columnId": c.column_id, "name": c.name, "kind": c.kind, "ordinal": c.ordinal}))
+            .map(|c| json!({
+                "columnId": c.column_id, "name": c.name, "kind": c.kind, "ordinal": c.ordinal,
+                "targetTableId": c.target_table_id, "targetColumnId": c.target_column_id, "indexed": c.indexed
+            }))
             .collect();
         tables.push(json!({"tableId": t.table_id, "name": t.name, "dedupMode": t.dedup_mode, "columns": cols}));
     }
@@ -3381,6 +3452,14 @@ pub fn db_rename_column(path: String, node_id: String, table: String, column: St
 pub fn db_drop_column(path: String, node_id: String, table: String, column: String) -> Result<(), String> {
     let mut db = open_cmd(&path, &node_id).map_err(|e| e.to_string())?;
     let b = db.drop_column(&table, &column).map_err(|e| e.to_string())?;
+    db.apply_bundle(b).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn db_set_column_indexed(path: String, node_id: String, table: String, column: String, indexed: bool) -> Result<(), String> {
+    let mut db = open_cmd(&path, &node_id).map_err(|e| e.to_string())?;
+    let b = db.set_column_indexed(&table, &column, indexed).map_err(|e| e.to_string())?;
     db.apply_bundle(b).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -4073,6 +4152,37 @@ mod tests {
             assert_eq!(r.get("title"), Some(&Value::Text("T0".into())));
             assert!(!r.contains_key("amount"));
         }
+    }
+
+    #[test]
+    fn set_column_indexed_syncs_and_creates_indexes() {
+        let dir = TestDir::new("colidx");
+        let mut nodes = seed_cluster(&dir, 2, None, false);
+        let b = nodes[0].set_column_indexed("tasks", "title", true).unwrap();
+        nodes[0].apply_bundle(b).unwrap();
+        let mut rng = SimpleRng::new(21);
+        gossip_pair(&mut nodes, 0, 1, &mut rng);
+        for n in &nodes {
+            let col = n.columns(&tid(n, "tasks")).unwrap().into_iter()
+                .find(|c| c.name == "title").unwrap();
+            assert!(col.indexed);
+            let idx_name = format!("idx_{}_{}", tid(n, "tasks"), col.ordinal);
+            let cnt: i64 = n.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                params![idx_name], |r| r.get(0)).unwrap();
+            assert_eq!(cnt, 1);
+        }
+        // Toggling off drops the physical index again.
+        let b = nodes[0].set_column_indexed("tasks", "title", false).unwrap();
+        nodes[0].apply_bundle(b).unwrap();
+        let col = nodes[0].columns(&tid(&nodes[0], "tasks")).unwrap().into_iter()
+            .find(|c| c.name == "title").unwrap();
+        assert!(!col.indexed);
+        let idx_name = format!("idx_{}_{}", tid(&nodes[0], "tasks"), col.ordinal);
+        let cnt: i64 = nodes[0].conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+            params![idx_name], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 0);
     }
 
     #[test]

@@ -25,7 +25,8 @@ use super::types::{
     load_local_sync_profile, merge_json_settings, now_unix_secs, save_collab_file,
     save_docs_sync_state, share_base_dir, share_peer_set,
     CollabFileState, CollabSyncResult, DocDeleteOp, DocMembersManifest, DocRenameOp,
-    IncomingDeleteNotice, ShareEntry, ShareScope, SignedAuthorClaim, TrustedDevice,
+    IncomingDeleteNotice, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
+    TrustedDevice,
 };
 use super::CollabEngine;
 
@@ -258,12 +259,29 @@ impl CollabEngine {
         owner_author: AuthorId,
         share: &ShareEntry,
     ) -> Result<(), String> {
+        // Include the owner in the published peer list: receivers replace
+        // their peer list with the manifest, and the owner must stay listed.
+        let mut peers = share.peers.clone();
+        if !share.owner_node_id.is_empty()
+            && !peers.iter().any(|p| p.node_id == share.owner_node_id)
+        {
+            peers.push(SharePeerPermission {
+                node_id: share.owner_node_id.clone(),
+                name: if share.owner_name.is_empty() {
+                    "Owner".to_string()
+                } else {
+                    share.owner_name.clone()
+                },
+                role: "editor".to_string(),
+                allowed_paths: Vec::new(),
+            });
+        }
         let manifest = DocMembersManifest {
             owner_node_id: share.owner_node_id.clone(),
             owner_author_id: owner_author.to_string(),
             owner_name: share.owner_name.clone(),
             share_media: share.share_media,
-            peers: share.peers.clone(),
+            peers,
             updated_at: now_unix_secs(),
         };
         let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
@@ -527,12 +545,16 @@ impl CollabEngine {
                         && verify_author_claim(&share.id, &claim)
                     {
                         author_to_node.insert(entry.author(), claim.node_id.clone());
-                        if !claim.name.is_empty() {
+                        if !claim.name.is_empty() && claim.node_id != local_id {
                             let mut collab_file = load_collab_file(vault_path).unwrap_or_default();
                             if !collab_file
                                 .trusted_devices
                                 .iter()
                                 .any(|d| d.node_id == claim.node_id)
+                                && !collab_file
+                                    .removed_trusted_devices
+                                    .iter()
+                                    .any(|id| id == &claim.node_id)
                             {
                                 collab_file.trusted_devices.push(TrustedDevice {
                                     node_id: claim.node_id.clone(),
@@ -593,7 +615,28 @@ impl CollabEngine {
                                     if let Some(s) =
                                         collab_file.shares.iter_mut().find(|s| s.id == share.id)
                                     {
-                                        s.peers = manifest.peers.clone();
+                                        // Older manifests omit the owner; keep
+                                        // them listed as owner on the receiver.
+                                        let mut peers = manifest.peers.clone();
+                                        if !share.owner_node_id.is_empty()
+                                            && !peers
+                                                .iter()
+                                                .any(|p| p.node_id == share.owner_node_id)
+                                        {
+                                            peers.push(SharePeerPermission {
+                                                node_id: share.owner_node_id.clone(),
+                                                name: if !manifest.owner_name.is_empty() {
+                                                    manifest.owner_name.clone()
+                                                } else if !share.owner_name.is_empty() {
+                                                    share.owner_name.clone()
+                                                } else {
+                                                    "Owner".to_string()
+                                                },
+                                                role: "editor".to_string(),
+                                                allowed_paths: Vec::new(),
+                                            });
+                                        }
+                                        s.peers = peers;
                                         s.share_media = manifest.share_media;
                                         if !manifest.owner_name.is_empty() {
                                             s.owner_name = manifest.owner_name.clone();

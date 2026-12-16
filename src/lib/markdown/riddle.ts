@@ -12,7 +12,7 @@
  * so results always reflect open editors, not just disk.
  */
 import type { VaultIndex } from "./vaultIndex.svelte";
-import { getActiveVaultIndex } from "./vaultIndex.svelte";
+import { getActiveVaultIndex, subscribeVaultContentChanges } from "./vaultIndex.svelte";
 import {
   dbAbsolutePath,
   dbExec,
@@ -282,19 +282,38 @@ export function riddleSrcdoc(userCode: string, currentPath: string, expr = false
   const note = JSON.stringify({ path: currentPath });
   const shim = [
     "let __seq = 0; const __pending = new Map();",
+    // Deep-copy to structured-clone-safe plain data: strips functions (e.g. the
+    // .where/.map/.sortBy helpers attached to DataArrays), Symbols, DOM nodes
+    // and breaks cycles. Without this, postMessage throws DataCloneError.
+    "function __safe(v, seen) {",
+    "  if (!seen) seen = new Set();",
+    "  if (v === null) return null;",
+    "  const t = typeof v;",
+    "  if (t === 'string' || t === 'number' || t === 'boolean') return v;",
+    "  if (t === 'bigint') return String(v);",
+    "  if (t === 'function' || t === 'symbol' || t === 'undefined') return undefined;",
+    "  if (v instanceof Date) return v.toISOString();",
+    "  if (seen.has(v)) return null; seen.add(v);",
+    "  try {",
+    "    if (Array.isArray(v)) { const out = []; for (let i = 0; i < v.length; i++) out.push(__safe(v[i], seen) ?? null); return out; }",
+    "    const out = {}; for (const k of Object.keys(v)) { const x = __safe(v[k], seen); if (x !== undefined) out[k] = x; } return out;",
+    "  } catch (e) { return String(v); }",
+    "}",
     "window.addEventListener('message', (e) => { const d = e.data || {};",
     "  if (d.type === 'rn-riddle-response' && __pending.has(d.id)) {",
     "    const p = __pending.get(d.id); __pending.delete(d.id);",
     "    if (d.error) p.reject(new Error(d.error)); else p.resolve(d.result); } });",
     "function __call(method, args) { const id = ++__seq;",
     "  return new Promise((resolve, reject) => { __pending.set(id, { resolve, reject });",
-    "    parent.postMessage(Object.assign({ type: 'rn-riddle-call', id, method }, args), '*');",
+    "    try { parent.postMessage(__safe(Object.assign({ type: 'rn-riddle-call', id, method }, args)), '*'); }",
+    "    catch (e) { __pending.delete(id); reject(e); return; }",
     "    setTimeout(() => { if (__pending.has(id)) { __pending.delete(id);",
     "      reject(new Error('riddle query timed out')); } }, 8000); }); }",
     "let __viewed = false;",
     "function __view(kind, data) { __viewed = true;",
     "  const payload = Object.assign({ type: 'rn-riddle-view', kind }, data);",
-    "  parent.postMessage(payload, '*'); }",
+    "  try { parent.postMessage(__safe(payload, new Set()), '*'); }",
+    "  catch (e) { parent.postMessage({ type: 'rn-riddle-view', kind: 'error', text: 'view() failed: ' + String(e) }, '*'); } }",
     "function __wrap(arr) { if (!Array.isArray(arr)) return arr;",
     "  arr.where = (pred) => __wrap(arr.filter(pred));",
     "  const __map = arr.map.bind(arr);",
@@ -362,17 +381,80 @@ export function riddleSrcdoc(userCode: string, currentPath: string, expr = false
 }
 
 export function queryResultTable(res: DbQueryResult): HTMLElement {
+  const scroll = document.createElement("div");
+  scroll.className = "rn-sql-table-scroll";
+  scroll.tabIndex = 0;
+
   const table = document.createElement("table");
   table.className = "rn-sql-table";
+  const colgroup = document.createElement("colgroup");
+  const widths = res.columns.map((colName, i) => {
+    let maxLen = String(colName).length;
+    for (const row of res.rows.slice(0, 200)) {
+      const text = formatDbValue(row[i]);
+      for (const line of text.split("\n")) maxLen = Math.max(maxLen, line.length);
+    }
+    return Math.max(96, Math.min(360, Math.min(maxLen, 46) * 7.4 + 28));
+  });
+  const autoWidths = [...widths];
+  const cols: HTMLTableColElement[] = widths.map((w) => {
+    const c = document.createElement("col");
+    c.style.width = `${w}px`;
+    colgroup.appendChild(c);
+    return c;
+  });
+  table.appendChild(colgroup);
+  const resizeAll = () => {
+    const total = widths.reduce((sum, w) => sum + w, 0);
+    table.style.width = `${total}px`;
+  };
+  resizeAll();
+
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
-  for (const c of res.columns) {
+  for (let i = 0; i < res.columns.length; i++) {
     const th = document.createElement("th");
-    th.textContent = c;
+    const label = document.createElement("span");
+    label.className = "rn-sql-colhead";
+    label.textContent = res.columns[i];
+    th.appendChild(label);
+    const handle = document.createElement("span");
+    handle.className = "rn-sql-resize";
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startW = widths[i];
+      document.body.classList.add("rn-col-resizing");
+      const onMove = (ev: MouseEvent) => {
+        widths[i] = Math.max(72, Math.round(startW + ev.clientX - startX));
+        cols[i].style.width = `${widths[i]}px`;
+        resizeAll();
+      };
+      const onUp = () => {
+        document.body.classList.remove("rn-col-resizing");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+    handle.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      widths[i] = autoWidths[i];
+      cols[i].style.width = `${widths[i]}px`;
+      resizeAll();
+    });
+    th.appendChild(handle);
     headRow.appendChild(th);
   }
   thead.appendChild(headRow);
   table.appendChild(thead);
+
   const tbody = document.createElement("tbody");
   for (const row of res.rows) {
     const tr = document.createElement("tr");
@@ -384,7 +466,109 @@ export function queryResultTable(res: DbQueryResult): HTMLElement {
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);
-  return table;
+  scroll.appendChild(table);
+
+  // Preview-mode table interaction: select a range of cells and copy as TSV.
+  let selecting = false;
+  let sel: { r0: number; c0: number; r1: number; c1: number } | null = null;
+  const allCell = (target: EventTarget | null): HTMLTableCellElement | null => {
+    const el = target instanceof Element ? target : null;
+    if (!el || el.closest(".rn-sql-resize")) return null;
+    const cell = el.closest<HTMLTableCellElement>("th, td");
+    return cell && table.contains(cell) ? cell : null;
+  };
+  const cellPos = (cell: HTMLTableCellElement) => {
+    const tr = cell.parentElement as HTMLTableRowElement | null;
+    if (!tr) return null;
+    const rowsArr = Array.from(table.rows);
+    const r = rowsArr.indexOf(tr);
+    const c = Array.from(tr.cells).indexOf(cell);
+    return r >= 0 && c >= 0 ? { r, c } : null;
+  };
+  const clearSelection = () => {
+    for (const el of table.querySelectorAll(".rn-sql-selected")) {
+      el.classList.remove("rn-sql-selected");
+    }
+  };
+  const applySelection = () => {
+    clearSelection();
+    if (!sel) return;
+    const r0 = Math.min(sel.r0, sel.r1);
+    const r1 = Math.max(sel.r0, sel.r1);
+    const c0 = Math.min(sel.c0, sel.c1);
+    const c1 = Math.max(sel.c0, sel.c1);
+    sel = { r0, c0, r1, c1 };
+    for (let r = r0; r <= r1; r++) {
+      const tr = table.rows[r];
+      if (!tr) continue;
+      for (let c = c0; c <= c1; c++) tr.cells[c]?.classList.add("rn-sql-selected");
+    }
+  };
+  const copySelection = (): string => {
+    if (!sel) return "";
+    const lines: string[] = [];
+    for (let r = sel.r0; r <= sel.r1; r++) {
+      const tr = table.rows[r];
+      if (!tr) continue;
+      const cells: string[] = [];
+      for (let c = sel.c0; c <= sel.c1; c++) {
+        cells.push((tr.cells[c]?.textContent ?? "").trim());
+      }
+      lines.push(cells.join("\t"));
+    }
+    const text = lines.join("\n");
+    if (text) {
+      try {
+        void navigator.clipboard?.writeText(text);
+      } catch {
+        // clipboard unavailable
+      }
+    }
+    return text;
+  };
+  table.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    const cell = allCell(e.target);
+    if (!cell) return;
+    const pos = cellPos(cell);
+    if (!pos) return;
+    e.preventDefault();
+    scroll.focus({ preventScroll: true });
+    selecting = true;
+    sel = { r0: pos.r, c0: pos.c, r1: pos.r, c1: pos.c };
+    applySelection();
+    const onMove = (ev: MouseEvent) => {
+      if (!selecting) return;
+      const over = allCell(document.elementFromPoint(ev.clientX, ev.clientY));
+      if (!over) return;
+      const p = cellPos(over);
+      if (!p || !sel) return;
+      sel = { r0: sel.r0, c0: sel.c0, r1: p.r, c1: p.c };
+      applySelection();
+    };
+    const onUp = () => {
+      selecting = false;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+  scroll.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && sel) {
+      e.preventDefault();
+      copySelection();
+    }
+  });
+  scroll.addEventListener("copy", (e) => {
+    if (!sel) return;
+    const text = copySelection();
+    if (!text) return;
+    e.preventDefault();
+    e.clipboardData?.setData("text/plain", text);
+  });
+
+  return scroll;
 }
 
 export function renderRiddleViewInto(container: HTMLElement, data: Record<string, unknown>) {
@@ -538,4 +722,126 @@ export function createRiddleHost(opts: RiddleHostOptions) {
   }
 
   return { handle };
+}
+
+// ---------------------------------------------------------------------------
+// inline exec mounting (tables, inline code spans)
+// ---------------------------------------------------------------------------
+
+export interface RiddleExecContext {
+  vaultPath: string;
+  relPath: string;
+  allowJs: boolean;
+  vaultEntries: VaultEntry[];
+}
+
+/**
+ * Run an inline `sql:` / `js:` expression into `target`, refreshing when the
+ * vault index changes. Returns a cleanup that detaches listeners/timers.
+ */
+export function mountRiddleExec(
+  target: HTMLElement,
+  kind: "sql" | "js",
+  code: string,
+  opts: RiddleExecContext,
+  onAfter?: () => void
+): () => void {
+  let cancelled = false;
+  let detachHost: (() => void) | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const render = () => {
+    if (cancelled) return;
+    detachHost?.();
+    detachHost = null;
+    if (kind === "sql") {
+      target.textContent = "…";
+      void (async () => {
+        try {
+          const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), code);
+          if (cancelled) return;
+          if (res.rows.length === 1 && res.rows[0].length === 1) {
+            target.textContent = formatDbValue(res.rows[0][0]);
+          } else {
+            target.replaceChildren(queryResultTable(res));
+            if (res.truncated) {
+              const note = document.createElement("div");
+              note.className = "rn-sql-note";
+              note.textContent = "… (result truncated)";
+              target.appendChild(note);
+            }
+          }
+        } catch (e) {
+          if (cancelled) return;
+          target.classList.add("rn-sql-error");
+          target.textContent = String(e);
+        }
+        onAfter?.();
+      })();
+      return;
+    }
+    if (!opts.allowJs) {
+      target.classList.add("rn-sql-error");
+      target.textContent = "(js disabled)";
+      onAfter?.();
+      return;
+    }
+    target.replaceChildren();
+    const iframe = document.createElement("iframe");
+    iframe.className = "rn-js-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.title = "js inline";
+    iframe.style.height = "1px";
+    iframe.style.opacity = "0";
+    iframe.srcdoc = riddleSrcdoc(code, opts.relPath, true);
+    const resultBox = document.createElement("span");
+    resultBox.className = "rn-js-result";
+    target.append(iframe, resultBox);
+    const host = createRiddleHost(opts);
+    const handler = (event: MessageEvent) => {
+      if (event.source !== iframe.contentWindow) return;
+      const d = event.data as Record<string, unknown> | null;
+      if (!d || typeof d !== "object") return;
+      if (d.type === "rn-riddle-call") {
+        void (async () => {
+          try {
+            const result = await host.handle(String(d.method ?? ""), d);
+            iframe.contentWindow?.postMessage(
+              { type: "rn-riddle-response", id: d.id, result },
+              "*"
+            );
+          } catch (e) {
+            iframe.contentWindow?.postMessage(
+              { type: "rn-riddle-response", id: d.id, error: String(e) },
+              "*"
+            );
+          }
+        })();
+      } else if (d.type === "rn-riddle-view") {
+        if (cancelled) return;
+        renderRiddleViewInto(resultBox, d);
+        onAfter?.();
+      }
+    };
+    window.addEventListener("message", handler);
+    detachHost = () => window.removeEventListener("message", handler);
+  };
+
+  render();
+  const unsub = subscribeVaultContentChanges(() => {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      if (cancelled) return;
+      render();
+      onAfter?.();
+    }, 600);
+  });
+
+  return () => {
+    cancelled = true;
+    detachHost?.();
+    detachHost = null;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    unsub();
+  };
 }

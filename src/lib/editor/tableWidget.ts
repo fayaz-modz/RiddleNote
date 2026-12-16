@@ -11,6 +11,8 @@ import {
 } from "$lib/markdown/htmlUtils";
 import { openImageLightbox } from "./imageLightbox.svelte";
 import { readClipboardText, writeClipboardText } from "$lib/utils/clipboard";
+import { mountRiddleExec } from "$lib/markdown/riddle";
+import type { VaultEntry } from "$lib/types";
 import {
   setPendingTableContextMenu,
   setTableEdit,
@@ -267,6 +269,10 @@ function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+function escapeAttr(text: string): string {
+  return escapeHtml(text).replace(/"/g, "&quot;");
+}
+
 function renderPlainInlineTokens(text: string): string {
   let out = "";
   let last = 0;
@@ -300,7 +306,14 @@ function renderPlainInlineTokens(text: string): string {
         out += escapeHtml(raw);
       }
     } else if (raw.startsWith("`")) {
-      out += `<code data-rn-raw="${escapeHtml(raw)}">${escapeHtml(match[6] ?? "")}</code>`;
+      const code = match[6] ?? "";
+      const execM = /^(sql|js):[ \t]+(\S.*)$/.exec(code);
+      if (execM) {
+        const kind = execM[1];
+        out += `<span class="cm-rn-table-exec" contenteditable="false" data-rn-raw="${escapeAttr(raw)}" data-rn-exec-kind="${kind}" data-rn-exec-code="${escapeAttr(execM[2].trim())}"><span class="rn-exec-inline rn-exec-inline-${kind}">…</span></span>`;
+      } else {
+        out += `<code data-rn-raw="${escapeHtml(raw)}">${escapeHtml(code)}</code>`;
+      }
     } else if (raw.startsWith("%%")) {
       out += `<span class="cm-rn-comment" data-rn-raw="${escapeHtml(raw)}">${escapeHtml(raw)}</span>`;
     } else if (raw.startsWith("==")) {
@@ -635,7 +648,9 @@ export class TableWidget extends WidgetType {
     readonly relPath = "",
     readonly quotePrefix = "",
     readonly inCallout = false,
-    readonly calloutKind = ""
+    readonly calloutKind = "",
+    readonly allowInlineJs = false,
+    readonly getVaultEntries?: () => VaultEntry[]
   ) {
     super();
   }
@@ -650,7 +665,8 @@ export class TableWidget extends WidgetType {
       other.relPath === this.relPath &&
       other.quotePrefix === this.quotePrefix &&
       other.inCallout === this.inCallout &&
-      other.calloutKind === this.calloutKind
+      other.calloutKind === this.calloutKind &&
+      other.allowInlineJs === this.allowInlineJs
     );
   }
 
@@ -1920,9 +1936,34 @@ export class TableWidget extends WidgetType {
       model.rows[row]?.[col] ?? "";
 
     const vaultPath = this.vaultPath;
+    const allowInlineJs = this.allowInlineJs;
+    const getVaultEntries = this.getVaultEntries;
     const renderCell = (cell: HTMLElement, row: number, col: number) => {
+      for (const old of cell.querySelectorAll<HTMLElement>("[data-rn-exec-kind]")) {
+        (old as HTMLElement & { __rnExecCleanup?: () => void }).__rnExecCleanup?.();
+        (old as HTMLElement & { __rnExecCleanup?: () => void }).__rnExecCleanup = undefined;
+      }
       const text = cellValue(row, col);
       cell.innerHTML = text.trim() ? renderInlineContent(text) : "";
+      for (const execEl of cell.querySelectorAll<HTMLElement>("[data-rn-exec-kind]")) {
+        const kind = execEl.dataset.rnExecKind === "js" ? "js" : "sql";
+        const code = execEl.dataset.rnExecCode ?? "";
+        const target =
+          (execEl.firstElementChild as HTMLElement | null) ?? execEl;
+        const cleanup = mountRiddleExec(
+          target,
+          kind,
+          code,
+          {
+            vaultPath,
+            relPath: this.relPath,
+            allowJs: allowInlineJs,
+            vaultEntries: getVaultEntries?.() ?? [],
+          },
+          () => view.requestMeasure()
+        );
+        (execEl as HTMLElement & { __rnExecCleanup?: () => void }).__rnExecCleanup = cleanup;
+      }
       if (!vaultPath) return;
       resolveDomVaultAssets(cell, vaultPath, this.relPath);
       for (const el of cell.querySelectorAll<HTMLElement>("[data-rn-embed-src]")) {
@@ -3163,6 +3204,9 @@ export class TableWidget extends WidgetType {
         );
       },
       destroy() {
+        for (const el of wrap.querySelectorAll<HTMLElement>("[data-rn-exec-kind]")) {
+          (el as HTMLElement & { __rnExecCleanup?: () => void }).__rnExecCleanup?.();
+        }
         document.removeEventListener("selectionchange", onSelectionChange);
         activeDragCleanup?.();
         cellDragCleanup?.();

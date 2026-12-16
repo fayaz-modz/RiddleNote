@@ -37,7 +37,7 @@
     shareRelativePath,
     shouldStoreImageAsBase64,
   } from "$lib/collab/collab.svelte";
-  import { Compartment, EditorState, StateEffect } from "@codemirror/state";
+  import { Compartment, EditorState, Prec, StateEffect } from "@codemirror/state";
   import { EditorView, keymap } from "@codemirror/view";
   import { createRiddlenoteAutocomplete } from "$lib/editor/autocomplete";
   import { createMarkdownFoldingExtension } from "$lib/editor/folding";
@@ -124,6 +124,7 @@
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
   import CollabAvatarStack from "./CollabAvatarStack.svelte";
   import ImageLightbox from "./ImageLightbox.svelte";
+  import DatabasePickerDialog from "./DatabasePickerDialog.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
   import PropertiesPanel from "./PropertiesPanel.svelte";
   import type { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
@@ -293,15 +294,103 @@
     titleInputEl?.blur();
   }
 
+  // The CodeMirror document always mirrors the full markdown file (including
+  // frontmatter) so CRDT/file sync and the editor share one source of truth;
+  // the live preview hides the frontmatter block, while PropertiesPanel renders it.
   let parsedFm = $derived(
     isMarkdown ? extractFrontmatter(content) : { entries: [], body: content }
   );
   let noteCssClasses = $derived(extractNoteCssClasses(parsedFm.entries));
-  let frontmatterPrefix = $derived.by(() => {
-    if (!isMarkdown) return "";
-    const m = content.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/);
-    return m ? m[0] : "";
-  });
+
+  function normalizeEditorMarkdown(value: string): string {
+    return value.replace(/\r\n/g, "\n");
+  }
+
+  function getBodyStartPos(doc: EditorView["state"]["doc"]): number {
+    if (!isMarkdown) return 0;
+    const text = doc.toString();
+    const fm = text.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    if (!fm) return 0;
+    return Math.max(0, Math.min(fm[0].length, doc.length));
+  }
+
+  function focusFieldAtEnd(el: HTMLElement) {
+    el.focus();
+    if (
+      el instanceof HTMLTextAreaElement ||
+      (el instanceof HTMLInputElement &&
+        !["checkbox", "radio", "button", "date", "datetime-local"].includes(el.type))
+    ) {
+      try {
+        el.setSelectionRange(el.value.length, el.value.length);
+      } catch {
+        // Some input types do not support selection ranges.
+      }
+    }
+  }
+
+  function focusLastPropertyField(): boolean {
+    const panel = scrollShellEl?.querySelector<HTMLElement>(".rn-properties-panel");
+    if (!panel) return false;
+    const rows = panel.querySelectorAll<HTMLElement>(".rn-prop-row");
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (row.classList.contains("is-adding")) {
+        const input = row.querySelector<HTMLInputElement>(".rn-prop-key-input");
+        if (input) {
+          focusFieldAtEnd(input);
+          return true;
+        }
+        continue;
+      }
+      const valueField = row.querySelector<HTMLElement>(
+        ".rn-prop-val-cell textarea, .rn-prop-val-cell input, .rn-prop-val-cell [contenteditable='true']"
+      ) as HTMLInputElement | HTMLTextAreaElement | HTMLElement | null;
+      const target =
+        valueField && !(valueField as HTMLInputElement).disabled
+          ? valueField
+          : row.querySelector<HTMLElement>(
+              ".rn-prop-key-textarea, .rn-prop-key-button"
+            );
+      if (target) {
+        focusFieldAtEnd(target);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function focusEditorBodyStart() {
+    if (!cmView || isPreview) return;
+    const pos = getBodyStartPos(cmView.state.doc);
+    cmView.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+    cmView.focus();
+  }
+
+  function handleTopOfNoteKey(view: EditorView, key: "ArrowUp" | "ArrowLeft" | "Backspace" | "Mod-Home"): boolean {
+    if (rawCode || view.state.readOnly) return false;
+    const doc = view.state.doc;
+    const text = doc.toString();
+    const hasFrontmatter = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(text);
+    if (key === "Mod-Home") {
+      if (!hasFrontmatter) return false;
+      const pos = getBodyStartPos(doc);
+      view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+      return true;
+    }
+    const sel = view.state.selection.main;
+    if (!sel.empty) return false;
+    const bodyStart = getBodyStartPos(doc);
+    if (sel.head !== bodyStart) return false;
+    if (key === "ArrowUp") {
+      if (focusLastPropertyField()) return true;
+      // Keep the caret out of hidden frontmatter when there is no property to focus.
+      return hasFrontmatter;
+    }
+    if (key === "ArrowLeft") return hasFrontmatter;
+    if (key === "Backspace") return hasFrontmatter;
+    return false;
+  }
 
   const mobileQuery = new MediaQuery("max-width: 768px");
   const isMobile = $derived(mobileQuery.current);
@@ -762,6 +851,8 @@
 
   let mobileCtxMode = $state<"pill" | "sheet">("pill");
   let mobileSheetSub = $state<SubmenuKind | null>(null);
+  let dbPickerOpen = $state(false);
+  let dbPickerInsertPos: number | null = null;
 
   const SUBMENU_TITLES: Record<SubmenuKind, string> = {
     format: "Format",
@@ -1060,7 +1151,7 @@
     mountedKey = key;
     lastLocalContent = null;
     appliedExternalVersion = untrack(() => externalVersion);
-    const initialDoc = untrack(() => parsedFm.body);
+    const initialDoc = untrack(() => normalizeEditorMarkdown(content));
     const initialPreview = untrack(() => isPreview);
 
     const state = EditorState.create({
@@ -1101,6 +1192,59 @@
           getVaultPath: () => vaultPath,
         }),
         createMarkdownFoldingExtension(),
+        Prec.highest(
+          keymap.of([
+            {
+              key: "ArrowUp",
+              run: (view) => handleTopOfNoteKey(view, "ArrowUp"),
+            },
+            {
+              key: "ArrowLeft",
+              run: (view) => handleTopOfNoteKey(view, "ArrowLeft"),
+            },
+            {
+              key: "Backspace",
+              run: (view) => handleTopOfNoteKey(view, "Backspace"),
+            },
+            {
+              key: "Mod-Home",
+              run: (view) => handleTopOfNoteKey(view, "Mod-Home"),
+            },
+            {
+              key: "Shift-ArrowUp",
+              run: (view) => {
+                if (rawCode) return false;
+                const sel = view.state.selection.main;
+                return (
+                  sel.head === getBodyStartPos(view.state.doc) &&
+                  /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(view.state.doc.toString())
+                );
+              },
+            },
+            {
+              key: "Shift-ArrowLeft",
+              run: (view) => {
+                if (rawCode) return false;
+                const sel = view.state.selection.main;
+                return (
+                  sel.head === getBodyStartPos(view.state.doc) &&
+                  /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(view.state.doc.toString())
+                );
+              },
+            },
+            {
+              key: "Mod-a",
+              run: (view) => {
+                const bodyStart = getBodyStartPos(view.state.doc);
+                if (bodyStart === 0) return false;
+                view.dispatch({
+                  selection: { anchor: bodyStart, head: view.state.doc.length },
+                });
+                return true;
+              },
+            },
+          ])
+        ),
         keymap.of([
           {
             key: "Mod-s",
@@ -1170,16 +1314,15 @@
             clearPendingTimers();
             pendingChangeValue = null;
             onPendingEdit?.(false);
-            emitChange(`${fmEffect.next}${update.state.doc.toString()}`);
+            emitChange(update.state.doc.toString());
           } else if (update.docChanged) {
-            const nextBody = update.state.doc.toString();
-            const prefix = untrack(() => frontmatterPrefix);
+            const nextDoc = update.state.doc.toString();
             if (suppressPropSyncEmit) {
               // External or prop sync updates CodeMirror without dirtying the tab.
             } else if (suppressTrailingEmit) {
               suppressTrailingEmit = false;
             } else {
-              scheduleOnChange(prefix ? `${prefix}${nextBody}` : nextBody);
+              scheduleOnChange(nextDoc);
             }
           }
           if (update.docChanged && isMarkdown && !update.state.readOnly) {
@@ -1318,7 +1461,7 @@
         Y.applyUpdate(ydoc, base64ToBytes(init.updateB64), "remote");
 
         const currentDoc = view.state.doc.toString();
-        let yStr = ytext.toString();
+        let yRaw = ytext.toString();
         if (currentDoc !== beforeDoc) {
           // User typed while collabOpenDoc was waiting: merge local delta onto Y.Text instead of discarding keystrokes.
           const diff = computeMinimalDiff(beforeDoc, currentDoc);
@@ -1326,8 +1469,9 @@
             if (diff.to > diff.from) ytext.delete(diff.from, diff.to - diff.from);
             if (diff.insert.length > 0) ytext.insert(diff.from, diff.insert);
           }, "local-init");
-          yStr = ytext.toString();
+          yRaw = ytext.toString();
         }
+        const yStr = yRaw;
         if (currentDoc !== yStr) {
           const sel = view.state.selection.main;
           const maxPos = yStr.length;
@@ -1434,7 +1578,7 @@
   });
 
   $effect(() => {
-    const body = parsedFm.body;
+    const fullContent = content;
     const extVer = externalVersion;
     if (!isMarkdown) {
       const el = rawTextareaEl;
@@ -1498,9 +1642,9 @@
       }
       appliedExternalVersion = extVer;
     }
-    const normalizedBody = body.replace(/\r\n/g, "\n");
+    const normalizedDoc = normalizeEditorMarkdown(fullContent);
     const currentDoc = cmView.state.doc.toString();
-    if (currentDoc === normalizedBody) {
+    if (currentDoc === normalizedDoc) {
       lastLocalContent = content;
       return;
     }
@@ -1509,7 +1653,7 @@
         suppressPropSyncEmit = true;
         lastLocalContent = content;
         try {
-          applyExternalBodyToYDoc(normalizedBody);
+          applyExternalBodyToYDoc(normalizedDoc);
         } finally {
           suppressPropSyncEmit = false;
           suppressTrailingEmit = false;
@@ -1517,7 +1661,7 @@
       }
       return;
     }
-    const diff = computeMinimalDiff(currentDoc, normalizedBody);
+    const diff = computeMinimalDiff(currentDoc, normalizedDoc);
     suppressPropSyncEmit = true;
     lastLocalContent = content;
     try {
@@ -1564,14 +1708,15 @@
     const req = headingTarget;
     if (!req || !cmView || !isMarkdown || req.relPath !== relPath) return;
     const query = req.heading.trim().toLowerCase();
+    const doc = cmView.state.doc;
+    const bodyStart = getBodyStartPos(doc);
     if (!query) {
       // Empty heading = history navigation back to the plain note entry
-      // from a section of the same note: return to the top.
-      cmView.dispatch({ selection: { anchor: 0 }, scrollIntoView: true });
+      // from a section of the same note: return to the top of the note body.
+      cmView.dispatch({ selection: { anchor: bodyStart }, scrollIntoView: true });
       return;
     }
-    const doc = cmView.state.doc;
-    for (let i = 1; i <= doc.lines; i++) {
+    for (let i = doc.lineAt(bodyStart).number; i <= doc.lines; i++) {
       const line = doc.line(i);
       const m = line.text.match(/^#{1,6}\s+(.+?)\s*#*$/);
       if (m && m[1].trim().toLowerCase() === query) {
@@ -1592,29 +1737,60 @@
     }
   });
 
-  function rebuildFrontmatter(entries: Array<{ key: string; value: string }>) {
-    const prevPrefix = frontmatterPrefix;
-    const nextPrefix =
+  function buildFrontmatterDoc(
+    docText: string,
+    entries: Array<{ key: string; value: string }>
+  ): { text: string; prevHeader: string; nextHeader: string } {
+    const nextHeader =
       entries.length === 0
         ? ""
         : `---\n${entries
             .map((e) => (e.value ? `${e.key}: ${e.value}` : `${e.key}:`))
-            .join("\n")}\n---\n\n`;
-    if (prevPrefix === nextPrefix) return;
+            .join("\n")}\n---`;
+    const prevMatch = docText.match(/^---\r?\n[\s\S]*?\r?\n---/);
+    if (prevMatch) {
+      const prevHeader = prevMatch[0];
+      const rest = docText.slice(prevMatch[0].length);
+      if (!nextHeader) {
+        // Removing the last property also drops the blank line(s) that
+        // separated the YAML block from the note body.
+        return {
+          text: rest.replace(/^(?:\r?\n)+/, ""),
+          prevHeader,
+          nextHeader,
+        };
+      }
+      // Preserve the exact newline spacing between the closing delimiter and
+      // the note body (users may leave multiple empty lines there).
+      return { text: `${nextHeader}${rest}`, prevHeader, nextHeader };
+    }
+    if (!nextHeader) return { text: docText, prevHeader: "", nextHeader: "" };
+    return {
+      text: `${nextHeader}\n\n${docText}`,
+      prevHeader: "",
+      nextHeader,
+    };
+  }
 
+  function rebuildFrontmatter(entries: Array<{ key: string; value: string }>) {
     if (!cmView) {
-      const body = parsedFm.body;
-      onChange(nextPrefix ? `${nextPrefix}${body.replace(/^\n+/, "")}` : body);
+      const current = normalizeEditorMarkdown(content);
+      const built = buildFrontmatterDoc(current, entries);
+      if (built.text !== current) onChange(built.text);
       return;
     }
 
-    const body = cmView.state.doc.toString();
-    const leadingMatch = nextPrefix ? body.match(/^\n+/) : null;
+    const docText = cmView.state.doc.toString();
+    const built = buildFrontmatterDoc(docText, entries);
+    if (built.text === docText) return;
+
+    const diff = computeMinimalDiff(docText, built.text);
     cmView.dispatch({
-      ...(leadingMatch
-        ? { changes: { from: 0, to: leadingMatch[0].length, insert: "" } }
-        : {}),
-      effects: setFrontmatterEffect.of({ prev: prevPrefix, next: nextPrefix }),
+      changes: diff,
+      effects: setFrontmatterEffect.of({
+        prev: built.prevHeader,
+        next: built.nextHeader,
+      }),
     });
   }
 
@@ -1711,6 +1887,25 @@
     const afterPrefix = quoteMatch ? line.text.slice(quoteMatch[1].length) : line.text;
     const prefix = afterPrefix.trim() === "" ? "" : "\n";
     insertSnippet(`${prefix}| Column | Column |\n| --- | --- |\n| Cell | Cell |\n`);
+  }
+
+  function openDatabasePicker() {
+    dbPickerInsertPos = cmView?.state.selection.main.from ?? null;
+    ctxMenu = null;
+    flyout = null;
+    mobileSheetSub = null;
+    dbPickerOpen = true;
+  }
+
+  function insertDatabaseEmbed(dbRelPath: string, tableName: string) {
+    if (!cmView || isPreview) return;
+    const pos = dbPickerInsertPos ?? cmView.state.selection.main.from;
+    dbPickerInsertPos = null;
+    const at = Math.max(0, Math.min(pos, cmView.state.doc.length));
+    cmView.dispatch({ selection: { anchor: at } });
+    const line = cmView.state.doc.lineAt(at);
+    const prefix = line.text.trim() === "" ? "" : "\n";
+    insertSnippet(`${prefix}![[${dbRelPath}#${tableName}]]\n`);
   }
 
   function insertFootnote() {
@@ -1892,7 +2087,7 @@
     const { from, to } = cmView.state.selection.main;
     if (action === "selectAll") {
       cmView.dispatch({
-        selection: { anchor: 0, head: cmView.state.doc.length },
+        selection: { anchor: getBodyStartPos(cmView.state.doc), head: cmView.state.doc.length },
       });
     } else if (action === "copy") {
       const text = cmView.state.doc.sliceString(from, to);
@@ -2030,6 +2225,7 @@
             isMobile={mobileQuery.current}
             {vaultIndex}
             onUpdateEntries={rebuildFrontmatter}
+            onExitToEditor={focusEditorBodyStart}
           />
         {/if}
       </header>
@@ -2506,6 +2702,14 @@
       >
         <Table size={15} />
         <span>Table</span>
+      </button>
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={openDatabasePicker}
+      >
+        <Table size={15} />
+        <span>Database table</span>
       </button>
       <button
         type="button"
@@ -3119,5 +3323,12 @@
     {/if}
   {/if}
 {/if}
+
+<DatabasePickerDialog
+  bind:open={dbPickerOpen}
+  {vaultPath}
+  {vaultEntries}
+  onPick={insertDatabaseEmbed}
+/>
 
 <ImageLightbox />

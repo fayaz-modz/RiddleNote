@@ -1428,8 +1428,14 @@ class EmbedWidget extends WidgetType {
 
     wrap.addEventListener("mousedown", (e) => {
       if (view.state.readOnly) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("iframe, video, audio, a, button")) return;
+      if (
+        closestFromEventTarget(
+          e.target,
+          "iframe, video, audio, a, button, input, select, textarea, [contenteditable='true'], .rn-db-wrap, .rn-db-wrap *"
+        )
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
@@ -1460,14 +1466,30 @@ class EmbedWidget extends WidgetType {
   }
 
   ignoreEvent(event: Event) {
-    const target = event.target as HTMLElement | null;
-    return !!target?.closest("iframe, video, audio, a, button");
+    return Boolean(
+      closestFromEventTarget(
+        event.target,
+        "iframe, video, audio, a, button, input, select, textarea, [contenteditable='true'], .rn-db-wrap, .rn-db-wrap *"
+      )
+    );
   }
 }
 
+function closestFromEventTarget(target: EventTarget | null, selector: string): Element | null {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  return el?.closest(selector) ?? null;
+}
+
 function isInteractiveHtmlTarget(target: HTMLElement | null): boolean {
-  return !!target?.closest(
-    "button, a, input, select, textarea, summary, details, label, iframe, video, audio, [role='button']"
+  return Boolean(
+    target?.closest(
+      "button, a, input, select, textarea, summary, details, label, iframe, video, audio, [role='button']"
+    )
   );
 }
 
@@ -1745,10 +1767,26 @@ function buildDecorations(
   const fnLineSet = new Set<number>();
   const fenceLineSet = new Set<number>();
 
+  // Leading YAML frontmatter is rendered by the Properties panel outside the
+  // editor's editable body. Keep it in the CodeMirror document (so CRDT/file
+  // sync stay aligned) but collapse it to a zero-height block here and skip it
+  // in every markdown scan below.
+  let frontmatterEndLine = 0;
+  {
+    const fullText = getDocLines().join("\n");
+    const fm = fullText.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    if (fm) {
+      // Only the YAML block itself is hidden. Any blank lines between the
+      // closing delimiter and the note body stay visible/editable.
+      frontmatterEndLine = doc.lineAt(fm[0].length - 1).number;
+    }
+  }
+
   {
     let fenceChar = "";
     let fenceLen = 0;
     for (let i = 1; i <= doc.lines; i++) {
+      if (i <= frontmatterEndLine) continue;
       const l = doc.line(i);
       const fenceM = l.text.match(/^\s*(`{3,}|~{3,})(.*)$/);
       if (fenceM) {
@@ -1815,6 +1853,7 @@ function buildDecorations(
     const scanRe =
       /(`[^`\n]*`)|\[\^([a-zA-Z0-9_-]+)\](?!:)|\^\[((?:[^\[\]\n`]|`[^`\n]*`|\[[^\]\n]*\])+)\]/g;
     for (let i = 1; i <= doc.lines; i++) {
+      if (i <= frontmatterEndLine) continue;
       if (fenceLineSet.has(i) || fnLineSet.has(i)) continue;
       const l = doc.line(i);
       scanRe.lastIndex = 0;
@@ -1896,6 +1935,19 @@ function buildDecorations(
 
   let lineNo = 1;
   while (lineNo <= doc.lines) {
+    if (frontmatterEndLine > 0 && lineNo === 1) {
+      const lastFmLine = doc.line(frontmatterEndLine);
+      items.push({
+        from: 0,
+        to: lastFmLine.to,
+        deco: Decoration.replace({
+          widget: new HiddenBlockWidget(),
+          block: true,
+        }),
+      });
+      lineNo = frontmatterEndLine + 1;
+      continue;
+    }
     const strippedEndLine = strippedByStartLine.get(lineNo);
     if (strippedEndLine !== undefined) {
       pushCollapsedBlock(
@@ -2368,7 +2420,9 @@ function buildDecorations(
             relPath,
             quotePrefix,
             inCallout,
-            inCallout ? activeCalloutKind : ""
+            inCallout ? activeCalloutKind : "",
+            allowJs,
+            callbacks.getVaultEntries
           ),
           "table"
         );
@@ -2689,6 +2743,28 @@ function buildDecorations(
         continue;
       }
       protectedRanges.push({ from: start, to: end });
+      const execInline = /^(sql|js):[ \t]+(\S.*)$/.exec(cm[1]);
+      if (execInline) {
+        if (!cursorOverlaps(start, end)) {
+          const entriesNow = callbacks.getVaultEntries?.() ?? [];
+          items.push({
+            from: start, to: end,
+            deco: Decoration.replace({
+              widget: new ExecInlineWidget(
+                execInline[1] as "sql" | "js", execInline[2].trim(), start, vaultPath, relPath, allowJs,
+                entriesNow.map((e) => e.relPath).join("|"), entriesNow
+              ),
+            }),
+          });
+        } else {
+          items.push({
+            from: start + 1,
+            to: end - 1,
+            deco: Decoration.mark({ class: "cm-rn-code" }),
+          });
+        }
+        continue;
+      }
       items.push({
         from: start + 1,
         to: end - 1,
@@ -2736,35 +2812,6 @@ function buildDecorations(
             side: 1,
           }),
         });
-      }
-    }
-
-    // Inline executable sql:/js: at line start (whole line is the expression)
-    {
-      const execInline = line.text.match(/^(sql|js):[ \t]+(\S.*)$/);
-      if (execInline && !fenceLineSet.has(lineNo)) {
-        const start = line.from;
-        const end = line.to;
-        if (!overlapsProtected(start, end)) {
-          protectedRanges.push({ from: start, to: end });
-          if (!cursorOverlaps(start, end)) {
-            const entriesNow = callbacks.getVaultEntries?.() ?? [];
-            items.push({
-              from: start, to: end,
-              deco: Decoration.replace({
-                widget: new ExecInlineWidget(
-                  execInline[1] as "sql" | "js", execInline[2].trim(), start, vaultPath, relPath, allowJs,
-                  entriesNow.map((e) => e.relPath).join("|"), entriesNow
-                ),
-              }),
-            });
-          } else {
-            items.push({
-              from: start, to: line.from + execInline[1].length + 1,
-              deco: Decoration.mark({ class: "cm-rn-syntax" }),
-            });
-          }
-        }
       }
     }
 

@@ -42,6 +42,7 @@
     isMobile: boolean;
     vaultIndex?: VaultIndex;
     onUpdateEntries: (next: Array<{ key: string; value: string }>) => void;
+    onExitToEditor?: () => void;
   }
 
   let {
@@ -51,9 +52,208 @@
     isMobile,
     vaultIndex,
     onUpdateEntries,
+    onExitToEditor,
   }: Props = $props();
 
+  let panelEl = $state<HTMLElement | null>(null);
   let propsCollapsed = $state(false);
+
+  function rowControls(row: HTMLElement): {
+    key: HTMLElement | null;
+    value: HTMLElement | null;
+  } {
+    if (row.classList.contains("is-adding")) {
+      return {
+        key: row.querySelector<HTMLElement>(".rn-prop-key-input"),
+        value: null,
+      };
+    }
+    return {
+      key: row.querySelector<HTMLElement>(
+        ".rn-prop-key-textarea, .rn-prop-key-button"
+      ),
+      value: row.querySelector<HTMLElement>(
+        ".rn-prop-val-cell textarea, .rn-prop-val-cell input"
+      ),
+    };
+  }
+
+  function isTextEntry(el: HTMLElement | null): el is HTMLInputElement | HTMLTextAreaElement {
+    if (el instanceof HTMLTextAreaElement) return true;
+    if (!(el instanceof HTMLInputElement)) return false;
+    return !["checkbox", "radio", "button", "date", "datetime-local", "file"].includes(
+      el.type
+    );
+  }
+
+  function hasSelection(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+    try {
+      return el.selectionStart !== el.selectionEnd;
+    } catch {
+      return false;
+    }
+  }
+
+  function atStartOfText(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+    try {
+      return el.selectionStart === 0 && el.selectionEnd === 0;
+    } catch {
+      return true;
+    }
+  }
+
+  function atEndOfText(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+    try {
+      return el.selectionStart === el.value.length && el.selectionEnd === el.value.length;
+    } catch {
+      return true;
+    }
+  }
+
+  function caretOnFirstLine(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+    if (el instanceof HTMLInputElement) return true;
+    try {
+      const before = el.value.slice(0, el.selectionStart ?? 0);
+      return !before.includes("\n");
+    } catch {
+      return true;
+    }
+  }
+
+  function caretOnLastLine(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+    if (el instanceof HTMLInputElement) return true;
+    try {
+      const after = el.value.slice(el.selectionEnd ?? el.value.length);
+      return !after.includes("\n");
+    } catch {
+      return true;
+    }
+  }
+
+  function focusControl(el: HTMLElement | null, caret: "start" | "end" = "end") {
+    if (!el) return false;
+    el.focus();
+    if (isTextEntry(el)) {
+      const pos = caret === "start" ? 0 : el.value.length;
+      try {
+        el.setSelectionRange(pos, pos);
+      } catch {
+        // Ignore inputs without text selection support.
+      }
+    }
+    return true;
+  }
+
+  function handlePanelKeydown(event: KeyboardEvent) {
+    if (
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      !panelEl
+    ) {
+      return;
+    }
+    const key = event.key;
+    if (
+      key !== "ArrowUp" &&
+      key !== "ArrowDown" &&
+      key !== "ArrowLeft" &&
+      key !== "ArrowRight"
+    ) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (!target || !panelEl.contains(target)) return;
+    if (target.closest(".rn-prop-suggest-menu")) return;
+
+    const row = target.closest<HTMLElement>(".rn-prop-row");
+    if (!row) return;
+    if (row.classList.contains("is-adding")) {
+      if (
+        key === "ArrowDown" &&
+        !(target instanceof HTMLInputElement && hasSelection(target))
+      ) {
+        event.preventDefault();
+        onExitToEditor?.();
+      }
+      return;
+    }
+
+    const rows = Array.from(
+      panelEl.querySelectorAll<HTMLElement>(".rn-prop-row:not(.is-adding)")
+    );
+    const rowIndex = rows.indexOf(row);
+    if (rowIndex < 0) return;
+    const controls = rowControls(row);
+    const isValueCell = Boolean(target.closest(".rn-prop-val-cell"));
+    const isKeyControl =
+      target === controls.key || Boolean(controls.key?.contains(target));
+    const isValueControl =
+      target === controls.value || Boolean(controls.value?.contains(target));
+    const column: "key" | "value" = isValueCell || isValueControl ? "value" : "key";
+
+    if (key === "ArrowUp" || key === "ArrowDown") {
+      const active = isKeyControl || isValueControl ? target : null;
+      if (active && isTextEntry(active)) {
+        if (hasSelection(active)) return;
+        if (key === "ArrowUp" && !caretOnFirstLine(active)) return;
+        if (key === "ArrowDown" && !caretOnLastLine(active)) return;
+      }
+      if (key === "ArrowUp") {
+        if (rowIndex === 0) return;
+        const out = rowControls(rows[rowIndex - 1]);
+        const dest = column === "value" ? out.value ?? out.key : out.key ?? out.value;
+        if (dest) {
+          event.preventDefault();
+          focusControl(dest, "end");
+        }
+        return;
+      }
+      // ArrowDown: next row in the same column, or back into the note body.
+      const nextRow = rows[rowIndex + 1];
+      if (!nextRow) {
+        event.preventDefault();
+        onExitToEditor?.();
+        return;
+      }
+      const out = rowControls(nextRow);
+      const dest = column === "value" ? out.value ?? out.key : out.key ?? out.value;
+      if (dest) {
+        event.preventDefault();
+        focusControl(dest, "end");
+      }
+      return;
+    }
+
+    // Left/Right move between a property key and its value, while leaving
+    // normal caret movement inside text fields untouched.
+    const active = isKeyControl || isValueControl ? target : null;
+    if (active && isTextEntry(active)) {
+      if (hasSelection(active)) return;
+      if (key === "ArrowLeft" && !atStartOfText(active)) return;
+      if (key === "ArrowRight" && !atEndOfText(active)) return;
+    } else if (key === "ArrowLeft" || key === "ArrowRight") {
+      // Non-text controls (checkbox, date, buttons) don't have caret boundaries;
+      // still leave native date/checkbox interactions alone.
+      if (target instanceof HTMLInputElement && target.type !== "number") return;
+    }
+
+    if (key === "ArrowLeft" && column === "value") {
+      if (controls.key) {
+        event.preventDefault();
+        focusControl(controls.key, "end");
+      }
+      return;
+    }
+    if (key === "ArrowRight" && column === "key") {
+      if (controls.value) {
+        event.preventDefault();
+        focusControl(controls.value, "start");
+      }
+    }
+  }
   let typeOverrides = $state<Record<string, PropertyType>>({});
   $effect(() => {
     typeOverrides = loadVaultPropertyTypes(vaultPath);
@@ -438,7 +638,13 @@
   {/if}
 {/snippet}
 
-<div class="rn-properties-panel" data-rn-properties="true">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="rn-properties-panel"
+  data-rn-properties="true"
+  bind:this={panelEl}
+  onkeydown={handlePanelKeydown}
+>
   <button
     type="button"
     class="rn-properties-heading"

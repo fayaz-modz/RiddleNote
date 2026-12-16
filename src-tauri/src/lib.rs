@@ -74,6 +74,7 @@ pub fn run() {
             database::db_drop_table,
             database::db_rename_column,
             database::db_drop_column,
+            database::db_set_column_indexed,
             database::db_insert_row,
             database::db_update_cells,
             database::db_delete_row,

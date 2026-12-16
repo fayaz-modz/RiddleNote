@@ -800,7 +800,7 @@
     {/if}
   </div>
 
-  {#if activeTab?.kind === "note" && activeDocument}
+  {#if activeTab?.kind === "note"}
     <div class="rn-editor-toolbar rn-editor-nav">
       <button
         type="button"
@@ -822,21 +822,23 @@
       >
         <ArrowRight size="1em" />
       </button>
-      <span class="rn-note-path">{activeDocument.relPath}</span>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        aria-label={ctx.viewMode === "edit" ? "Preview" : "Edit"}
-        title={ctx.viewMode === "edit" ? "Preview" : "Edit"}
-        onclick={() =>
-          ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
-      >
-        {#if ctx.viewMode === "edit"}
-          <Eye size="1em" />
-        {:else}
-          <PencilSimple size="1em" />
-        {/if}
-      </button>
+      <span class="rn-note-path">{activeDocRelPath}</span>
+      {#if !activeDocRelPath.toLowerCase().endsWith(".rdb")}
+        <button
+          type="button"
+          class="rn-icon-btn"
+          aria-label={ctx.viewMode === "edit" ? "Preview" : "Edit"}
+          title={ctx.viewMode === "edit" ? "Preview" : "Edit"}
+          onclick={() =>
+            ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
+        >
+          {#if ctx.viewMode === "edit"}
+            <Eye size="1em" />
+          {:else}
+            <PencilSimple size="1em" />
+          {/if}
+        </button>
+      {/if}
       <div class="rn-editor-menu-wrap">
         <button
           type="button"
@@ -858,7 +860,7 @@
               class="rn-ctx-item"
               onclick={() => {
                 editorMenuOpen = false;
-                ctx.renameFile(activeDocument.relPath);
+                ctx.renameFile(activeDocRelPath);
               }}
             >
               <PencilSimple size={14} />
@@ -869,24 +871,26 @@
               class="rn-ctx-item rn-ctx-danger"
               onclick={() => {
                 editorMenuOpen = false;
-                ctx.deleteFile(activeDocument.relPath);
+                ctx.deleteFile(activeDocRelPath);
               }}
             >
               <Trash size={14} />
               <span>Delete file</span>
             </button>
-            <div class="rn-ctx-sep"></div>
-            <button
-              type="button"
-              class="rn-ctx-item"
-              onclick={() => {
-                editorMenuOpen = false;
-                rawCodeTabId = rawCode ? null : (activeTab?.id ?? null);
-              }}
-            >
-              <Code size={14} />
-              <span>{rawCode ? "Hide raw code" : "Show raw code"}</span>
-            </button>
+            {#if !activeDocRelPath.toLowerCase().endsWith(".rdb")}
+              <div class="rn-ctx-sep"></div>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  editorMenuOpen = false;
+                  rawCodeTabId = rawCode ? null : (activeTab?.id ?? null);
+                }}
+              >
+                <Code size={14} />
+                <span>{rawCode ? "Hide raw code" : "Show raw code"}</span>
+              </button>
+            {/if}
           </div>
         {/if}
       </div>
@@ -895,7 +899,7 @@
     <div class="rn-pane-body">
       {#if activeDocRelPath.toLowerCase().endsWith(".rdb")}
         <DatabaseGrid vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
-      {:else}
+      {:else if activeDocument}
       {#key activeDocRelPath}
         <NoteEditor
           vaultPath={ctx.vaultPath}
@@ -923,6 +927,8 @@
             ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
         />
       {/key}
+      {:else}
+        <div class="rn-pane-empty">Loading note…</div>
       {/if}
     </div>
   {:else if activeTab?.kind === "view" && activeTab.view}

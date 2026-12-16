@@ -9,6 +9,9 @@ export interface DbColumn {
   name: string;
   kind: string;
   ordinal: number;
+  targetTableId?: string | null;
+  targetColumnId?: string | null;
+  indexed?: boolean;
 }
 
 export interface DbTable {
@@ -73,8 +76,31 @@ export function dbAbsolutePath(vaultPath: string, relPath: string): string {
   return `${vaultPath.replace(/\/$/, "")}/${relPath.replace(/^\//, "")}`;
 }
 
+// Every DatabaseGrid instance (main tab + note embeds) subscribes here so a
+// write in one view refreshes all others showing the same .rdb.
+type DbChangeListener = (absPath: string) => void;
+const dbChangeListeners = new Set<DbChangeListener>();
+
+export function subscribeDbChanges(fn: DbChangeListener): () => void {
+  dbChangeListeners.add(fn);
+  return () => dbChangeListeners.delete(fn);
+}
+
+export function notifyDbChanged(absPath: string) {
+  const norm = absPath.replace(/\\/g, "/");
+  for (const fn of [...dbChangeListeners]) fn(norm);
+}
+
+export function notifyDbFileChanged(paths: string[]) {
+  for (const p of paths) {
+    if (p.toLowerCase().endsWith(".rdb")) notifyDbChanged(p);
+  }
+}
+
 export async function dbCreate(path: string): Promise<string> {
-  return invoke<string>("db_create", { path, nodeId: dbNodeId() });
+  const id = await invoke<string>("db_create", { path, nodeId: dbNodeId() });
+  notifyDbChanged(path);
+  return id;
 }
 
 export async function dbOpenSchema(path: string): Promise<DbSchema> {
@@ -101,7 +127,9 @@ export async function dbInsertRow(
   table: string,
   values: Record<string, unknown>
 ): Promise<string> {
-  return invoke<string>("db_insert_row", { path, nodeId: dbNodeId(), table, values });
+  const id = await invoke<string>("db_insert_row", { path, nodeId: dbNodeId(), table, values });
+  notifyDbChanged(path);
+  return id;
 }
 
 export async function dbUpdateCells(
@@ -117,27 +145,38 @@ export async function dbUpdateCells(
     rowId,
     values,
   });
+  notifyDbChanged(path);
 }
 
 export async function dbDeleteRow(path: string, table: string, rowId: string): Promise<void> {
   await invoke("db_delete_row", { path, nodeId: dbNodeId(), table, rowId });
+  notifyDbChanged(path);
+}
+
+export async function dbRestoreRow(path: string, table: string, rowId: string): Promise<void> {
+  await invoke("db_restore_row", { path, nodeId: dbNodeId(), table, rowId });
+  notifyDbChanged(path);
 }
 
 export async function dbAddColumn(
   path: string,
   table: string,
   name: string,
-  kind: string
+  kind: string,
+  targetTable?: string | null,
+  targetColumn?: string | null
 ): Promise<string> {
-  return invoke<string>("db_add_column", {
+  const id = await invoke<string>("db_add_column", {
     path,
     nodeId: dbNodeId(),
     table,
     name,
     kind,
-    targetTable: null,
-    targetColumn: null,
+    targetTable: targetTable ?? null,
+    targetColumn: targetColumn ?? null,
   });
+  notifyDbChanged(path);
+  return id;
 }
 
 export async function dbAddTable(
@@ -145,13 +184,64 @@ export async function dbAddTable(
   name: string,
   columns: Array<{ name: string; kind: string }>
 ): Promise<string> {
-  return invoke<string>("db_add_table", {
+  const id = await invoke<string>("db_add_table", {
     path,
     nodeId: dbNodeId(),
     name,
     columns,
     dedupMode: "none",
   });
+  notifyDbChanged(path);
+  return id;
+}
+
+export async function dbRenameTable(
+  path: string,
+  table: string,
+  newName: string
+): Promise<void> {
+  await invoke("db_rename_table", { path, nodeId: dbNodeId(), table, newName });
+  notifyDbChanged(path);
+}
+
+export async function dbDropTable(path: string, table: string): Promise<void> {
+  await invoke("db_drop_table", { path, nodeId: dbNodeId(), table });
+  notifyDbChanged(path);
+}
+
+export async function dbRenameColumn(
+  path: string,
+  table: string,
+  column: string,
+  newName: string
+): Promise<void> {
+  await invoke("db_rename_column", {
+    path,
+    nodeId: dbNodeId(),
+    table,
+    column,
+    newName,
+  });
+  notifyDbChanged(path);
+}
+
+export async function dbDropColumn(
+  path: string,
+  table: string,
+  column: string
+): Promise<void> {
+  await invoke("db_drop_column", { path, nodeId: dbNodeId(), table, column });
+  notifyDbChanged(path);
+}
+
+export async function dbSetColumnIndexed(
+  path: string,
+  table: string,
+  column: string,
+  indexed: boolean
+): Promise<void> {
+  await invoke("db_set_column_indexed", { path, nodeId: dbNodeId(), table, column, indexed });
+  notifyDbChanged(path);
 }
 
 export async function dbQuery(
@@ -167,7 +257,9 @@ export async function dbExec(
   sql: string,
   params: unknown[] = []
 ): Promise<DbExecResult> {
-  return invoke<DbExecResult>("db_exec", { path, nodeId: dbNodeId(), sql, params });
+  const res = await invoke<DbExecResult>("db_exec", { path, nodeId: dbNodeId(), sql, params });
+  notifyDbChanged(path);
+  return res;
 }
 
 export async function vaultQuery(
