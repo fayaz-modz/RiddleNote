@@ -96,6 +96,7 @@
     totalKnownPeers,
     upsertPresence,
   } from "$lib/collab/collab.svelte";
+  import { TabSaveState } from "$lib/workspace/tabSaveState";
   import ShareModal from "./ShareModal.svelte";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
   import { writeClipboardText } from "$lib/utils/clipboard";
@@ -278,7 +279,7 @@
     if (bps < 1024 * 1024) return `${Math.round(bps / 1024)} kB/s`;
     return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
   }
-  const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const tabSave = new TabSaveState();
   const indexTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const layout = new DockLayout();
@@ -1507,67 +1508,27 @@
     }, 250);
   }
 
-  const inFlightSaves = new Set<string>();
-  const queuedSaves = new Set<string>();
-  const lastLocalWrites = new Map<string, number>();
-  const pendingEdits = new Set<string>();
-  const editorFlushers = new Map<string, Set<() => void>>();
-
   function registerEditorFlush(relPath: string, flush: () => void): () => void {
-    let set = editorFlushers.get(relPath);
-    if (!set) {
-      set = new Set();
-      editorFlushers.set(relPath, set);
-    }
-    set.add(flush);
-    return () => {
-      const current = editorFlushers.get(relPath);
-      if (!current) return;
-      current.delete(flush);
-      if (current.size === 0) editorFlushers.delete(relPath);
-    };
-  }
-
-  function flushEditorsForPath(relPath: string) {
-    const set = editorFlushers.get(relPath);
-    if (!set) return;
-    for (const flush of [...set]) flush();
+    return tabSave.registerFlush(relPath, flush);
   }
 
   function setTabPendingEdit(relPath: string, pending: boolean) {
     if (pending) {
-      pendingEdits.add(relPath);
+      tabSave.markPending(relPath);
       statusMsg = "Saving…";
-      if (!saveTimers.has(relPath) && !inFlightSaves.has(relPath)) {
-        saveTimers.set(
-          relPath,
-          setTimeout(() => {
-            saveTimers.delete(relPath);
-            void persistTab(relPath);
-          }, 1000)
-        );
+      if (!tabSave.hasTimer(relPath) && !tabSave.isInFlight(relPath)) {
+        tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
       }
     } else {
-      pendingEdits.delete(relPath);
+      tabSave.clearPending(relPath);
     }
   }
 
   function isSelfOnlyFsChange(paths: string[]): boolean {
-    if (paths.length === 0 || !vaultPath) return false;
-    const prefix = `${vaultPath.replace(/\\/g, "/").replace(/\/+$/, "")}/`;
-    const now = Date.now();
     const existingFiles = new Set(
       entries.filter((e) => !e.isDir).map((e) => e.relPath)
     );
-    return paths.every((rawPath) => {
-      const norm = rawPath.replace(/\\/g, "/");
-      if (!norm.startsWith(prefix)) return false;
-      const rel = norm.slice(prefix.length);
-      if (!existingFiles.has(rel)) return false;
-      if (inFlightSaves.has(rel)) return true;
-      const at = lastLocalWrites.get(rel);
-      return Boolean(at && now - at < 1500);
-    });
+    return tabSave.isSelfOnlyFsChange(paths, vaultPath, existingFiles);
   }
 
   async function reloadCleanTabs() {
@@ -1581,8 +1542,8 @@
       const candidates = tabs.filter(
         (tab) =>
           !tab.dirty &&
-          !pendingEdits.has(tab.relPath) &&
-          !inFlightSaves.has(tab.relPath) &&
+          !tabSave.isPending(tab.relPath) &&
+          !tabSave.isInFlight(tab.relPath) &&
           !tab.relPath.toLowerCase().endsWith(".pdf")
       );
       for (const candidate of candidates) {
@@ -1600,8 +1561,8 @@
           if (
             !current ||
             current.dirty ||
-            pendingEdits.has(candidate.relPath) ||
-            inFlightSaves.has(candidate.relPath)
+            tabSave.isPending(candidate.relPath) ||
+            tabSave.isInFlight(candidate.relPath)
           ) {
             continue;
           }
@@ -1609,7 +1570,7 @@
             tabs = tabs.map((t) =>
               t.relPath === candidate.relPath &&
               !t.dirty &&
-              !pendingEdits.has(candidate.relPath)
+              !tabSave.isPending(candidate.relPath)
                 ? {
                     ...t,
                     content,
@@ -1688,7 +1649,7 @@
     if (assetFontRefreshTimer) clearTimeout(assetFontRefreshTimer);
     if (assetStyleRefreshTimer) clearTimeout(assetStyleRefreshTimer);
     if (collabRetryTimer) clearInterval(collabRetryTimer);
-    for (const timer of saveTimers.values()) clearTimeout(timer);
+    tabSave.clearAllTimers();
     for (const timer of indexTimers.values()) clearTimeout(timer);
   });
 
@@ -1764,49 +1725,38 @@
 
   async function persistTab(relPath: string) {
     if (relPath.toLowerCase().endsWith(".pdf")) return;
-    const timer = saveTimers.get(relPath);
-    if (timer) {
-      clearTimeout(timer);
-      saveTimers.delete(relPath);
-    }
-    flushEditorsForPath(relPath);
-    if (inFlightSaves.has(relPath)) {
-      queuedSaves.add(relPath);
+    tabSave.cancelTimer(relPath);
+    tabSave.flushEditors(relPath);
+    if (tabSave.isInFlight(relPath)) {
+      tabSave.queueWhileInFlight(relPath);
       return;
     }
     const target = tabs.find((tab) => tab.relPath === relPath);
     if (!target || !vaultPath || !target.dirty) return;
     const contentToSave = target.content;
-    inFlightSaves.add(relPath);
-    lastLocalWrites.set(relPath, Date.now());
+    tabSave.beginSave(relPath);
     try {
       await writeVaultFile(vaultPath, relPath, contentToSave);
-      lastLocalWrites.set(relPath, Date.now());
+      tabSave.recordWrite(relPath);
       tabs = tabs.map((tab) => {
         if (tab.relPath !== relPath) return tab;
-        const dirty = tab.content !== contentToSave || pendingEdits.has(relPath);
+        const dirty = tab.content !== contentToSave || tabSave.isPending(relPath);
         return { ...tab, savedContent: contentToSave, dirty };
       });
     } catch (err) {
       statusMsg = `Save failed: ${String(err)}`;
     } finally {
-      inFlightSaves.delete(relPath);
+      tabSave.endSave(relPath);
     }
-    const needImmediateResave = queuedSaves.delete(relPath);
-    flushEditorsForPath(relPath);
+    const needImmediateResave = tabSave.takeQueuedResave(relPath);
+    tabSave.flushEditors(relPath);
     const current = tabs.find((tab) => tab.relPath === relPath);
-    const stillDirty = Boolean(current?.dirty || pendingEdits.has(relPath));
-    if (stillDirty && !saveTimers.has(relPath)) {
+    const stillDirty = Boolean(current?.dirty || tabSave.isPending(relPath));
+    if (stillDirty && !tabSave.hasTimer(relPath)) {
       if (needImmediateResave) {
         void persistTab(relPath);
       } else {
-        saveTimers.set(
-          relPath,
-          setTimeout(() => {
-            saveTimers.delete(relPath);
-            void persistTab(relPath);
-          }, 1000)
-        );
+        tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
       }
     } else if (!stillDirty) {
       statusMsg = `Saved ${relPath}`;
@@ -1814,7 +1764,7 @@
   }
 
   function updateContent(relPath: string, next: string) {
-    pendingEdits.delete(relPath);
+    tabSave.clearPending(relPath);
     let becameDirty = false;
     tabs = tabs.map((tab) => {
       if (tab.relPath !== relPath) return tab;
@@ -1824,14 +1774,8 @@
     });
     if (becameDirty) {
       statusMsg = "Saving…";
-      if (!saveTimers.has(relPath) && !inFlightSaves.has(relPath)) {
-        saveTimers.set(
-          relPath,
-          setTimeout(() => {
-            saveTimers.delete(relPath);
-            void persistTab(relPath);
-          }, 1000)
-        );
+      if (!tabSave.hasTimer(relPath) && !tabSave.isInFlight(relPath)) {
+        tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
       }
     }
     const existingIndexTimer = indexTimers.get(relPath);
@@ -2613,7 +2557,7 @@
   async function moveSelectedEntries(sources: string[], destDir: string) {
     if (!vaultPath || !canDropInto(sources, destDir)) return;
     for (const tab of tabs) {
-      if (tab.dirty || pendingEdits.has(tab.relPath)) await persistTab(tab.relPath);
+      if (tab.dirty || tabSave.isPending(tab.relPath)) await persistTab(tab.relPath);
     }
     try {
       const moved = await moveVaultEntries(vaultPath, sources, destDir);
@@ -2853,12 +2797,7 @@
       targets.some(
         (t) => path === t.relPath || (t.isDir && path.startsWith(`${t.relPath}/`))
       );
-    for (const [rel, timer] of saveTimers.entries()) {
-      if (isDeleted(rel)) {
-        clearTimeout(timer);
-        saveTimers.delete(rel);
-      }
-    }
+    tabSave.cancelTimersWhere(isDeleted);
     for (const [rel, timer] of indexTimers.entries()) {
       if (isDeleted(rel)) {
         clearTimeout(timer);
@@ -2974,7 +2913,7 @@
 
   async function persistWorkspaceBeforeLeave() {
     for (const tab of tabs) {
-      if (tab.dirty || pendingEdits.has(tab.relPath)) await persistTab(tab.relPath);
+      if (tab.dirty || tabSave.isPending(tab.relPath)) await persistTab(tab.relPath);
     }
     saveLayoutToBrowser();
   }
@@ -3150,7 +3089,7 @@
   }}
   onblur={() => {
     for (const tab of tabs) {
-      if (tab.dirty || pendingEdits.has(tab.relPath)) void persistTab(tab.relPath);
+      if (tab.dirty || tabSave.isPending(tab.relPath)) void persistTab(tab.relPath);
     }
   }}
 />
