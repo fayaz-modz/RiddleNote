@@ -116,6 +116,17 @@
   import ImageLightbox from "./ImageLightbox.svelte";
   import DatabasePickerDialog from "./DatabasePickerDialog.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
+  import TypstPreview from "./TypstPreview.svelte";
+  import {
+    setTypstDiagnosticsEffect,
+    typstDiagnosticsField,
+    typstLanguage,
+  } from "$lib/editor/typstLang";
+  import type { TypstDiagnostic } from "$lib/api/typst";
+  import {
+    ensureTypstPluginRegistered,
+    getTypstPluginSettings,
+  } from "$lib/settings/typstPlugin";
   import PropertiesPanel from "./PropertiesPanel.svelte";
   import type { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
   import type { EditorViewMode, VaultEntry } from "$lib/types";
@@ -172,8 +183,36 @@
 
   let ext = $derived(relPath.split(".").pop()?.toLowerCase() ?? "md");
   let isMarkdown = $derived(ext === "md");
+  let isTypst = $derived(ext === "typ");
+  let usesCodeMirror = $derived(isMarkdown || isTypst);
   let isPdf = $derived(ext === "pdf");
   let isPreview = $derived(viewMode === "preview");
+
+  ensureTypstPluginRegistered();
+  let typstLiveSplit = $state(true);
+  let typstLiveSource = $state(untrack(() => content));
+
+  $effect(() => {
+    const vp = vaultPath;
+    if (!isTypst || !vp) return;
+    void getTypstPluginSettings(vp).then((s) => {
+      typstLiveSplit = s.liveSplitPreview;
+    });
+  });
+
+  function jumpToTypstLine(line: number, column: number) {
+    if (!cmView) return;
+    const clampedLine = Math.min(cmView.state.doc.lines, Math.max(1, line));
+    const ln = cmView.state.doc.line(clampedLine);
+    const pos = Math.min(ln.to, ln.from + Math.max(0, column - 1));
+    cmView.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+    cmView.focus();
+  }
+
+  function applyTypstDiagnostics(diags: TypstDiagnostic[]) {
+    if (!cmView || !isTypst) return;
+    cmView.dispatch({ effects: setTypstDiagnosticsEffect.of(diags) });
+  }
   let previewFootnotes = $state<PreviewFootnoteItem[]>([]);
   let footnotesEl = $state<HTMLElement | null>(null);
   let highlightedFnId = $state<string | null>(null);
@@ -605,7 +644,7 @@
 
   let rawTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let collabSessionKey = $derived(
-    cmView && activeCollabShareId && stableVaultPath && stableRelPath && isMarkdown && !rawCode
+    cmView && activeCollabShareId && stableVaultPath && stableRelPath && usesCodeMirror && !rawCode
       ? `${stableVaultPath}::${stableRelPath}::${activeCollabShareId}::${activeCollabShareRel}`
       : ""
   );
@@ -1158,7 +1197,7 @@
     // Switching notes remounts this component via its tab-id key in DockPane.
     const key = `${stableVaultPath}::${rawCode ? "raw" : "live"}`;
 
-    if (!isMarkdown || !host) {
+    if (!usesCodeMirror || !host) {
       previewFootnotes = [];
       if (cmView) {
         cmView.destroy();
@@ -1200,7 +1239,9 @@
           }
           return out;
         }),
-        markdown({ base: markdownLanguage, codeLanguages: languages }),
+        ...(isTypst
+          ? [typstLanguage, typstDiagnosticsField]
+          : [markdown({ base: markdownLanguage, codeLanguages: languages })]),
         createSyntaxHighlightExtension(),
         EditorView.lineWrapping,
         EditorView.domEventHandlers({
@@ -1219,11 +1260,15 @@
           EditorView.editable.of(!initialPreview),
           EditorState.readOnly.of(initialPreview),
         ]),
-        createRiddlenoteAutocomplete({
-          getVaultEntries: () => vaultEntries,
-          getVaultPath: () => vaultPath,
-        }),
-        createMarkdownFoldingExtension(),
+        ...(isTypst
+          ? []
+          : [
+              createRiddlenoteAutocomplete({
+                getVaultEntries: () => vaultEntries,
+                getVaultPath: () => vaultPath,
+              }),
+              createMarkdownFoldingExtension(),
+            ]),
         Prec.highest(
           keymap.of([
             {
@@ -1290,7 +1335,7 @@
           ...defaultKeymap,
           ...historyKeymap,
         ]),
-        ...(rawCode
+        ...(rawCode || isTypst
           ? []
           : [
           createLivePreviewExtension({
@@ -1349,6 +1394,7 @@
             emitChange(update.state.doc.toString());
           } else if (update.docChanged) {
             const nextDoc = update.state.doc.toString();
+            if (isTypst) typstLiveSource = nextDoc;
             if (suppressPropSyncEmit) {
               // External or prop sync updates CodeMirror without dirtying the tab.
             } else if (suppressTrailingEmit) {
@@ -1494,6 +1540,7 @@
       appliedExternalVersion = extVer;
     }
     const normalizedDoc = normalizeEditorMarkdown(fullContent);
+    if (isTypst) typstLiveSource = normalizedDoc;
     const currentDoc = cmView.state.doc.toString();
     if (currentDoc === normalizedDoc) {
       lastLocalContent = content;
@@ -1971,7 +2018,7 @@
   data-rn-format-ribbon={isMobile && editorFocused && keyboardOpen && !isPreview}
   style={isMobile ? `--rn-keyboard-inset: ${keyboardInset}px;` : undefined}
 >
-  {#if (!isMarkdown && viewMode === "preview") || isPdf}
+  {#if (!usesCodeMirror && viewMode === "preview") || isPdf}
     <MarkdownPreview
       {vaultPath}
       {relPath}
@@ -1981,7 +2028,7 @@
       {onOpenWikilink}
       {onChange}
     />
-  {:else if !isMarkdown}
+  {:else if !usesCodeMirror}
     <div class="rn-editor-pane" data-rn-pane="code-editor">
       <textarea
         bind:this={rawTextareaEl}
@@ -1992,7 +2039,16 @@
         spellcheck="false"
       ></textarea>
     </div>
+  {:else if isTypst && isPreview}
+    <TypstPreview
+      {vaultPath}
+      {relPath}
+      source={typstLiveSource}
+      onJumpToLine={jumpToTypstLine}
+      onDiagnostics={applyTypstDiagnostics}
+    />
   {:else}
+    <div class={isTypst && typstLiveSplit ? "rn-typst-split" : "rn-typst-single"}>
     <div
       class={noteCssClasses ? `rn-editor-scroll-shell ${noteCssClasses}` : "rn-editor-scroll-shell"}
       bind:this={scrollShellEl}
@@ -2171,6 +2227,16 @@
           </ol>
         </section>
       {/if}
+    </div>
+    {#if isTypst && typstLiveSplit}
+      <TypstPreview
+        {vaultPath}
+        {relPath}
+        source={typstLiveSource}
+        onJumpToLine={jumpToTypstLine}
+        onDiagnostics={applyTypstDiagnostics}
+      />
+    {/if}
     </div>
   {/if}
 </div>

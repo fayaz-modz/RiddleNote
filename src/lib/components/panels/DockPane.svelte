@@ -1,4 +1,10 @@
 <script lang="ts">
+  import { save } from "@tauri-apps/plugin-dialog";
+  import { typstExportPdf, typstExportSvg } from "$lib/api/typst";
+  import {
+    getTypstPluginSettings,
+    setTypstLiveSplitPreview,
+  } from "$lib/settings/typstPlugin";
   import { onDestroy, type Snippet } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { Tabs, TabsList, TabsTab } from "@ui-sdk/svelte/tabs";
@@ -877,6 +883,69 @@
               <Trash size={14} />
               <span>Delete file</span>
             </button>
+            {#if activeDocRelPath.toLowerCase().endsWith(".typ") && activeDocument}
+              <div class="rn-ctx-sep"></div>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={async () => {
+                  editorMenuOpen = false;
+                  const base = activeDocRelPath.split("/").pop()?.replace(/\.typ$/i, "") || "document";
+                  const outPath = await save({
+                    defaultPath: `${base}.pdf`,
+                    filters: [{ name: "PDF", extensions: ["pdf"] }],
+                  });
+                  if (!outPath) return;
+                  const s = await getTypstPluginSettings(ctx.vaultPath);
+                  await typstExportPdf(
+                    ctx.vaultPath,
+                    activeDocRelPath,
+                    activeDocument.content,
+                    outPath,
+                    s.autoFetchPackages
+                  );
+                }}
+              >
+                <FileText size={14} />
+                <span>Export as PDF</span>
+              </button>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={async () => {
+                  editorMenuOpen = false;
+                  const base = activeDocRelPath.split("/").pop()?.replace(/\.typ$/i, "") || "document";
+                  const outPath = await save({
+                    defaultPath: `${base}.svg`,
+                    filters: [{ name: "SVG", extensions: ["svg"] }],
+                  });
+                  if (!outPath) return;
+                  const s = await getTypstPluginSettings(ctx.vaultPath);
+                  await typstExportSvg(
+                    ctx.vaultPath,
+                    activeDocRelPath,
+                    activeDocument.content,
+                    outPath,
+                    s.autoFetchPackages
+                  );
+                }}
+              >
+                <Image size={14} />
+                <span>Export as SVG</span>
+              </button>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={async () => {
+                  editorMenuOpen = false;
+                  const s = await getTypstPluginSettings(ctx.vaultPath);
+                  await setTypstLiveSplitPreview(ctx.vaultPath, !s.liveSplitPreview);
+                }}
+              >
+                <Eye size={14} />
+                <span>Toggle live split preview</span>
+              </button>
+            {/if}
             {#if !activeDocRelPath.toLowerCase().endsWith(".rdb")}
               <div class="rn-ctx-sep"></div>
               <button

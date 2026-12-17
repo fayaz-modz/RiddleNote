@@ -208,7 +208,7 @@
   let sidebarOpen = $state(true);
   let colorScheme = $state<"light" | "dark">("dark");
 
-  let newItemMode = $state<"note" | "folder" | null>(null);
+  let newItemMode = $state<"note" | "typst" | "folder" | null>(null);
   let newItemParent = $state<string>("");
   let newItemName = $state("");
 
@@ -1717,7 +1717,7 @@
 
   async function openFile(relPath: string, paneId = layout.focusedPaneId) {
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-    const textExts = ["md", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
+    const textExts = ["md", "typ", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
     const isPdf = ext === "pdf";
     const isDb = ext === "rdb";
     if (!textExts.includes(ext) && !isPdf && !isDb) {
@@ -1753,7 +1753,7 @@
       layout.addTab(pane.id, makeNoteTab(relPath));
     }
     activeNotePath = relPath;
-    if (ext !== "md") {
+    if (ext !== "md" && ext !== "typ") {
       viewMode = "preview";
     }
     if (isMobile) {
@@ -2459,7 +2459,7 @@
     statusMsg = "Layout reset to default";
   }
 
-  function startCreateEntry(mode: "note" | "folder", parentDir = "") {
+  function startCreateEntry(mode: "note" | "typst" | "folder", parentDir = "") {
     sidebarOpen = true;
     if (parentDir) {
       expandedDirs = { ...expandedDirs, [parentDir]: true };
@@ -2485,6 +2485,8 @@
     }
     if (newItemMode === "note" && !rel.includes(".")) {
       rel += ".md";
+    } else if (newItemMode === "typst" && !rel.includes(".")) {
+      rel += ".typ";
     }
     await createVaultEntry(vaultPath, rel, newItemMode === "folder");
     const createdIsDir = newItemMode === "folder";
@@ -3107,7 +3109,7 @@
         style="flex: 1; min-width: 0;"
         use:focusOnMount
         bind:value={newItemName}
-        placeholder={newItemMode === "note" ? "note-name.md" : "folder-name"}
+        placeholder={newItemMode === "note" ? "note-name.md" : newItemMode === "typst" ? "document.typ" : "folder-name"}
         aria-label="New entry name"
         onkeydown={(e) => {
           if (e.key === "Enter") {
@@ -4326,6 +4328,14 @@
         <button
           type="button"
           class="rn-ctx-item"
+          onclick={() => startCreateEntry("typst", item.relPath)}
+        >
+          <FileCode size={15} />
+          <span>New Typst file here</span>
+        </button>
+        <button
+          type="button"
+          class="rn-ctx-item"
           onclick={() => startCreateEntry("folder", item.relPath)}
         >
           <FolderPlus size={15} />
@@ -4512,6 +4522,17 @@
     >
       <NotePencil size={15} />
       <span>New note</span>
+    </button>
+    <button
+      type="button"
+      class="rn-ctx-item"
+      onclick={() => {
+        emptyExplorerCtxMenu = null;
+        startCreateEntry("typst");
+      }}
+    >
+      <FileCode size={15} />
+      <span>New Typst file</span>
     </button>
     <button
       type="button"

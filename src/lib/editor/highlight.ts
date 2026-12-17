@@ -55,6 +55,23 @@ export const riddlenoteHighlightStyle = HighlightStyle.define([
     tag: [tags.link, tags.url],
     color: "var(--rn-hl-meta)",
   },
+  {
+    tag: tags.heading,
+    color: "var(--rn-hl-type)",
+    fontWeight: "700",
+  },
+  {
+    tag: tags.strong,
+    fontWeight: "700",
+  },
+  {
+    tag: tags.emphasis,
+    fontStyle: "italic",
+  },
+  {
+    tag: tags.monospace,
+    color: "var(--rn-hl-string)",
+  },
 ]);
 
 export function createSyntaxHighlightExtension(): Extension {

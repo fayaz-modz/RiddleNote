@@ -3,6 +3,7 @@ pub mod database;
 mod pdf;
 mod status_bar;
 mod collab;
+mod typst_engine;
 mod vault;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -27,6 +28,9 @@ pub fn run() {
             pdf::pdf_list_annotations,
             pdf::pdf_add_highlight,
             pdf::pdf_delete_annotation,
+            typst_engine::commands::typst_render_svg,
+            typst_engine::commands::typst_export_pdf,
+            typst_engine::commands::typst_export_svg,
             vault::get_app_config,
             vault::get_default_vault_parent,
             vault::create_vault,
