@@ -326,7 +326,7 @@
       }
       const seq = ev.payload.seq ?? 0;
       const prevSeq = remoteDbCursorSeq[ev.payload.senderId] ?? 0;
-      if (seq > 0 && prevSeq > 0 && seq < prevSeq) {
+      if (seq > 0 && prevSeq > 0 && seq <= prevSeq) {
         return;
       }
       if (seq > 0) {
@@ -385,7 +385,9 @@
     const colId = editing?.columnId ?? (activeCell ? columns[activeCell.col]?.columnId ?? null : null);
     const key = `${vp}|${rp}|${tid}|${rowId ?? ""}|${colId ?? ""}`;
     if (key === lastSentDbCursorKey) return;
+    const isInitialEmpty = lastSentDbCursorKey === "" && !rowId && !colId;
     lastSentDbCursorKey = key;
+    if (isInitialEmpty) return;
     localDbCursorSeq += 1;
     void collabSendDbCursor(vp, rp, tid, rowId, colId, localDbCursorSeq).catch(() => {});
   });

@@ -321,29 +321,27 @@ impl CollabEngine {
         let Ok(node) = self.ensure_node(app).await else {
             return;
         };
-        let force_direct = matches!(msg, GossipMessage::DbCursor { .. });
+        let also_direct = matches!(msg, GossipMessage::DbCursor { .. });
         let mut gossip_sent = false;
-        if !force_direct {
-            if let Ok(sender_arc) = self.ensure_topic_sender(app, share).await {
-                if let Ok(bytes) = serde_json::to_vec(&msg) {
-                    let sender = sender_arc.lock().await;
-                    if sender.broadcast(bytes.into()).await.is_ok() {
-                        let has_neighbors = self
-                            .inner
-                            .gossip_neighbors
-                            .lock()
-                            .await
-                            .get(&share.topic_id)
-                            .map(|s| !s.is_empty())
-                            .unwrap_or(false);
-                        if has_neighbors {
-                            gossip_sent = true;
-                        }
+        if let Ok(sender_arc) = self.ensure_topic_sender(app, share).await {
+            if let Ok(bytes) = serde_json::to_vec(&msg) {
+                let sender = sender_arc.lock().await;
+                if sender.broadcast(bytes.into()).await.is_ok() {
+                    let has_neighbors = self
+                        .inner
+                        .gossip_neighbors
+                        .lock()
+                        .await
+                        .get(&share.topic_id)
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    if has_neighbors {
+                        gossip_sent = true;
                     }
                 }
             }
         }
-        if force_direct || !gossip_sent {
+        if also_direct || !gossip_sent {
             let peers = Self::peer_ids_for_share(share, &node.node_id_str);
             let req = SyncWireRequest::LiveMsg { msg };
             for peer in peers {
