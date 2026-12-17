@@ -36,7 +36,6 @@
     XCircle,
   } from "phosphor-svelte";
   import { avatarDataUrl } from "$lib/collab/avatars";
-  import { collabSaveShare } from "$lib/api/collab";
   import {
     buildInviteLink,
     closeShareDialog,
@@ -526,9 +525,8 @@
       try {
         const nextCfg = await createVault(vName, newVaultParentDir || null, false);
         const targetVault = nextCfg.activeVaultPath;
-        const shareEntry = collabStore.shares.find((s) => s.id === scanJoin.shareId);
-        if (targetVault && shareEntry) {
-          await collabSaveShare(targetVault, { ...shareEntry, localRoot: "" });
+        if (targetVault) {
+          await mountCollabShare(vaultPath, scanJoin.shareId, "", undefined, targetVault);
         }
         // Leave scan mode before switching vaults: the new vault has no
         // outgoing join, so staying in "scan" would render the

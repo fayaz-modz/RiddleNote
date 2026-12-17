@@ -64,13 +64,15 @@ export async function collabMountShare(
   vaultPath: string,
   shareId: string,
   localPath: string,
-  supersedeShareIds?: string[]
+  supersedeShareIds?: string[],
+  targetVaultPath?: string
 ) {
   return invoke<CollabStateResponse>("collab_mount_share", {
     vaultPath,
     shareId,
     localPath,
     supersedeShareIds: supersedeShareIds?.length ? supersedeShareIds : null,
+    targetVaultPath: targetVaultPath ?? null,
   });
 }
 
@@ -117,6 +119,24 @@ export async function collabSendAwareness(
     relPath,
     shareId,
     updateB64,
+  });
+}
+
+export async function collabSendDbCursor(
+  vaultPath: string,
+  relPath: string,
+  tableId: string,
+  rowId: string | null,
+  columnId: string | null,
+  seq = 0
+) {
+  return invoke<void>("collab_send_db_cursor", {
+    vaultPath,
+    relPath,
+    tableId,
+    rowId,
+    columnId,
+    seq,
   });
 }
 

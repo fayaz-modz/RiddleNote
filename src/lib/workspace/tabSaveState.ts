@@ -109,6 +109,11 @@ export class TabSaveState {
     this.lastLocalWrites.set(relPath, Date.now());
   }
 
+  wasRecentlyWritten(relPath: string, windowMs = 3000): boolean {
+    const at = this.lastLocalWrites.get(relPath);
+    return Boolean(at && Date.now() - at < windowMs);
+  }
+
   endSave(relPath: string): void {
     this.inFlight.delete(relPath);
   }

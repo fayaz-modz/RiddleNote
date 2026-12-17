@@ -5,15 +5,20 @@ import {
   Awareness,
   applyAwarenessUpdate,
   encodeAwarenessUpdate,
+  removeAwarenessStates,
 } from "y-protocols/awareness";
 import type { Compartment } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { EditorView } from "@codemirror/view";
+import {
+  setRemoteDocCaretsEffect,
+  type RemoteDocCaret,
+} from "$lib/editor/tableWidget";
 import {
   collabOpenDoc,
   collabSendAwareness,
   collabSendDocUpdate,
 } from "$lib/api/collab";
-import { shareLocalPath } from "$lib/collab/collab.svelte";
+import { shareLocalPath, upsertPresence } from "$lib/collab/collab.svelte";
 import type { ShareEntry } from "$lib/types";
 
 /**
@@ -88,6 +93,7 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
     name: untrack(() => deviceName) || shortId,
     color: myColor.color,
     colorLight: myColor.light,
+    nodeId: untrack(() => localNodeId),
   });
 
   let unlistenUpdate: (() => void) | null = null;
@@ -154,8 +160,63 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
     }
   };
 
+  let remoteCaretQueued = false;
+  const flushRemoteCarets = () => {
+    remoteCaretQueued = false;
+    if (cancelled) return;
+    const activeView = p.currentView();
+    if (!activeView) return;
+    const carets: RemoteDocCaret[] = [];
+    for (const [cid, st] of awareness.getStates()) {
+      if (cid === ydoc.clientID) continue;
+      const state = st as {
+        user?: { name?: string; color?: string; colorLight?: string };
+        cursor?: { anchor?: unknown; head?: unknown };
+      } | null;
+      if (!state?.cursor?.head) continue;
+      try {
+        const headRel = Y.createRelativePositionFromJSON(state.cursor.head);
+        const headAbs = Y.createAbsolutePositionFromRelativePosition(headRel, ydoc);
+        if (!headAbs || headAbs.type !== ytext) continue;
+        let anchorIndex = headAbs.index;
+        if (state.cursor.anchor) {
+          const anchorRel = Y.createRelativePositionFromJSON(state.cursor.anchor);
+          const anchorAbs = Y.createAbsolutePositionFromRelativePosition(
+            anchorRel,
+            ydoc
+          );
+          if (anchorAbs && anchorAbs.type === ytext) {
+            anchorIndex = anchorAbs.index;
+          }
+        }
+        carets.push({
+          clientId: cid,
+          name: state.user?.name ?? "",
+          color: state.user?.color ?? "#3b82f6",
+          colorLight: state.user?.colorLight,
+          head: headAbs.index,
+          anchor: anchorIndex,
+        });
+      } catch {
+        // ignore invalid relative position
+      }
+    }
+    activeView.dispatch({ effects: setRemoteDocCaretsEffect.of(carets) });
+  };
+  const syncRemoteCarets = () => {
+    if (cancelled || remoteCaretQueued) return;
+    remoteCaretQueued = true;
+    queueMicrotask(flushRemoteCarets);
+  };
+
   ydoc.on("update", onYUpdate);
+  ydoc.on("update", () => {
+    if (!cancelled) syncRemoteCarets();
+  });
   awareness.on("update", onAwarenessUpdate);
+  awareness.on("update", () => {
+    if (!cancelled) syncRemoteCarets();
+  });
 
   void (async () => {
     try {
@@ -194,9 +255,40 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
       }
 
       view.dispatch({
-        effects: compartment.reconfigure(
-          yCollab(ytext, awareness, { undoManager: false })
-        ),
+        effects: compartment.reconfigure([
+          yCollab(ytext, awareness, { undoManager: false }),
+          EditorView.updateListener.of((vu) => {
+            if (!vu.selectionSet && !vu.docChanged && !vu.focusChanged) return;
+            const localState = awareness.getLocalState() as {
+              cursor?: { anchor?: unknown; head?: unknown } | null;
+            } | null;
+            if (!localState) return;
+            const docHasFocus = vu.view.dom.ownerDocument.hasFocus();
+            const widgetFocused =
+              !vu.view.hasFocus &&
+              docHasFocus &&
+              vu.view.dom.contains(document.activeElement);
+            if (!widgetFocused) return;
+            const sel = vu.state.selection.main;
+            const anchor = Y.createRelativePositionFromTypeIndex(ytext, sel.anchor);
+            const head = Y.createRelativePositionFromTypeIndex(ytext, sel.head);
+            const curAnchor = localState.cursor?.anchor
+              ? Y.createRelativePositionFromJSON(localState.cursor.anchor)
+              : null;
+            const curHead = localState.cursor?.head
+              ? Y.createRelativePositionFromJSON(localState.cursor.head)
+              : null;
+            if (
+              !localState.cursor ||
+              !curAnchor ||
+              !curHead ||
+              !Y.compareRelativePositions(curAnchor, anchor) ||
+              !Y.compareRelativePositions(curHead, head)
+            ) {
+              awareness.setLocalStateField("cursor", { anchor, head });
+            }
+          }),
+        ]),
       });
       onApplyExternalBody((nextBody: string) => {
         const curY = ytext.toString();
@@ -229,6 +321,7 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
       unlistenAwareness = await listen<{
         shareId: string;
         relPath: string;
+        senderId?: string;
         updateB64: string;
       }>("collab-awareness", (ev) => {
         if (cancelled || ev.payload.shareId !== shareId) return;
@@ -238,11 +331,55 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
         ) {
           return;
         }
+        const beforeClients = new Set(awareness.getStates().keys());
         applyAwarenessUpdate(
           awareness,
           base64ToBytes(ev.payload.updateB64),
           "remote"
         );
+        // Evict any older clientID belonging to the same device (`user.nodeId`),
+        // preventing duplicate stale cursors when a peer closes & reopens a note.
+        const states = awareness.getStates();
+        const newestByNode = new Map<string, number>();
+        for (const [cid, st] of states) {
+          if (cid === ydoc.clientID) continue;
+          const nid = (st as { user?: { nodeId?: string } })?.user?.nodeId;
+          if (!nid) continue;
+          const prev = newestByNode.get(nid);
+          if (prev === undefined || !beforeClients.has(cid)) {
+            newestByNode.set(nid, cid);
+          }
+        }
+        const staleIds: number[] = [];
+        for (const [cid, st] of states) {
+          if (cid === ydoc.clientID) continue;
+          const nid = (st as { user?: { nodeId?: string } })?.user?.nodeId;
+          if (nid && newestByNode.get(nid) !== cid) {
+            staleIds.push(cid);
+          }
+        }
+        if (staleIds.length > 0) {
+          removeAwarenessStates(awareness, staleIds, "remote");
+        }
+        if (ev.payload.senderId) {
+          let activeName = "";
+          let hasActive = false;
+          for (const [cid, st] of awareness.getStates()) {
+            if (cid === ydoc.clientID) continue;
+            const user = (st as { user?: { nodeId?: string; name?: string } })?.user;
+            if (user?.nodeId === ev.payload.senderId) {
+              hasActive = true;
+              activeName = user.name || "";
+              break;
+            }
+          }
+          upsertPresence({
+            shareId,
+            relPath: hasActive ? shareRel : "",
+            senderId: ev.payload.senderId,
+            senderName: activeName,
+          });
+        }
       });
 
       // Whenever another peer opens this same file, share our full Yjs state + cursor right away.
@@ -265,6 +402,7 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
     cancelled = true;
     onActiveChange(false);
     onApplyExternalBody(null);
+    p.currentView()?.dispatch({ effects: setRemoteDocCaretsEffect.of([]) });
     flushYUpdates();
     if (awarenessTimer) {
       clearTimeout(awarenessTimer);
@@ -272,6 +410,8 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
     }
     if (yCollabAttached) {
       awareness.setLocalState(null);
+      const removeBytes = encodeAwarenessUpdate(awareness, [ydoc.clientID]);
+      void collabSendAwareness(vp, shareRel, shareId, bytesToBase64(removeBytes));
     }
     ydoc.off("update", onYUpdate);
     awareness.off("update", onAwarenessUpdate);

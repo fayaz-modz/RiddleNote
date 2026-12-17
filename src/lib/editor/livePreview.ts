@@ -368,6 +368,18 @@ function attachStatusPicker(
 
 type MathRenderMode = "block" | "inline-block" | "inline";
 
+function resolveWidgetPos(
+  view: EditorView,
+  el: HTMLElement,
+  fallback: number
+): number {
+  try {
+    return view.posAtDOM(el);
+  } catch {
+    return fallback;
+  }
+}
+
 class MathWidget extends WidgetType {
   constructor(
     readonly tex: string,
@@ -380,7 +392,6 @@ class MathWidget extends WidgetType {
   eq(other: MathWidget) {
     return (
       other.tex === this.tex &&
-      other.sourcePos === this.sourcePos &&
       other.mode === this.mode
     );
   }
@@ -403,7 +414,7 @@ class MathWidget extends WidgetType {
         e.preventDefault();
         e.stopPropagation();
         view.dispatch({
-          selection: { anchor: this.sourcePos + (isDisplay ? 2 : 1) },
+          selection: { anchor: resolveWidgetPos(view, el, this.sourcePos) + (isDisplay ? 2 : 1) },
           scrollIntoView: true,
         });
         view.focus();
@@ -438,8 +449,6 @@ class CalloutWidget extends WidgetType {
       other.kind === this.kind &&
       other.title === this.title &&
       other.body === this.body &&
-      other.sourcePos === this.sourcePos &&
-      other.endPos === this.endPos &&
       other.fold === this.fold &&
       other.allowInlineJs === this.allowInlineJs &&
       other.vaultPath === this.vaultPath &&
@@ -524,7 +533,7 @@ class CalloutWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();
@@ -533,8 +542,7 @@ class CalloutWidget extends WidgetType {
   }
 
   ignoreEvent(event: Event) {
-    const target = event.target as HTMLElement | null;
-    if (target?.closest("summary")) return true;
+    if (closestFromEventTarget(event.target, "summary")) return true;
     return event.type === "mousedown" || event.type === "mousemove" || event.type === "mouseup";
   }
 }
@@ -551,8 +559,7 @@ class CustomComponentWidget extends WidgetType {
   eq(other: CustomComponentWidget) {
     return (
       other.name === this.name &&
-      other.rawBody === this.rawBody &&
-      other.sourcePos === this.sourcePos
+      other.rawBody === this.rawBody
     );
   }
 
@@ -565,7 +572,7 @@ class CustomComponentWidget extends WidgetType {
         e.preventDefault();
         e.stopPropagation();
         view.dispatch({
-          selection: { anchor: this.sourcePos },
+          selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
           scrollIntoView: true,
         });
         view.focus();
@@ -589,7 +596,7 @@ class MermaidWidget extends WidgetType {
   }
 
   eq(other: MermaidWidget) {
-    return other.code === this.code && other.sourcePos === this.sourcePos;
+    return other.code === this.code;
   }
 
   toDOM(view: EditorView) {
@@ -608,7 +615,7 @@ class MermaidWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();
@@ -617,8 +624,7 @@ class MermaidWidget extends WidgetType {
   }
 
   ignoreEvent(event: Event) {
-    const target = event.target as HTMLElement | null;
-    return Boolean(target?.closest(".node.internal-link"));
+    return Boolean(closestFromEventTarget(event.target, ".node.internal-link"));
   }
 }
 
@@ -906,8 +912,7 @@ class ExternalImageWidget extends WidgetType {
   eq(other: ExternalImageWidget) {
     return (
       other.src === this.src &&
-      other.alt === this.alt &&
-      other.sourcePos === this.sourcePos
+      other.alt === this.alt
     );
   }
 
@@ -934,7 +939,7 @@ class ExternalImageWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();
@@ -1121,7 +1126,6 @@ class EmbedWidget extends WidgetType {
     return (
       other.src === this.src &&
       other.vaultPath === this.vaultPath &&
-      other.sourcePos === this.sourcePos &&
       other.allowJs === this.allowJs &&
       other.relPath === this.relPath &&
       other.alias === this.alias
@@ -1131,6 +1135,7 @@ class EmbedWidget extends WidgetType {
   toDOM(view: EditorView) {
     const wrap = document.createElement("div");
     wrap.className = "cm-rn-block-wrap cm-rn-embed-wrap";
+    wrap.contentEditable = "false";
     const widget = document.createElement("div");
     widget.className = `rn-embed rn-embed-${classifyEmbed(this.src)} cm-rn-embed-widget`;
 
@@ -1140,24 +1145,59 @@ class EmbedWidget extends WidgetType {
     widget.append(body);
     wrap.appendChild(widget);
 
-    wrap.addEventListener("mousedown", (e) => {
+    const handleEmbedMouseDown = (e: Event) => {
       if (view.state.readOnly) return;
+      if (
+        closestFromEventTarget(
+          e.target,
+          "iframe, video, audio, a, button, input, select, textarea, [contenteditable='true']"
+        )
+      ) {
+        e.stopPropagation();
+        return;
+      }
+      if (closestFromEventTarget(e.target, ".rn-db-wrap, .rn-db-wrap *")) {
+        if (e.type === "mousedown") {
+          e.preventDefault();
+          if (view.hasFocus) view.contentDOM.blur();
+        }
+        e.stopPropagation();
+        return;
+      }
+      if (e.type === "mousedown") {
+        e.preventDefault();
+        e.stopPropagation();
+        view.dispatch({
+          selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
+          scrollIntoView: true,
+        });
+        view.focus();
+      }
+    };
+    wrap.addEventListener("mousedown", handleEmbedMouseDown);
+    wrap.addEventListener("pointerdown", handleEmbedMouseDown);
+    const stopInteractivePropagation = (e: Event) => {
       if (
         closestFromEventTarget(
           e.target,
           "iframe, video, audio, a, button, input, select, textarea, [contenteditable='true'], .rn-db-wrap, .rn-db-wrap *"
         )
       ) {
-        return;
+        e.stopPropagation();
       }
-      e.preventDefault();
-      e.stopPropagation();
-      view.dispatch({
-        selection: { anchor: this.sourcePos },
-        scrollIntoView: true,
-      });
-      view.focus();
-    });
+    };
+    for (const evName of [
+      "click",
+      "dblclick",
+      "keydown",
+      "keyup",
+      "beforeinput",
+      "input",
+      "compositionstart",
+      "focusin",
+    ]) {
+      wrap.addEventListener(evName, stopInteractivePropagation);
+    }
 
     // Delegate loading (all kinds, plus embeds nested inside embedded
     // notes) to the shared recursive hydrator used by the reading preview.
@@ -1199,9 +1239,10 @@ function closestFromEventTarget(target: EventTarget | null, selector: string): E
   return el?.closest(selector) ?? null;
 }
 
-function isInteractiveHtmlTarget(target: HTMLElement | null): boolean {
+function isInteractiveHtmlTarget(target: EventTarget | null): boolean {
   return Boolean(
-    target?.closest(
+    closestFromEventTarget(
+      target,
       "button, a, input, select, textarea, summary, details, label, iframe, video, audio, [role='button']"
     )
   );
@@ -1224,7 +1265,6 @@ class BlockHtmlWidget extends WidgetType {
       other.rawHtml === this.rawHtml &&
       other.needsIframe === this.needsIframe &&
       other.allowJs === this.allowJs &&
-      other.sourcePos === this.sourcePos &&
       other.vaultPath === this.vaultPath &&
       other.relPath === this.relPath
     );
@@ -1270,7 +1310,7 @@ class BlockHtmlWidget extends WidgetType {
           e.preventDefault();
           e.stopPropagation();
           view.dispatch({
-            selection: { anchor: this.sourcePos },
+            selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
             scrollIntoView: true,
           });
           view.focus();
@@ -1321,7 +1361,7 @@ class BlockHtmlWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();
@@ -1350,7 +1390,6 @@ class InlineHtmlWidget extends WidgetType {
     return (
       other.rawHtml === this.rawHtml &&
       other.allowJs === this.allowJs &&
-      other.sourcePos === this.sourcePos &&
       other.vaultPath === this.vaultPath &&
       other.relPath === this.relPath
     );
@@ -1381,7 +1420,7 @@ class InlineHtmlWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, span, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();

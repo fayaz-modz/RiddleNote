@@ -71,7 +71,7 @@
         : false;
       const isOnline = Boolean(status?.online);
       const isActive = targetRel
-        ? isOnline && (openFile === targetRel || liveHere)
+        ? (isOnline && openFile === targetRel) || liveHere
         : isOnline;
       out.push({
         nodeId,

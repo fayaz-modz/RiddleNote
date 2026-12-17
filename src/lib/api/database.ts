@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 /** Frontend API for syncable SQLite `.rdb` databases (see SQLITE_SYNC_PLAN.md).
  *  The database node id is a stable per-install UUID persisted in
@@ -82,8 +83,20 @@ type DbChangeListener = (absPath: string) => void;
 const dbChangeListeners = new Set<DbChangeListener>();
 
 export function subscribeDbChanges(fn: DbChangeListener): () => void {
+  ensureDbEventBridge();
   dbChangeListeners.add(fn);
   return () => dbChangeListeners.delete(fn);
+}
+
+let dbBridgeStarted = false;
+function ensureDbEventBridge() {
+  if (dbBridgeStarted || typeof window === "undefined") return;
+  dbBridgeStarted = true;
+  void listen<{ path?: string }>("db-changed", (ev) => {
+    if (ev.payload?.path) notifyDbChanged(ev.payload.path);
+  }).catch(() => {
+    dbBridgeStarted = false;
+  });
 }
 
 export function notifyDbChanged(absPath: string) {

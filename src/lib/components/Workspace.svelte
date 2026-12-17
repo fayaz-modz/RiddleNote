@@ -44,6 +44,7 @@
     Clock,
     CloudCheck,
     CloudSlash,
+    Database,
     DotsThreeVertical,
     Copy,
     FileCode,
@@ -276,8 +277,9 @@
 
   function formatSyncRate(bps: number): string {
     if (!bps || bps < 1024) return `${Math.max(0, Math.round(bps))} B/s`;
-    if (bps < 1024 * 1024) return `${Math.round(bps / 1024)} kB/s`;
-    return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+    if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
+    if (bps < 1024 * 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+    return `${(bps / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
   }
   const tabSave = new TabSaveState();
   const indexTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1577,11 +1579,13 @@
           !tab.dirty &&
           !tabSave.isPending(tab.relPath) &&
           !tabSave.isInFlight(tab.relPath) &&
+          !tabSave.wasRecentlyWritten(tab.relPath, 3000) &&
           !tab.relPath.toLowerCase().endsWith(".pdf")
       );
       for (const candidate of candidates) {
         const share = findShareForPath(candidate.relPath);
         if (share) {
+          if (activeDocument?.relPath === candidate.relPath) continue;
           const shareRel = shareRelativePath(share, candidate.relPath);
           const liveWithPeer = collabStore.peerStatuses.some(
             (p) => p.online && p.openFiles?.[share.id] === shareRel
@@ -2961,6 +2965,30 @@
       : "Copy failed: clipboard unavailable";
   }
 
+  let copiedExplorerPaths = $state<string[]>([]);
+
+  function copyExplorerItems(paths: string[]) {
+    copiedExplorerPaths = topLevelPaths(paths);
+    fileCtxMenu = null;
+    statusMsg =
+      copiedExplorerPaths.length === 1
+        ? `Copied ${copiedExplorerPaths[0]}`
+        : `Copied ${copiedExplorerPaths.length} items`;
+  }
+
+  async function pasteExplorerItems(destDir = "") {
+    fileCtxMenu = null;
+    emptyExplorerCtxMenu = null;
+    if (!vaultPath || copiedExplorerPaths.length === 0) return;
+    const sources = copiedExplorerPaths.map((rel) => `${vaultPath}/${rel}`);
+    try {
+      const copied = await copyExternalFilesToVault(vaultPath, sources, destDir);
+      await finishImport(copied, destDir);
+    } catch (err) {
+      statusMsg = `Paste failed: ${String(err)}`;
+    }
+  }
+
   async function persistWorkspaceBeforeLeave() {
     for (const tab of tabs) {
       if (tab.dirty || tabSave.isPending(tab.relPath)) await persistTab(tab.relPath);
@@ -3703,6 +3731,15 @@
         <button
           type="button"
           class="rn-icon-btn"
+          title="New Database"
+          aria-label="New Database"
+          onclick={() => void createDatabase()}
+        >
+          <Database size={15} />
+        </button>
+        <button
+          type="button"
+          class="rn-icon-btn"
           title="Import files"
           aria-label="Import files"
           onclick={() => void importFiles()}
@@ -3746,6 +3783,13 @@
             </button>
           {/if}
           {#if selectedPaths.length > 0}
+            <button
+              type="button"
+              class="rn-sel-btn"
+              onclick={() => copyExplorerItems(selectedTop)}
+            >
+              Copy
+            </button>
             <button
               type="button"
               class="rn-sel-btn rn-sel-danger"
@@ -4065,7 +4109,7 @@
   {@const total = totalKnownPeers()}
   {@const s = collabStore.syncStatus}
   {@const effectiveState =
-    s.state === "indexing" || s.state === "syncing"
+    s.state === "indexing" || s.state === "syncing" || s.state === "error"
       ? s.state
       : total > 0 && online === 0
         ? "offline"
@@ -4082,15 +4126,23 @@
     <div class="rn-sync-popover-row">
       {#if effectiveState === "indexing"}
         <ArrowsClockwise size={15} class="rn-spin" />
-        <span class="rn-sync-popover-label">indexing</span>
+        <span class="rn-sync-popover-label">
+          scanning files
+          {#if s.totalFiles > 0}
+            ({s.totalFiles} files)
+          {/if}
+        </span>
       {:else if effectiveState === "syncing"}
         <ArrowsClockwise size={15} class="rn-spin" />
         <span class="rn-sync-popover-label">
-          syncing {formatSyncRate(s.bytesPerSec)}
+          syncing · {formatSyncRate(s.bytesPerSec)}
           {#if s.totalFiles > 0}
-            ({s.completedFiles}/{s.totalFiles})
+            · {s.completedFiles}/{s.totalFiles} files
           {/if}
         </span>
+      {:else if effectiveState === "error"}
+        <CloudSlash size={15} class="rn-sync-icon-offline" />
+        <span class="rn-sync-popover-label">sync error</span>
       {:else if effectiveState === "offline"}
         <CloudSlash size={15} class="rn-sync-icon-offline" />
         <span class="rn-sync-popover-label">offline</span>
@@ -4116,6 +4168,8 @@
           for (const share of collabStore.shares) {
             await syncCollabShare(vaultPath, share.id);
           }
+          await refreshTree();
+          await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
         }}
       >
         <ArrowsClockwise size={13} />
@@ -4191,19 +4245,22 @@
       if (e.key === "Escape") fileCtxMenu = null;
     }}
   >
+    {#if isMobile}<div class="rn-prop-sheet-handle" aria-hidden="true"></div>{/if}
     {#if !multiSelected}
       <button
         type="button"
         class="rn-ctx-item"
         onclick={() => {
-          multiSelectMode = !multiSelectMode;
-          if (multiSelectMode && !selectedPaths.includes(item.relPath)) {
+          multiSelectMode = true;
+          if (selectedPaths.includes(item.relPath)) {
+            selectedPaths = selectedPaths.filter((p) => p !== item.relPath);
+          } else {
             selectedPaths = [...selectedPaths, item.relPath];
           }
           fileCtxMenu = null;
         }}
       >
-        <span>{multiSelectMode ? "Exit multi-select" : "Select multiple"}</span>
+        <span>{selectedPaths.includes(item.relPath) ? "Deselect" : "Select"}</span>
       </button>
     {/if}
     {#if multiSelected}
@@ -4220,6 +4277,14 @@
           <span>Move {topSelected.length} items to root</span>
         </button>
       {/if}
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => copyExplorerItems(topSelected)}
+      >
+        <Copy size={15} />
+        <span>Copy {topSelected.length} items</span>
+      </button>
       <button
         type="button"
         class="rn-ctx-item rn-ctx-danger"
@@ -4274,6 +4339,29 @@
           <UploadSimple size={15} />
           <span>Import files here…</span>
         </button>
+        {#if copiedExplorerPaths.length > 0}
+          <button
+            type="button"
+            class="rn-ctx-item"
+            onclick={() => void pasteExplorerItems(item.relPath)}
+          >
+            <Copy size={15} />
+            <span>Paste ({copiedExplorerPaths.length})</span>
+          </button>
+        {/if}
+        {#if selectedPaths.length > 0 && canDropInto(topLevelPaths(selectedPaths), item.relPath)}
+          <button
+            type="button"
+            class="rn-ctx-item"
+            onclick={() => {
+              void moveSelectedEntries(topLevelPaths(selectedPaths), item.relPath);
+              fileCtxMenu = null;
+            }}
+          >
+            <Folder size={15} />
+            <span>Move selected here</span>
+          </button>
+        {/if}
       {/if}
       <div class="rn-ctx-sep"></div>
       <button
@@ -4291,6 +4379,10 @@
         <span>{item.isDir ? "Share / Manage devices…" : "Share file…"}</span>
       </button>
       <div class="rn-ctx-sep"></div>
+      <button type="button" class="rn-ctx-item" onclick={() => copyExplorerItems([item.relPath])}>
+        <Copy size={15} />
+        <span>Copy</span>
+      </button>
       <button type="button" class="rn-ctx-item" onclick={() => copyEntryPath(item)}>
         <Copy size={15} />
         <span>Copy path</span>
@@ -4409,6 +4501,7 @@
       if (e.key === "Escape") emptyExplorerCtxMenu = null;
     }}
   >
+    {#if isMobile}<div class="rn-prop-sheet-handle" aria-hidden="true"></div>{/if}
     <button
       type="button"
       class="rn-ctx-item"
@@ -4431,6 +4524,27 @@
       <FolderPlus size={15} />
       <span>New folder</span>
     </button>
+    <button
+      type="button"
+      class="rn-ctx-item"
+      onclick={() => {
+        emptyExplorerCtxMenu = null;
+        void createDatabase();
+      }}
+    >
+      <Database size={15} />
+      <span>New database</span>
+    </button>
+    {#if copiedExplorerPaths.length > 0}
+      <button
+        type="button"
+        class="rn-ctx-item"
+        onclick={() => void pasteExplorerItems("")}
+      >
+        <Copy size={15} />
+        <span>Paste ({copiedExplorerPaths.length})</span>
+      </button>
+    {/if}
     <button
       type="button"
       class="rn-ctx-item"

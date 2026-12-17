@@ -1,0 +1,471 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use futures_lite::StreamExt;
+use iroh::endpoint::Connection;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::BlobsProtocol;
+use iroh_docs::protocol::Docs;
+use iroh_gossip::api::{Event as GossipEvent, GossipSender};
+use iroh_gossip::net::Gossip;
+use tauri::{AppHandle, Emitter, Manager, State};
+use yrs::updates::encoder::Encode;
+use yrs::{ReadTxn, StateVector, Transact};
+
+use super::crdt::{
+    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
+    new_device_doc, seed_client_id, seed_doc_if_empty,
+};
+use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
+use super::paths::*;
+use super::crdt;
+use super::store::*;
+use super::types::*;
+use super::{
+    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
+    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+};
+
+impl CollabEngine {
+    pub(super) async fn handle_sync_request(
+        &self,
+        app: &AppHandle,
+        remote_peer: &str,
+        req: SyncWireRequest,
+    ) -> SyncWireResponse {
+        let local_id = {
+            let guard = self.inner.node.lock().await;
+            guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
+        };
+        let vault_opt = self.inner.active_vault.read().await.clone();
+
+        match req {
+            SyncWireRequest::CollabDocSync {
+                share_id,
+                rel_path,
+                state_vector_b64,
+            } => {
+                let Some(vp) = vault_opt else {
+                    return SyncWireResponse::CollabDocState {
+                        has_doc: false,
+                        update_b64: String::new(),
+                        state_vector_b64: String::new(),
+                    };
+                };
+                let clean_p = clean_rel(&rel_path);
+                if let Ok(state) = load_collab_file(&vp) {
+                    if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
+                        if !is_authorized_for_path(share, remote_peer, &clean_p, false) {
+                            return SyncWireResponse::Error {
+                                message: "Not authorized".to_string(),
+                            };
+                        }
+                    }
+                }
+                let docs = self.inner.yrs_docs.lock().await;
+                let key = (vp, share_id, clean_p);
+                if let Some(doc) = docs.get(&key) {
+                    let remote_sv = BASE64
+                        .decode(&state_vector_b64)
+                        .ok()
+                        .and_then(|b| <StateVector as yrs::updates::decoder::Decode>::decode_v1(&b).ok())
+                        .unwrap_or_default();
+                    let txn = doc.transact();
+                    let diff = yrs::ReadTxn::encode_diff_v1(&txn, &remote_sv);
+                    let my_sv = yrs::ReadTxn::state_vector(&txn);
+                    use yrs::updates::encoder::Encode;
+                    return SyncWireResponse::CollabDocState {
+                        has_doc: true,
+                        update_b64: BASE64.encode(diff),
+                        state_vector_b64: BASE64.encode(my_sv.encode_v1()),
+                    };
+                }
+                SyncWireResponse::CollabDocState {
+                    has_doc: false,
+                    update_b64: String::new(),
+                    state_vector_b64: String::new(),
+                }
+            }
+            SyncWireRequest::LiveMsg { msg } => {
+                let sender_matches = match &msg {
+                    GossipMessage::DocUpdate { sender_id, .. }
+                    | GossipMessage::Awareness { sender_id, .. }
+                    | GossipMessage::Presence { sender_id, .. }
+                    | GossipMessage::DbOps { sender_id, .. }
+                    | GossipMessage::DbCursor { sender_id, .. } => sender_id == remote_peer,
+                };
+                if sender_matches {
+                    self.handle_live_message(app, msg).await;
+                }
+                SyncWireResponse::LiveAck
+            }
+            SyncWireRequest::JoinRequest {
+                share_id,
+                requester_node_id,
+                requester_name,
+            } => {
+                if requester_node_id != remote_peer {
+                    return SyncWireResponse::JoinRejected;
+                }
+                let Some(vp) = vault_opt else {
+                    return SyncWireResponse::JoinRejected;
+                };
+                let Ok(mut state) = load_collab_file(&vp) else {
+                    return SyncWireResponse::JoinRejected;
+                };
+                let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() else {
+                    return SyncWireResponse::JoinRejected;
+                };
+                if share.owner_node_id != local_id && !share.owner_node_id.is_empty() {
+                    return SyncWireResponse::JoinRejected;
+                }
+                if share.peers.iter().any(|p| p.node_id == remote_peer) {
+                    drop(state);
+                    let share = match self.ensure_share_doc(app, &vp, &share_id).await {
+                        Ok((_, s)) => s,
+                        Err(_) => share,
+                    };
+                    return SyncWireResponse::JoinAccepted {
+                        share_id: share.id,
+                        share_name: share.name,
+                        scope: share.scope,
+                        target_path: share.target_path,
+                        topic_id: share.topic_id,
+                        owner_node_id: local_id,
+                        owner_name: share.owner_name,
+                        namespace_id: share.namespace_id,
+                        doc_ticket: share.doc_ticket,
+                        owner_author_id: share.owner_author_id,
+                        peers: share.peers,
+                    };
+                }
+                let code = pairing_code(&share_id, &local_id, remote_peer);
+                if let Some(req_item) = state
+                    .pending_requests
+                    .iter_mut()
+                    .find(|r| r.share_id == share_id && r.requester_node_id == remote_peer)
+                {
+                    req_item.requester_name = requester_name;
+                    req_item.pairing_code = code.clone();
+                    req_item.status = "pending".to_string();
+                    req_item.created_at = now_unix_secs();
+                } else {
+                    state.pending_requests.push(PairingRequest {
+                        id: next_op_id("req"),
+                        share_id: share.id.clone(),
+                        share_name: share.name.clone(),
+                        requester_node_id: remote_peer.to_string(),
+                        requester_name,
+                        pairing_code: code.clone(),
+                        status: "pending".to_string(),
+                        created_at: now_unix_secs(),
+                    });
+                }
+                let _ = save_collab_file(&vp, &state);
+                self.emit_state(app, &vp).await;
+                SyncWireResponse::JoinPending { pairing_code: code }
+            }
+            SyncWireRequest::JoinStatus {
+                share_id,
+                requester_node_id,
+            } => {
+                if requester_node_id != remote_peer {
+                    return SyncWireResponse::JoinRejected;
+                }
+                let Some(vp) = vault_opt else {
+                    return SyncWireResponse::JoinRejected;
+                };
+                let Ok(state) = load_collab_file(&vp) else {
+                    return SyncWireResponse::JoinRejected;
+                };
+                let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() else {
+                    return SyncWireResponse::JoinRejected;
+                };
+                if share.peers.iter().any(|p| p.node_id == remote_peer) {
+                    let share = match self.ensure_share_doc(app, &vp, &share_id).await {
+                        Ok((_, s)) => s,
+                        Err(_) => share,
+                    };
+                    return SyncWireResponse::JoinAccepted {
+                        share_id: share.id,
+                        share_name: share.name,
+                        scope: share.scope,
+                        target_path: share.target_path,
+                        topic_id: share.topic_id,
+                        owner_node_id: if share.owner_node_id.is_empty() {
+                            local_id
+                        } else {
+                            share.owner_node_id
+                        },
+                        owner_name: share.owner_name,
+                        namespace_id: share.namespace_id,
+                        doc_ticket: share.doc_ticket,
+                        owner_author_id: share.owner_author_id,
+                        peers: share.peers,
+                    };
+                }
+                if let Some(pending) = state
+                    .pending_requests
+                    .iter()
+                    .find(|r| r.share_id == share_id && r.requester_node_id == remote_peer)
+                {
+                    return SyncWireResponse::JoinPending {
+                        pairing_code: pending.pairing_code.clone(),
+                    };
+                }
+                SyncWireResponse::JoinRejected
+            }
+            SyncWireRequest::JoinNotify {
+                share_id,
+                share_name,
+                scope,
+                target_path,
+                topic_id,
+                owner_node_id,
+                owner_name,
+                namespace_id,
+                doc_ticket,
+                owner_author_id,
+                peers,
+            } => {
+                if owner_node_id != remote_peer {
+                    return SyncWireResponse::Error {
+                        message: "Mismatched owner identity".to_string(),
+                    };
+                }
+                if let Some(vp) = vault_opt {
+                    if let Ok(mut state) = load_collab_file(&vp) {
+                        let accepted = SyncWireResponse::JoinAccepted {
+                            share_id: share_id.clone(),
+                            share_name,
+                            scope,
+                            target_path,
+                            topic_id,
+                            owner_node_id,
+                            owner_name,
+                            namespace_id,
+                            doc_ticket,
+                            owner_author_id,
+                            peers,
+                        };
+                        let stub_join = OutgoingJoin {
+                            share_id: share_id.clone(),
+                            share_name: String::new(),
+                            scope: ShareScope::Folder,
+                            target_path: String::new(),
+                            topic_id: String::new(),
+                            owner_node_id: String::new(),
+                            owner_name: String::new(),
+                            pairing_code: String::new(),
+                            status: "accepted".to_string(),
+                            local_path: String::new(),
+                            last_error: String::new(),
+                            created_at: now_unix_secs(),
+                            namespace_id: String::new(),
+                            doc_ticket: String::new(),
+                            owner_author_id: String::new(),
+                            peers: Vec::new(),
+                        };
+                        self.apply_join_accepted(&mut state, &stub_join, &accepted);
+                        let is_mounted = state
+                            .shares
+                            .iter()
+                            .find(|s| s.id == share_id)
+                            .map(|s| !is_share_pending_mount(&state, s, &local_id))
+                            .unwrap_or(false);
+                        let _ = save_collab_file(&vp, &state);
+                        self.emit_state(app, &vp).await;
+                        if is_mounted {
+                            let eng = self.clone();
+                            let app_c = app.clone();
+                            let vp_c = vp.clone();
+                            let sid_c = share_id.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
+                            });
+                        }
+                    }
+                }
+                SyncWireResponse::LiveAck
+            }
+            SyncWireRequest::ShareOffer { mut offer } => {
+                if offer.owner_node_id != remote_peer {
+                    return SyncWireResponse::Error {
+                        message: "Mismatched offer owner".to_string(),
+                    };
+                }
+                if let Some(vp) = vault_opt {
+                    if let Ok(mut state) = load_collab_file(&vp) {
+                        upsert_trusted_device(
+                            &mut state,
+                            &offer.owner_node_id,
+                            &offer.owner_name,
+                            &offer.owner_avatar_id,
+                        );
+                        if let Some(existing_share) = state
+                            .shares
+                            .iter_mut()
+                            .find(|s| s.id == offer.share_id && s.owner_node_id == offer.owner_node_id)
+                        {
+                            if !offer.namespace_id.is_empty() {
+                                existing_share.namespace_id = offer.namespace_id.clone();
+                            }
+                            if !offer.doc_ticket.is_empty() {
+                                existing_share.doc_ticket = offer.doc_ticket.clone();
+                            }
+                            if !offer.owner_author_id.is_empty() {
+                                existing_share.owner_author_id = offer.owner_author_id.clone();
+                            }
+                            if !offer.peers.is_empty() {
+                                existing_share.peers = offer.peers.clone();
+                            }
+                            existing_share.share_media = offer.share_media;
+                            let _ = save_collab_file(&vp, &state);
+                            self.emit_state(app, &vp).await;
+                            let eng = self.clone();
+                            let app_c = app.clone();
+                            let sid = offer.share_id.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = eng.reconcile_share_doc(&app_c, &vp, &sid).await;
+                            });
+                            return SyncWireResponse::LiveAck;
+                        }
+                        if offer.id.is_empty() {
+                            offer.id = next_op_id("offer");
+                        }
+                        state
+                            .incoming_offers
+                            .retain(|o| o.share_id != offer.share_id && o.id != offer.id);
+                        state.incoming_offers.push(offer);
+                        let _ = save_collab_file(&vp, &state);
+                        self.emit_state(app, &vp).await;
+                    }
+                }
+                SyncWireResponse::LiveAck
+            }
+            SyncWireRequest::ShareRevoked {
+                share_id,
+                owner_node_id,
+            } => {
+                if owner_node_id != remote_peer {
+                    return SyncWireResponse::Error {
+                        message: "Unauthorized revoke".to_string(),
+                    };
+                }
+                if let Some(vp) = vault_opt {
+                    if let Ok(mut state) = load_collab_file(&vp) {
+                        let before = state.shares.len();
+                        state
+                            .shares
+                            .retain(|s| !(s.id == share_id && s.owner_node_id == remote_peer));
+                        state
+                            .incoming_offers
+                            .retain(|o| !(o.share_id == share_id && o.owner_node_id == remote_peer));
+                        if state.shares.len() != before {
+                            let _ = save_collab_file(&vp, &state);
+                            self.inner
+                                .iroh_docs
+                                .lock()
+                                .await
+                                .remove(&(vp.clone(), share_id.clone()));
+                            self.inner
+                                .subscribed_docs
+                                .lock()
+                                .await
+                                .remove(&(vp.clone(), share_id.clone()));
+                            self.emit_state(app, &vp).await;
+                        }
+                    }
+                }
+                SyncWireResponse::LiveAck
+            }
+            SyncWireRequest::Ping {
+                requester_node_id,
+                requester_name,
+                requester_avatar_id,
+                scoped_open_files,
+                share_tickets,
+            } => {
+                if requester_node_id == remote_peer {
+                    self.mark_peer_online(app, vault_opt.as_deref(), remote_peer, None)
+                        .await;
+                    if !scoped_open_files.is_empty() {
+                        let mut map = self.inner.peer_statuses.lock().await;
+                        if let Some(st) = map.get_mut(remote_peer) {
+                            st.open_files = scoped_open_files;
+                        }
+                    }
+                    if let Some(ref vp) = vault_opt {
+                        if let Ok(mut state) = load_collab_file(vp) {
+                            let mut dirty = false;
+                            if state.trusted_devices.iter().any(|d| d.node_id == remote_peer)
+                                && upsert_trusted_device(
+                                    &mut state,
+                                    remote_peer,
+                                    &requester_name,
+                                    &requester_avatar_id,
+                                )
+                            {
+                                dirty = true;
+                            }
+                            let updated_shares =
+                                apply_share_ticket_updates(&mut state, remote_peer, &share_tickets);
+                            if !updated_shares.is_empty() {
+                                dirty = true;
+                            }
+                            if dirty {
+                                let _ = save_collab_file(vp, &state);
+                                self.emit_state(app, vp).await;
+                            }
+                            for sid in updated_shares {
+                                let eng = self.clone();
+                                let app_c = app.clone();
+                                let vp_c = vp.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid).await;
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let node_name = self.inner.local_device_name.read().await.clone();
+                let node_avatar_id = self.inner.local_avatar_id.read().await.clone();
+                let mut scoped = HashMap::new();
+                let mut out_tickets = HashMap::new();
+                if let Some(ref vp) = vault_opt {
+                    if let Ok(state) = load_collab_file(vp) {
+                        let presence = self.inner.presence.lock().await;
+                        for share in &state.shares {
+                            if share.owner_node_id == remote_peer
+                                || share.peers.iter().any(|p| p.node_id == remote_peer)
+                            {
+                                if let Some(rel) = presence.get(&share.id) {
+                                    scoped.insert(share.id.clone(), rel.clone());
+                                }
+                                if let Some(t) = share_ticket_sync_for_peer(share, &local_id, remote_peer) {
+                                    out_tickets.insert(share.id.clone(), t);
+                                }
+                            }
+                        }
+                    }
+                }
+                SyncWireResponse::Pong {
+                    node_name,
+                    node_avatar_id,
+                    scoped_open_files: scoped,
+                    share_tickets: out_tickets,
+                }
+            }
+        }
+    }
+
+}

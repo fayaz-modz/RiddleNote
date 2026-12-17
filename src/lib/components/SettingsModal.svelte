@@ -1823,6 +1823,10 @@
                     {entries}
                     deviceName={config.sync.deviceName || "Peer"}
                     req={{ scope: "vault", targetPath: "" }}
+                    onSwitchVault={(nextCfg) => {
+                      onUpdateConfig?.(nextCfg);
+                      open = false;
+                    }}
                   />
                 </div>
                 {#if onOpenVaultManager}

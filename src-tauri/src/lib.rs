@@ -11,6 +11,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(vault::VaultWatcher::default())
         .manage(collab::CollabEngine::default())
+        .manage(database::DatabasePool::default())
         .plugin(android_storage::init())
         .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
@@ -61,6 +62,7 @@ pub fn run() {
             collab::collab_open_doc,
             collab::collab_send_doc_update,
             collab::collab_send_awareness,
+            collab::collab_send_db_cursor,
             collab::collab_sync_now,
             collab::collab_push_share_to_peer,
             collab::collab_respond_share_offer,

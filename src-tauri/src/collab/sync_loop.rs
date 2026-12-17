@@ -1,0 +1,701 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use futures_lite::StreamExt;
+use iroh::endpoint::Connection;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::BlobsProtocol;
+use iroh_docs::protocol::Docs;
+use iroh_gossip::api::{Event as GossipEvent, GossipSender};
+use iroh_gossip::net::Gossip;
+use tauri::{AppHandle, Emitter, Manager, State};
+use yrs::updates::encoder::Encode;
+use yrs::{ReadTxn, StateVector, Transact};
+
+use super::crdt::{
+    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
+    new_device_doc, seed_client_id, seed_doc_if_empty,
+};
+use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
+use super::paths::*;
+use super::crdt;
+use super::store::*;
+use super::types::*;
+use super::{
+    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
+    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+};
+
+impl CollabEngine {
+    pub(crate) async fn state_response_full(
+        &self,
+        vault_path: &str,
+        local_node_id: &str,
+    ) -> Result<CollabStateResponse, String> {
+        let mut state = load_collab_file(vault_path)?;
+        // Prune trusted entries that can never be contacted: ourselves
+        // (added by author-claim resolution) and legacy pseudo node ids
+        // from before real EndpointIds were used (they fail to parse).
+        let trusted_before = state.trusted_devices.len();
+        let removed_trusted = state.removed_trusted_devices.clone();
+        state.trusted_devices.retain(|d| {
+            d.node_id != local_node_id
+                && !removed_trusted.contains(&d.node_id)
+                && d.node_id.parse::<EndpointId>().is_ok()
+        });
+        if state.trusted_devices.len() != trusted_before {
+            let _ = save_collab_file(vault_path, &state);
+        }
+        let now = now_unix_secs();
+        let peer_statuses = {
+            let mut map = self.inner.peer_statuses.lock().await;
+            for status in map.values_mut() {
+                if status.online && now.saturating_sub(status.last_seen) > 35 {
+                    status.online = false;
+                    status.open_files.clear();
+                }
+            }
+            for share in &state.shares {
+                for peer in &share.peers {
+                    if peer.node_id != local_node_id && !map.contains_key(&peer.node_id) {
+                        map.insert(
+                            peer.node_id.clone(),
+                            PeerStatus {
+                                node_id: peer.node_id.clone(),
+                                name: peer.name.clone(),
+                                avatar_id: String::new(),
+                                online: false,
+                                last_seen: 0,
+                                open_files: HashMap::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            for dev in &state.trusted_devices {
+                if dev.node_id != local_node_id && !map.contains_key(&dev.node_id) {
+                    map.insert(
+                        dev.node_id.clone(),
+                        PeerStatus {
+                            node_id: dev.node_id.clone(),
+                            name: dev.name.clone(),
+                            avatar_id: dev.avatar_id.clone(),
+                            online: false,
+                            last_seen: 0,
+                            open_files: HashMap::new(),
+                        },
+                    );
+                }
+            }
+            map.values().cloned().collect()
+        };
+        for dev in &mut state.trusted_devices {
+            if dev.name.trim().is_empty() {
+                dev.name = "Peer".to_string();
+            }
+        }
+        let sync_status = self.inner.sync_status.lock().await.clone();
+        Ok(CollabStateResponse {
+            local_node_id: local_node_id.to_string(),
+            shares: state.shares,
+            pending_requests: state.pending_requests,
+            outgoing_joins: state.outgoing_joins,
+            trusted_devices: state.trusted_devices,
+            incoming_offers: state.incoming_offers,
+            incoming_deletes: state.incoming_deletes,
+            peer_statuses,
+            sync_status,
+        })
+    }
+
+    pub(crate) async fn emit_state(&self, app: &AppHandle, vault_path: &str) {
+        if let Ok(node) = self.ensure_node(app).await {
+            if let Ok(resp) = self.state_response_full(vault_path, &node.node_id_str).await {
+                let _ = app.emit("collab-state-changed", resp);
+            }
+        }
+    }
+
+    pub(crate) async fn emit_sync_status(
+        &self,
+        app: &AppHandle,
+        state_name: &str,
+        bytes_per_sec: u64,
+        completed_files: usize,
+        total_files: usize,
+        message: String,
+    ) {
+        let payload = SyncStatusPayload {
+            state: state_name.to_string(),
+            bytes_per_sec,
+            completed_files,
+            total_files,
+            message,
+        };
+        *self.inner.sync_status.lock().await = payload.clone();
+        let _ = app.emit("collab-sync-status", payload);
+    }
+
+    pub(super) fn apply_join_accepted(
+        &self,
+        state: &mut CollabFileState,
+        join: &OutgoingJoin,
+        accepted: &SyncWireResponse,
+    ) {
+        let SyncWireResponse::JoinAccepted {
+            share_id,
+            share_name,
+            scope,
+            target_path,
+            topic_id,
+            owner_node_id,
+            owner_name,
+            namespace_id,
+            doc_ticket,
+            owner_author_id,
+            peers,
+        } = accepted.clone()
+        else {
+            return;
+        };
+
+        let mut merged_peers = peers;
+        if !merged_peers.iter().any(|p| p.node_id == owner_node_id) {
+            merged_peers.push(SharePeerPermission {
+                node_id: owner_node_id.clone(),
+                name: if owner_name.is_empty() {
+                    "Owner".to_string()
+                } else {
+                    owner_name.clone()
+                },
+                role: "editor".to_string(),
+                allowed_paths: Vec::new(),
+            });
+        }
+
+        if let Some(existing) = state.shares.iter_mut().find(|s| s.id == share_id) {
+            existing.name = share_name;
+            existing.scope = scope;
+            existing.target_path = target_path;
+            existing.topic_id = topic_id;
+            existing.owner_node_id = owner_node_id.clone();
+            if !owner_name.is_empty() {
+                existing.owner_name = owner_name.clone();
+            }
+            if !namespace_id.is_empty() {
+                existing.namespace_id = namespace_id;
+            }
+            if !doc_ticket.is_empty() {
+                existing.doc_ticket = doc_ticket;
+            }
+            if !owner_author_id.is_empty() {
+                existing.owner_author_id = owner_author_id;
+            }
+            existing.peers = merged_peers;
+        } else {
+            state.shares.push(ShareEntry {
+                id: share_id.clone(),
+                name: share_name,
+                scope,
+                target_path,
+                topic_id,
+                owner_node_id: owner_node_id.clone(),
+                owner_name: owner_name.clone(),
+                share_media: true,
+                peers: merged_peers,
+                local_root: String::new(),
+                created_at: now_unix_secs(),
+                namespace_id,
+                doc_ticket,
+                owner_author_id,
+            });
+        }
+
+        upsert_trusted_device(
+            state,
+            &owner_node_id,
+            if owner_name.is_empty() {
+                "Owner"
+            } else {
+                &owner_name
+            },
+            "",
+        );
+
+        if let Some(existing) = state
+            .outgoing_joins
+            .iter_mut()
+            .find(|j| j.share_id == join.share_id)
+        {
+            if existing.status != "mounted" {
+                existing.status = "accepted".to_string();
+            }
+            existing.last_error.clear();
+        }
+    }
+
+    pub(super) async fn poll_outgoing_joins(&self, app: &AppHandle, vault_path: &str) {
+        let Ok(node) = self.ensure_node(app).await else {
+            return;
+        };
+        let Ok(mut state) = load_collab_file(vault_path) else {
+            return;
+        };
+        let pending: Vec<OutgoingJoin> = state
+            .outgoing_joins
+            .iter()
+            .filter(|j| j.status == "waiting" || j.status == "pending")
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+
+        let mut changed = false;
+        for join in pending {
+            let Ok(owner) = join.owner_node_id.parse::<EndpointId>() else {
+                continue;
+            };
+            let req = SyncWireRequest::JoinStatus {
+                share_id: join.share_id.clone(),
+                requester_node_id: node.node_id_str.clone(),
+            };
+            match Self::send_request_with_timeout(&node, owner, &req, 6_000).await {
+                Ok(resp @ SyncWireResponse::JoinAccepted { .. }) => {
+                    self.apply_join_accepted(&mut state, &join, &resp);
+                    changed = true;
+                }
+                Ok(SyncWireResponse::JoinPending { pairing_code }) => {
+                    if let Some(j) = state
+                        .outgoing_joins
+                        .iter_mut()
+                        .find(|x| x.share_id == join.share_id)
+                    {
+                        if j.pairing_code != pairing_code {
+                            j.pairing_code = pairing_code;
+                            changed = true;
+                        }
+                    }
+                }
+                Ok(SyncWireResponse::JoinRejected) => {
+                    if let Some(j) = state
+                        .outgoing_joins
+                        .iter_mut()
+                        .find(|x| x.share_id == join.share_id)
+                    {
+                        j.status = "rejected".to_string();
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            let _ = save_collab_file(vault_path, &state);
+            self.emit_state(app, vault_path).await;
+        }
+    }
+
+    pub(super) async fn ping_all_peers(&self, app: &AppHandle, vault_path: &str) {
+        let Ok(node) = self.ensure_node(app).await else {
+            return;
+        };
+        let Ok(state) = load_collab_file(vault_path) else {
+            return;
+        };
+        let mut unique_peers: HashSet<EndpointId> = HashSet::new();
+        for share in &state.shares {
+            for p in Self::peer_ids_for_share(share, &node.node_id_str) {
+                unique_peers.insert(p);
+            }
+        }
+        for dev in &state.trusted_devices {
+            if let Ok(id) = dev.node_id.parse::<EndpointId>() {
+                if id.to_string() != node.node_id_str {
+                    unique_peers.insert(id);
+                }
+            }
+        }
+        if unique_peers.is_empty() {
+            return;
+        }
+
+        let dev_name = self.inner.local_device_name.read().await.clone();
+        let avatar_id = self.inner.local_avatar_id.read().await.clone();
+        let presence = self.inner.presence.lock().await.clone();
+        let shares_snapshot = state.shares.clone();
+
+        for peer_ep in unique_peers {
+            let peer_str = peer_ep.to_string();
+            let mut scoped_open = HashMap::new();
+            let mut share_tickets = HashMap::new();
+            for s in &shares_snapshot {
+                if s.owner_node_id == peer_str || s.peers.iter().any(|p| p.node_id == peer_str) {
+                    if let Some(rel) = presence.get(&s.id) {
+                        scoped_open.insert(s.id.clone(), rel.clone());
+                    }
+                    if let Some(t) = share_ticket_sync_for_peer(s, &node.node_id_str, &peer_str) {
+                        share_tickets.insert(s.id.clone(), t);
+                    }
+                }
+            }
+
+            let req = SyncWireRequest::Ping {
+                requester_node_id: node.node_id_str.clone(),
+                requester_name: dev_name.clone(),
+                requester_avatar_id: avatar_id.clone(),
+                scoped_open_files: scoped_open,
+                share_tickets,
+            };
+
+            if let Ok(SyncWireResponse::Pong {
+                node_name,
+                node_avatar_id,
+                scoped_open_files,
+                share_tickets: pong_tickets,
+            }) = Self::send_request_with_timeout(&node, peer_ep, &req, 4_500).await
+            {
+                self.mark_peer_online(app, Some(vault_path), &peer_str, None)
+                    .await;
+                if !scoped_open_files.is_empty() {
+                    let mut map = self.inner.peer_statuses.lock().await;
+                    if let Some(st) = map.get_mut(&peer_str) {
+                        st.open_files = scoped_open_files;
+                    }
+                }
+                if let Ok(mut fresh) = load_collab_file(vault_path) {
+                    let mut dirty = false;
+                    if fresh.trusted_devices.iter().any(|d| d.node_id == peer_str)
+                        && upsert_trusted_device(&mut fresh, &peer_str, &node_name, &node_avatar_id)
+                    {
+                        dirty = true;
+                    }
+                    let updated_shares =
+                        apply_share_ticket_updates(&mut fresh, &peer_str, &pong_tickets);
+                    if !updated_shares.is_empty() {
+                        dirty = true;
+                    }
+                    if dirty {
+                        let _ = save_collab_file(vault_path, &fresh);
+                        self.emit_state(app, vault_path).await;
+                    }
+                    for sid in updated_shares {
+                        let _ = self.reconcile_share_doc(app, vault_path, &sid).await;
+                    }
+                }
+            }
+        }
+
+        // Flush any queued direct share offers now that peers may be reachable.
+        let queued_offers: Vec<(String, String, String, DirectShareOffer)> = {
+            let map = self.inner.pending_outgoing_offers.lock().await;
+            map.iter()
+                .filter(|((vp, _, _), _)| vp == vault_path)
+                .map(|((vp, sid, pid), off)| (vp.clone(), sid.clone(), pid.clone(), off.clone()))
+                .collect()
+        };
+        for (vp, sid, pid, offer) in queued_offers {
+            if let Ok(peer_ep) = pid.parse::<EndpointId>() {
+                let req = SyncWireRequest::ShareOffer { offer };
+                if Self::send_request_with_timeout(&node, peer_ep, &req, 5_000)
+                    .await
+                    .is_ok()
+                {
+                    self.inner
+                        .pending_outgoing_offers
+                        .lock()
+                        .await
+                        .remove(&(vp, sid, pid));
+                }
+            }
+        }
+    }
+
+    pub(super) async fn ensure_all_shares_ready(&self, app: &AppHandle, vault_path: &str) {
+        let Ok(node) = self.ensure_node(app).await else {
+            return;
+        };
+        let Ok(state) = load_collab_file(vault_path) else {
+            return;
+        };
+        for share in &state.shares {
+            if share.owner_node_id != node.node_id_str
+                && share.local_root.trim().is_empty()
+                && share.namespace_id.is_empty()
+            {
+                continue;
+            }
+            if is_share_pending_mount(&state, share, &node.node_id_str) {
+                continue;
+            }
+            let _ = self.ensure_topic_sender(app, share).await;
+            let _ = self.ensure_share_doc(app, vault_path, &share.id).await;
+        }
+    }
+
+    pub(super) async fn sync_share_internal(
+        &self,
+        app: &AppHandle,
+        vault_path: &str,
+        share_id: &str,
+    ) -> Result<CollabSyncResult, String> {
+        self.flush_dirty_crdt_docs(app).await;
+        let (doc, share) = self.ensure_share_doc(app, vault_path, share_id).await?;
+        let node = self.ensure_node(app).await?;
+        let (scan_files, scan_folders) =
+            count_share_files_and_folders(vault_path, &share, &node.node_id_str);
+        self.emit_sync_status(
+            app,
+            "indexing",
+            0,
+            0,
+            scan_files,
+            format!("Scanning \"{}\": {scan_files} files, {scan_folders} folders", share.name),
+        )
+        .await;
+
+        let started_at = std::time::Instant::now();
+        let peer_ids = Self::peer_ids_for_share(&share, &node.node_id_str);
+        if !peer_ids.is_empty() {
+            let sub_opt = doc.subscribe().await.ok();
+            let addrs: Vec<EndpointAddr> = peer_ids.into_iter().map(EndpointAddr::from).collect();
+            let _ = doc.start_sync(addrs).await;
+            if let Some(mut stream) = sub_opt {
+                let deadline = tokio::time::sleep(Duration::from_millis(1200));
+                tokio::pin!(deadline);
+                let mut saw_sync_finished = false;
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => break,
+                        ev = stream.next() => {
+                            match ev {
+                                Some(Ok(iroh_docs::engine::LiveEvent::SyncFinished(_))) => {
+                                    saw_sync_finished = true;
+                                }
+                                Some(Ok(iroh_docs::engine::LiveEvent::PendingContentReady)) if saw_sync_finished => {
+                                    break;
+                                }
+                                Some(Err(_)) | None => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.emit_sync_status(
+            app,
+            "syncing",
+            0,
+            0,
+            scan_files,
+            format!("Syncing \"{}\" (0/{scan_files} files)…", share.name),
+        )
+        .await;
+        let result = self.reconcile_share_doc(app, vault_path, share_id).await;
+        match &result {
+            Ok(res) => {
+                let total = res.updated_files.len()
+                    + res.merged_files.len()
+                    + res.pushed_files.len();
+                let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
+                let approx_bytes = (total as u64).saturating_mul(4096);
+                let bps = approx_bytes.saturating_mul(1000) / elapsed_ms;
+                self.emit_sync_status(
+                    app,
+                    "idle",
+                    bps,
+                    total,
+                    total,
+                    String::new(),
+                )
+                .await;
+                let _ = app.emit("collab-sync-result", res.clone());
+            }
+            Err(err) => {
+                self.emit_sync_status(app, "error", 0, 0, 0, err.clone())
+                    .await;
+            }
+        }
+        result
+    }
+
+    /// Explicit user-triggered sync: clears stale text-hash caches, detects any
+    /// locally deleted files that missed `notify_local_deletes`, pushes any
+    /// un-synced `.rdb` ops, and runs a full `sync_share_internal`.
+    pub(super) async fn rescan_and_sync_share(
+        &self,
+        app: &AppHandle,
+        vault_path: &str,
+        share_id: &str,
+    ) -> Result<CollabSyncResult, String> {
+        let node = self.ensure_node(app).await?;
+        let mut prev_text_rels: Vec<String> = Vec::new();
+        {
+            let mut hashes = self.inner.last_disk_text_hashes.lock().await;
+            for (vp, sid, rel) in hashes.keys() {
+                if vp == vault_path && sid == share_id {
+                    prev_text_rels.push(rel.clone());
+                }
+            }
+            hashes.retain(|(vp, sid, _), _| vp != vault_path || sid != share_id);
+        }
+
+        if let Ok(state) = load_collab_file(vault_path) {
+            if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
+                if let Ok(base) = share_base_dir(vault_path, share, &node.node_id_str) {
+                    let excluded = excluded_nested_prefixes(vault_path, share, &node.node_id_str);
+                    let mut sync_state = load_docs_sync_state(vault_path);
+                    let prefix = format!("{share_id}|");
+                    let mut missing_rels: Vec<String> = Vec::new();
+                    for rel in prev_text_rels
+                        .iter()
+                        .map(|s| s.as_str())
+                        .chain(
+                            sync_state
+                                .applied_crdt_hashes
+                                .keys()
+                                .filter_map(|k| k.strip_prefix(&prefix).and_then(|rest| rest.split_once('|').map(|(_, r)| r))),
+                        )
+                        .chain(sync_state.applied_blob_hashes.keys().filter_map(|k| k.strip_prefix(&prefix)))
+                    {
+                        let clean = clean_rel(rel);
+                        if !clean.is_empty()
+                            && !is_excluded_nested(&clean, &excluded)
+                            && !base.join(&clean).exists()
+                            && !missing_rels.contains(&clean)
+                        {
+                            missing_rels.push(clean);
+                        }
+                    }
+
+                    let mut to_publish = Vec::new();
+                    let dev_name = self.inner.local_device_name.read().await.clone();
+                    let avatar_id = self.inner.local_avatar_id.read().await.clone();
+                    for rel in missing_rels {
+                        let already_tombstoned = sync_state
+                            .local_delete_tombstones
+                            .iter()
+                            .any(|t| t.share_id == share.id && t.rel_path == rel);
+                        let pending_incoming = state.incoming_deletes.iter().any(|d| {
+                            d.share_id == share.id && d.rel_path == rel && d.status == "pending"
+                        });
+                        if !already_tombstoned
+                            && !pending_incoming
+                            && is_authorized_for_path(share, &node.node_id_str, &rel, true)
+                        {
+                            let op_id = next_op_id("del");
+                            let created_at = now_unix_secs();
+                            sync_state.seen_delete_ids.push(op_id.clone());
+                            super::docs_sync::add_local_delete_tombstone(
+                                &mut sync_state,
+                                &share.id,
+                                &rel,
+                                false,
+                                created_at,
+                            );
+                            self.forget_local_deleted_paths(vault_path, &share.id, &rel, false)
+                                .await;
+                            to_publish.push(DocDeleteOp {
+                                id: op_id,
+                                rel_path: rel,
+                                is_dir: false,
+                                sender_node_id: node.node_id_str.clone(),
+                                sender_name: dev_name.clone(),
+                                sender_avatar_id: avatar_id.clone(),
+                                created_at,
+                            });
+                        }
+                    }
+                    if !to_publish.is_empty() {
+                        save_docs_sync_state(vault_path, &sync_state);
+                        for op in to_publish {
+                            self.publish_delete_op(app, vault_path, share, &op).await;
+                        }
+                    }
+
+                    // Ensure any local `.rdb` ops created while offline are pushed to `dbops:`.
+                    if let Ok(local_files) =
+                        collect_share_files(vault_path, share, &node.node_id_str, None)
+                    {
+                        for rel in local_files {
+                            if rel.to_lowercase().ends_with(".rdb") {
+                                let abs = base.join(&rel);
+                                let abs_str = abs.to_string_lossy().replace('\\', "/");
+                                if let Ok(ops) = app
+                                    .state::<crate::database::DatabasePool>()
+                                    .with_db(&abs_str, &node.node_id_str, |db| db.all_delta_ops())
+                                {
+                                    if !ops.is_empty() {
+                                        self.publish_db_ops(app, vault_path, share, &rel, &ops)
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.sync_share_internal(app, vault_path, share_id).await
+    }
+
+    pub(super) fn start_background_loop(&self, app: &AppHandle) {
+        if self.inner.loop_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = self.clone();
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut tick: u64 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                tick = tick.wrapping_add(1);
+                engine.flush_dirty_crdt_docs(&app_c).await;
+
+                let Some(vp) = engine.inner.active_vault.read().await.clone() else {
+                    continue;
+                };
+                if tick % 3 == 0 {
+                    engine.poll_outgoing_joins(&app_c, &vp).await;
+                }
+                if tick % 6 == 0 {
+                    engine.ping_all_peers(&app_c, &vp).await;
+                    engine.ensure_all_shares_ready(&app_c, &vp).await;
+                }
+                if tick % 8 == 0 {
+                    if let Ok(state) = load_collab_file(&vp) {
+                        let node_id = {
+                            let guard = engine.inner.node.lock().await;
+                            guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
+                        };
+                        for share in &state.shares {
+                            if is_share_pending_mount(&state, share, &node_id) {
+                                continue;
+                            }
+                            if let Ok(res) = engine.reconcile_share_doc(&app_c, &vp, &share.id).await {
+                                if !res.updated_files.is_empty()
+                                    || !res.merged_files.is_empty()
+                                    || !res.pushed_files.is_empty()
+                                    || !res.conflict_files.is_empty()
+                                {
+                                    let _ = app_c.emit("collab-sync-result", res);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

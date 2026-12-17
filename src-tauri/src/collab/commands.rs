@@ -1,0 +1,813 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use futures_lite::StreamExt;
+use iroh::endpoint::Connection;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::BlobsProtocol;
+use iroh_docs::protocol::Docs;
+use iroh_gossip::api::{Event as GossipEvent, GossipSender};
+use iroh_gossip::net::Gossip;
+use tauri::{AppHandle, Emitter, Manager, State};
+use yrs::updates::encoder::Encode;
+use yrs::{ReadTxn, StateVector, Transact};
+
+use super::crdt::{
+    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
+    new_device_doc, seed_client_id, seed_doc_if_empty,
+};
+use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
+use super::paths::*;
+use super::crdt;
+use super::store::*;
+use super::types::*;
+use super::{
+    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
+    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+};
+
+#[tauri::command]
+pub async fn collab_get_state(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    device_name: Option<String>,
+    avatar_id: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    *engine.inner.active_vault.write().await = Some(vault_path.clone());
+    if let Some(name) = device_name {
+        if !name.trim().is_empty() {
+            *engine.inner.local_device_name.write().await = name.trim().to_string();
+        }
+    }
+    if let Some(avatar) = avatar_id {
+        if !avatar.trim().is_empty() {
+            *engine.inner.local_avatar_id.write().await = avatar.trim().to_string();
+        }
+    }
+
+    let node = engine.ensure_node(&app).await?;
+    engine.start_background_loop(&app);
+
+    let eng_c = engine.inner.clone();
+    let app_c = app.clone();
+    let vp_c = vault_path.clone();
+    tauri::async_runtime::spawn(async move {
+        let eng = CollabEngine { inner: eng_c };
+        eng.ensure_all_shares_ready(&app_c, &vp_c).await;
+    });
+
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_save_share(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    mut share: ShareEntry,
+) -> Result<CollabStateResponse, String> {
+    *engine.inner.active_vault.write().await = Some(vault_path.clone());
+    let node = engine.ensure_node(&app).await?;
+    engine.start_background_loop(&app);
+
+    if share.topic_id.trim().is_empty() {
+        share.topic_id = deterministic_topic_hex(&share.id);
+    }
+    if share.owner_node_id.trim().is_empty() {
+        share.owner_node_id = node.node_id_str.clone();
+    }
+    if share.owner_name.trim().is_empty() {
+        share.owner_name = engine.inner.local_device_name.read().await.clone();
+    }
+    if share.created_at == 0 {
+        share.created_at = now_unix_secs();
+    }
+
+    let mut state = load_collab_file(&vault_path)?;
+    let mut removed_peers: Vec<String> = Vec::new();
+
+    if let Some(idx) = state.shares.iter().position(|s| s.id == share.id) {
+        let prev = &state.shares[idx];
+        if share.namespace_id.is_empty() {
+            share.namespace_id = prev.namespace_id.clone();
+        }
+        if share.doc_ticket.is_empty() {
+            share.doc_ticket = prev.doc_ticket.clone();
+        }
+        if share.owner_author_id.is_empty() {
+            share.owner_author_id = prev.owner_author_id.clone();
+        }
+        if share.owner_node_id == node.node_id_str {
+            for old_p in &prev.peers {
+                if old_p.node_id != node.node_id_str
+                    && !share.peers.iter().any(|np| np.node_id == old_p.node_id)
+                {
+                    removed_peers.push(old_p.node_id.clone());
+                }
+            }
+        }
+        state.shares[idx] = share.clone();
+    } else {
+        state.shares.push(share.clone());
+    }
+    save_collab_file(&vault_path, &state)?;
+
+    if share.owner_node_id == node.node_id_str {
+        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &share.id).await {
+            let _ = engine
+                .publish_members_manifest(&doc, node.my_author, &updated_share)
+                .await;
+            let _ = engine.ensure_topic_sender(&app, &updated_share).await;
+        }
+        for peer_id in removed_peers {
+            if let Ok(peer_ep) = peer_id.parse::<EndpointId>() {
+                let node_c = node.clone();
+                let req = SyncWireRequest::ShareRevoked {
+                    share_id: share.id.clone(),
+                    owner_node_id: node.node_id_str.clone(),
+                };
+                tauri::async_runtime::spawn(async move {
+                    let _ = CollabEngine::send_request_with_timeout(&node_c, peer_ep, &req, 5_000)
+                        .await;
+                });
+            }
+        }
+    } else {
+        let _ = engine.ensure_share_doc(&app, &vault_path, &share.id).await;
+    }
+
+    let eng_c = engine.inner.clone();
+    let app_c = app.clone();
+    let vp_c = vault_path.clone();
+    let sid_c = share.id.clone();
+    tauri::async_runtime::spawn(async move {
+        let eng = CollabEngine { inner: eng_c };
+        let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
+    });
+
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = app.emit("collab-state-changed", resp.clone());
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_delete_share(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+) -> Result<CollabStateResponse, String> {
+    let node = engine.ensure_node(&app).await?;
+    let mut state = load_collab_file(&vault_path)?;
+    if let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() {
+        if share.owner_node_id == node.node_id_str {
+            for peer in &share.peers {
+                if peer.node_id != node.node_id_str {
+                    if let Ok(peer_ep) = peer.node_id.parse::<EndpointId>() {
+                        let node_c = node.clone();
+                        let req = SyncWireRequest::ShareRevoked {
+                            share_id: share.id.clone(),
+                            owner_node_id: node.node_id_str.clone(),
+                        };
+                        tauri::async_runtime::spawn(async move {
+                            let _ = CollabEngine::send_request_with_timeout(
+                                &node_c,
+                                peer_ep,
+                                &req,
+                                5_000,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+    state.shares.retain(|s| s.id != share_id);
+    state.pending_requests.retain(|r| r.share_id != share_id);
+    state.outgoing_joins.retain(|j| j.share_id != share_id);
+    state.incoming_offers.retain(|o| o.share_id != share_id);
+    save_collab_file(&vault_path, &state)?;
+
+    engine
+        .inner
+        .iroh_docs
+        .lock()
+        .await
+        .remove(&(vault_path.clone(), share_id.clone()));
+    engine
+        .inner
+        .subscribed_docs
+        .lock()
+        .await
+        .remove(&(vault_path.clone(), share_id));
+
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = app.emit("collab-state-changed", resp.clone());
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_request_join(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    invite: String,
+    device_name: String,
+) -> Result<CollabStateResponse, String> {
+    *engine.inner.active_vault.write().await = Some(vault_path.clone());
+    if !device_name.trim().is_empty() {
+        *engine.inner.local_device_name.write().await = device_name.trim().to_string();
+    }
+    let node = engine.ensure_node(&app).await?;
+    let payload = parse_invite(&invite)?;
+    if payload.owner_node_id == node.node_id_str {
+        return Err("Cannot join your own share invite".to_string());
+    }
+
+    let mut state = load_collab_file(&vault_path)?;
+    let join = OutgoingJoin {
+        share_id: payload.id.clone(),
+        share_name: payload.name.clone(),
+        scope: payload.scope.clone(),
+        target_path: payload.target_path.clone(),
+        topic_id: payload.topic_id.clone(),
+        owner_node_id: payload.owner_node_id.clone(),
+        owner_name: payload.owner_name.clone(),
+        pairing_code: pairing_code(&payload.id, &payload.owner_node_id, &node.node_id_str),
+        status: "waiting".to_string(),
+        local_path: String::new(),
+        last_error: String::new(),
+        created_at: now_unix_secs(),
+        namespace_id: String::new(),
+        doc_ticket: String::new(),
+        owner_author_id: String::new(),
+        peers: Vec::new(),
+    };
+    state
+        .outgoing_joins
+        .retain(|j| j.share_id != join.share_id);
+    state.outgoing_joins.push(join.clone());
+
+    let owner_ep = payload
+        .owner_node_id
+        .parse::<EndpointId>()
+        .map_err(|e| format!("Invalid owner node id: {e}"))?;
+    let req = SyncWireRequest::JoinRequest {
+        share_id: payload.id.clone(),
+        requester_node_id: node.node_id_str.clone(),
+        requester_name: if device_name.trim().is_empty() {
+            "Device".to_string()
+        } else {
+            device_name.trim().to_string()
+        },
+    };
+
+    match CollabEngine::send_request(&node, owner_ep, &req).await {
+        Ok(resp @ SyncWireResponse::JoinAccepted { .. }) => {
+            engine.apply_join_accepted(&mut state, &join, &resp);
+        }
+        Ok(SyncWireResponse::JoinPending { pairing_code }) => {
+            if let Some(j) = state
+                .outgoing_joins
+                .iter_mut()
+                .find(|x| x.share_id == join.share_id)
+            {
+                j.pairing_code = pairing_code;
+                j.status = "waiting".to_string();
+            }
+        }
+        Ok(SyncWireResponse::JoinRejected) => {
+            if let Some(j) = state
+                .outgoing_joins
+                .iter_mut()
+                .find(|x| x.share_id == join.share_id)
+            {
+                j.status = "rejected".to_string();
+                j.last_error = "Join request was rejected".to_string();
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            if let Some(j) = state
+                .outgoing_joins
+                .iter_mut()
+                .find(|x| x.share_id == join.share_id)
+            {
+                j.last_error = err;
+            }
+        }
+    }
+
+    save_collab_file(&vault_path, &state)?;
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = app.emit("collab-state-changed", resp.clone());
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_join_status(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    device_name: String,
+) -> Result<CollabStateResponse, String> {
+    if !device_name.trim().is_empty() {
+        *engine.inner.local_device_name.write().await = device_name.trim().to_string();
+    }
+    let node = engine.ensure_node(&app).await?;
+    engine.poll_outgoing_joins(&app, &vault_path).await;
+    engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await
+}
+
+#[tauri::command]
+pub async fn collab_respond_join(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    request_id: String,
+    accept: bool,
+) -> Result<CollabStateResponse, String> {
+    let node = engine.ensure_node(&app).await?;
+    let mut state = load_collab_file(&vault_path)?;
+    let Some(idx) = state.pending_requests.iter().position(|r| r.id == request_id) else {
+        return Err("Join request not found".to_string());
+    };
+    let req_item = state.pending_requests.remove(idx);
+
+    if accept {
+        clear_removed_trusted(&mut state, &req_item.requester_node_id);
+        upsert_trusted_device(
+            &mut state,
+            &req_item.requester_node_id,
+            &req_item.requester_name,
+            "",
+        );
+        if let Some(share) = state.shares.iter_mut().find(|s| s.id == req_item.share_id) {
+            if !share
+                .peers
+                .iter()
+                .any(|p| p.node_id == req_item.requester_node_id)
+            {
+                share.peers.push(SharePeerPermission {
+                    node_id: req_item.requester_node_id.clone(),
+                    name: if req_item.requester_name.is_empty() {
+                        "Peer".to_string()
+                    } else {
+                        req_item.requester_name.clone()
+                    },
+                    role: "editor".to_string(),
+                    allowed_paths: Vec::new(),
+                });
+            }
+        }
+        save_collab_file(&vault_path, &state)?;
+
+        if let Ok((doc, updated_share)) = engine
+            .ensure_share_doc(&app, &vault_path, &req_item.share_id)
+            .await
+        {
+            let _ = engine
+                .publish_members_manifest(&doc, node.my_author, &updated_share)
+                .await;
+            let _ = engine.ensure_topic_sender(&app, &updated_share).await;
+
+            if let Ok(peer_ep) = req_item.requester_node_id.parse::<EndpointId>() {
+                let notify = SyncWireRequest::JoinNotify {
+                    share_id: updated_share.id.clone(),
+                    share_name: updated_share.name.clone(),
+                    scope: updated_share.scope.clone(),
+                    target_path: updated_share.target_path.clone(),
+                    topic_id: updated_share.topic_id.clone(),
+                    owner_node_id: node.node_id_str.clone(),
+                    owner_name: updated_share.owner_name.clone(),
+                    namespace_id: updated_share.namespace_id.clone(),
+                    doc_ticket: updated_share.doc_ticket.clone(),
+                    owner_author_id: updated_share.owner_author_id.clone(),
+                    peers: updated_share.peers.clone(),
+                };
+                let node_c = node.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = CollabEngine::send_request_with_timeout(&node_c, peer_ep, &notify, 8_000)
+                        .await;
+                });
+            }
+        }
+
+        let eng_c = engine.inner.clone();
+        let app_c = app.clone();
+        let vp_c = vault_path.clone();
+        let sid_c = req_item.share_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let eng = CollabEngine { inner: eng_c };
+            let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
+        });
+    } else {
+        save_collab_file(&vault_path, &state)?;
+    }
+
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = app.emit("collab-state-changed", resp.clone());
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_mount_share(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    local_path: String,
+    supersede_share_ids: Option<Vec<String>>,
+    target_vault_path: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    let node = engine.ensure_node(&app).await?;
+    let clean_mount = clean_rel(&local_path);
+    let mut state = load_collab_file(&vault_path)?;
+
+    if let Some(dest_vault) = target_vault_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let idx = state
+            .shares
+            .iter()
+            .position(|s| s.id == share_id)
+            .ok_or_else(|| "Share not found".to_string())?;
+        let mut moved_share = state.shares.remove(idx);
+        moved_share.local_root = clean_mount.clone();
+        state.outgoing_joins.retain(|j| j.share_id != share_id);
+        let owner_device = state
+            .trusted_devices
+            .iter()
+            .find(|d| d.node_id == moved_share.owner_node_id)
+            .cloned();
+        save_collab_file(&vault_path, &state)?;
+
+        let mut dest_state = load_collab_file(dest_vault).unwrap_or_default();
+        if let Some(dev) = owner_device {
+            if !dest_state.trusted_devices.iter().any(|d| d.node_id == dev.node_id) {
+                dest_state.trusted_devices.push(dev);
+            }
+        }
+        dest_state.shares.retain(|s| s.id != share_id);
+        dest_state.shares.push(moved_share.clone());
+        let mount_base = share_base_dir(dest_vault, &moved_share, &node.node_id_str)?;
+        fs::create_dir_all(&mount_base)
+            .map_err(|e| format!("Failed to create mount folder: {e}"))?;
+        save_collab_file(dest_vault, &dest_state)?;
+
+        *engine.inner.active_vault.write().await = Some(dest_vault.to_string());
+        engine.ensure_all_shares_ready(&app, dest_vault).await;
+        let _ = engine.sync_share_internal(&app, dest_vault, &share_id).await;
+        let resp = engine
+            .state_response_full(dest_vault, &node.node_id_str)
+            .await?;
+        let _ = app.emit("collab-state-changed", resp.clone());
+        return Ok(resp);
+    }
+
+    if let Some(supersede) = supersede_share_ids {
+        let sup_set: HashSet<String> = supersede.into_iter().collect();
+        state.shares.retain(|s| s.id == share_id || !sup_set.contains(&s.id));
+    }
+
+    let Some(share) = state.shares.iter_mut().find(|s| s.id == share_id) else {
+        return Err("Share not found".to_string());
+    };
+    share.local_root = clean_mount.clone();
+    let mount_base = share_base_dir(&vault_path, share, &node.node_id_str)?;
+    fs::create_dir_all(&mount_base).map_err(|e| format!("Failed to create mount folder: {e}"))?;
+
+    for join in &mut state.outgoing_joins {
+        if join.share_id == share_id {
+            join.status = "mounted".to_string();
+        }
+    }
+    save_collab_file(&vault_path, &state)?;
+
+    let _ = engine.sync_share_internal(&app, &vault_path, &share_id).await;
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = app.emit("collab-state-changed", resp.clone());
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn collab_set_open_file(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+) -> Result<(), String> {
+    *engine.inner.active_vault.write().await = Some(vault_path.clone());
+    let node = engine.ensure_node(&app).await?;
+    let state = load_collab_file(&vault_path)?;
+    let prev_shares: Vec<String> = {
+        let presence = engine.inner.presence.lock().await;
+        presence.keys().cloned().collect()
+    };
+    let mut active_shares: Vec<(String, String)> = Vec::new();
+    {
+        let mut presence = engine.inner.presence.lock().await;
+        presence.clear();
+        if !rel_path.is_empty() {
+            for share in &state.shares {
+                if is_share_pending_mount(&state, share, &node.node_id_str) {
+                    continue;
+                }
+                let root = local_root_for_share(share, &node.node_id_str);
+                let inside = match share.scope {
+                    ShareScope::Vault => true,
+                    ShareScope::Folder => {
+                        rel_path == root || rel_path.starts_with(&format!("{root}/"))
+                    }
+                    ShareScope::File => {
+                        let target = clean_rel(&share.target_path);
+                        rel_path == target
+                            || (!root.is_empty() && rel_path == format!("{root}/{target}"))
+                    }
+                };
+                if inside {
+                    let share_rel = if share.scope == ShareScope::File {
+                        clean_rel(&share.target_path)
+                    } else if root.is_empty() {
+                        rel_path.clone()
+                    } else {
+                        rel_path
+                            .strip_prefix(&format!("{root}/"))
+                            .unwrap_or(&rel_path)
+                            .to_string()
+                    };
+                    presence.insert(share.id.clone(), share_rel.clone());
+                    active_shares.push((share.id.clone(), share_rel));
+                }
+            }
+        }
+    }
+    for old_sid in prev_shares {
+        if !active_shares.iter().any(|(sid, _)| sid == &old_sid) {
+            engine
+                .broadcast_presence(&app, &vault_path, &old_sid, "")
+                .await;
+        }
+    }
+    for (share_id, rel) in active_shares {
+        engine
+            .broadcast_presence(&app, &vault_path, &share_id, &rel)
+            .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn collab_open_doc(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    share_rel_path: String,
+    seed_content: String,
+) -> Result<CollabDocInit, String> {
+    let clean_p = clean_rel(&share_rel_path);
+    let node = engine.ensure_node(&app).await?;
+    let file_state = load_collab_file(&vault_path)?;
+    let share = file_state.shares.iter().find(|s| s.id == share_id).cloned();
+
+    let mut iroh_doc_updates: Vec<Vec<u8>> = Vec::new();
+    let mut peer_updates: Vec<Vec<u8>> = Vec::new();
+    let mut peer_had_doc = false;
+
+    if let Some(ref s) = share {
+        let _ = engine.ensure_topic_sender(&app, s).await;
+        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &share_id).await
+        {
+            iroh_doc_updates = engine
+                .authorized_crdt_updates_for_path(
+                    &app,
+                    &doc,
+                    &updated_share,
+                    node.my_author,
+                    &node.node_id_str,
+                    &clean_p,
+                )
+                .await;
+        }
+
+        let peers = CollabEngine::peer_ids_for_share(s, &node.node_id_str);
+        let my_sv = {
+            let docs = engine.inner.yrs_docs.lock().await;
+            let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
+            docs.get(&key)
+                .map(|d| {
+                    use yrs::updates::encoder::Encode;
+                    d.transact().state_vector().encode_v1()
+                })
+                .unwrap_or_else(|| {
+                    use yrs::updates::encoder::Encode;
+                    StateVector::default().encode_v1()
+                })
+        };
+        let req = SyncWireRequest::CollabDocSync {
+            share_id: share_id.clone(),
+            rel_path: clean_p.clone(),
+            state_vector_b64: BASE64.encode(my_sv),
+        };
+        for peer in peers {
+            if let Ok(SyncWireResponse::CollabDocState {
+                has_doc: true,
+                update_b64,
+                ..
+            }) = CollabEngine::send_request_with_timeout(&node, peer, &req, 4_000).await
+            {
+                peer_had_doc = true;
+                if let Ok(bytes) = BASE64.decode(&update_b64) {
+                    if !bytes.is_empty() {
+                        peer_updates.push(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
+    let is_dirty = engine.inner.dirty_crdt_docs.lock().await.contains(&key);
+    let has_local = engine.inner.yrs_docs.lock().await.contains_key(&key);
+    let doc = engine
+        .get_or_open_yrs_doc(&vault_path, &share_id, &clean_p, &node.node_id_str)
+        .await;
+
+    let mut applied_remote = false;
+    if !iroh_doc_updates.is_empty() {
+        crdt::apply_updates(&doc, &iroh_doc_updates);
+        applied_remote = true;
+    }
+    if !peer_updates.is_empty() {
+        crdt::apply_updates(&doc, &peer_updates);
+        applied_remote = true;
+    }
+
+    if !applied_remote && !peer_had_doc {
+        if !has_local && crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() {
+            crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &seed_content);
+        } else if has_local && !is_dirty {
+            let existing_str = crdt::doc_text(&doc);
+            let disk_hash = hex::encode(blake3::hash(seed_content.as_bytes()).as_bytes());
+            let prev_hash = engine
+                .inner
+                .last_disk_text_hashes
+                .lock()
+                .await
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            if existing_str != seed_content && (prev_hash.is_empty() || prev_hash != disk_hash) {
+                crdt::apply_text_diff(&doc, &seed_content);
+                engine
+                    .inner
+                    .last_disk_text_hashes
+                    .lock()
+                    .await
+                    .insert(key.clone(), disk_hash);
+                engine.inner.dirty_crdt_docs.lock().await.insert(key);
+            }
+        }
+    }
+
+    use yrs::updates::encoder::Encode;
+    let txn = doc.transact();
+    let sv = yrs::ReadTxn::state_vector(&txn);
+    let update = yrs::ReadTxn::encode_state_as_update_v1(&txn, &StateVector::default());
+    Ok(CollabDocInit {
+        state_vector_b64: BASE64.encode(sv.encode_v1()),
+        update_b64: BASE64.encode(update),
+    })
+}
+
+#[tauri::command]
+pub async fn collab_send_doc_update(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    share_id: String,
+    update_b64: String,
+) -> Result<(), String> {
+    let clean_p = clean_rel(&rel_path);
+    let node = engine.ensure_node(&app).await?;
+    if let Ok(bytes) = BASE64.decode(&update_b64) {
+        let doc = engine
+            .get_or_open_yrs_doc(&vault_path, &share_id, &clean_p, &node.node_id_str)
+            .await;
+        crdt::apply_updates(&doc, &[bytes]);
+        engine
+            .inner
+            .dirty_crdt_docs
+            .lock()
+            .await
+            .insert((vault_path.clone(), share_id.clone(), clean_p.clone()));
+    }
+
+    let file_state = load_collab_file(&vault_path)?;
+    let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
+        return Ok(());
+    };
+    let msg = GossipMessage::DocUpdate {
+        share_id,
+        rel_path: clean_p,
+        sender_id: node.node_id_str.clone(),
+        update_b64,
+    };
+    engine.broadcast_live_message(&app, share, msg).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn collab_send_awareness(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    share_id: String,
+    update_b64: String,
+) -> Result<(), String> {
+    let clean_p = clean_rel(&rel_path);
+    let file_state = load_collab_file(&vault_path)?;
+    let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
+        return Ok(());
+    };
+    let node = engine.ensure_node(&app).await?;
+    let msg = GossipMessage::Awareness {
+        share_id,
+        rel_path: clean_p,
+        sender_id: node.node_id_str.clone(),
+        update_b64,
+    };
+    engine.broadcast_live_message(&app, share, msg).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn collab_send_db_cursor(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    table_id: String,
+    row_id: Option<String>,
+    column_id: Option<String>,
+    seq: Option<u64>,
+) -> Result<(), String> {
+    let node = engine.ensure_node(&app).await?;
+    let state = load_collab_file(&vault_path)?;
+    let clean_p = clean_rel(&rel_path);
+    let sender_name = engine.inner.local_device_name.read().await.clone();
+    let seq = seq.unwrap_or(0);
+    for share in &state.shares {
+        if let Some(share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &clean_p) {
+            let msg = GossipMessage::DbCursor {
+                share_id: share.id.clone(),
+                rel_path: share_rel,
+                sender_id: node.node_id_str.clone(),
+                sender_name: sender_name.clone(),
+                table_id: table_id.clone(),
+                row_id: row_id.clone(),
+                column_id: column_id.clone(),
+                seq,
+            };
+            engine.broadcast_live_message(&app, share, msg).await;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn collab_sync_now(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+) -> Result<CollabSyncResult, String> {
+    engine.ping_all_peers(&app, &vault_path).await;
+    engine.rescan_and_sync_share(&app, &vault_path, &share_id).await
+}

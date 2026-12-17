@@ -18,6 +18,7 @@ import { renderMermaidInto } from "$lib/markdown/mermaidUtils";
 import { renderMarkdownToHtml } from "$lib/markdown/renderer";
 import { mount, unmount } from "svelte";
 import DatabaseGrid from "$lib/components/DatabaseGrid.svelte";
+import { dbAbsolutePath, dbCreate } from "$lib/api/database";
 
 /**
  * Shared hydration for `![[...]]` embed placeholders produced by the renderer
@@ -235,28 +236,63 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
     if (kind === "database") {
       const tableRef =
         hashIdx >= 0 ? decodeURIComponent(rawSrc.slice(hashIdx + 1).trim()) : "";
-      bodyEl.replaceChildren(titleNode);
-      const host = document.createElement("div");
-      bodyEl.appendChild(host);
-      const component = mount(DatabaseGrid, {
-        target: host,
-        props: {
-          vaultPath: vp,
-          relPath: src,
-          tableRef,
-          embedded: true,
-          onLayout: opts.onMeasure,
-        },
-      });
-      const doc = embedEl.ownerDocument;
-      if (doc.body) {
-        const observer = new MutationObserver(() => {
-          if (!embedEl.isConnected) {
-            observer.disconnect();
-            void unmount(component);
-          }
+      const mountGrid = (targetRelPath: string) => {
+        bodyEl.replaceChildren(embedTitleEl(embedTitle(kind, rawSrc, targetRelPath)));
+        const host = document.createElement("div");
+        bodyEl.appendChild(host);
+        const component = mount(DatabaseGrid, {
+          target: host,
+          props: {
+            vaultPath: vp,
+            relPath: targetRelPath,
+            tableRef,
+            embedded: true,
+            onLayout: opts.onMeasure,
+          },
         });
-        observer.observe(doc.body, { childList: true, subtree: true });
+        const doc = embedEl.ownerDocument;
+        if (doc.body) {
+          const observer = new MutationObserver(() => {
+            if (!embedEl.isConnected) {
+              observer.disconnect();
+              void unmount(component);
+            }
+          });
+          observer.observe(doc.body, { childList: true, subtree: true });
+        }
+      };
+
+      const existsInVault =
+        vaultFiles.length === 0 ||
+        vaultFiles.some((f) => embedPathKey(f) === embedPathKey(src));
+      if (!existsInVault) {
+        const baseName = resolveTarget.split("/").pop() || "Untitled database.rdb";
+        const fileName = baseName.toLowerCase().endsWith(".rdb") ? baseName : `${baseName}.rdb`;
+        const createRel = resolveTarget.includes("/")
+          ? (resolveTarget.toLowerCase().endsWith(".rdb") ? resolveTarget : `${resolveTarget}.rdb`)
+          : `.riddlenote/databases/${fileName}`;
+        bodyEl.replaceChildren(titleNode);
+        const box = document.createElement("div");
+        box.className = "rn-embed-notice";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "rn-btn-neutral";
+        btn.textContent = `Create database "${fileName}"`;
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            await dbCreate(dbAbsolutePath(vp, createRel));
+            mountGrid(createRel);
+            opts.onMeasure?.();
+          } catch (e) {
+            btn.disabled = false;
+            box.textContent = `Failed to create database: ${String(e)}`;
+          }
+        };
+        box.appendChild(btn);
+        bodyEl.appendChild(box);
+      } else {
+        mountGrid(src);
       }
     } else if (kind === "html") {
       const rawHtml = await readVaultFile(vp, src);

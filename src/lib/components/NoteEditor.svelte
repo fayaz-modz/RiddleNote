@@ -108,6 +108,7 @@
     frontmatterBlock,
   } from "$lib/markdown/frontmatter";
   import { renderFootnoteItemHtml } from "$lib/markdown/renderer";
+  import { remoteTableCaretsExtension } from "$lib/editor/tableWidget";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
@@ -563,6 +564,45 @@
   let activeCollabShareRel = $derived(
     activeCollabShare ? shareRelativePath(activeCollabShare, stableRelPath) : ""
   );
+  let lastPreviewTapAt = 0;
+  let lastPreviewTapX = 0;
+  let lastPreviewTapY = 0;
+
+  function handlePreviewTouchEnd(event: TouchEvent) {
+    if (!isMobile || !isPreview || !onToggleViewMode) return;
+    if (event.changedTouches.length !== 1) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target?.closest(
+        "a, button, input, textarea, select, [role='button'], .rn-db-wrap, [data-rn-wikilink]"
+      )
+    ) {
+      return;
+    }
+    const t = event.changedTouches[0];
+    const now = Date.now();
+    if (
+      now - lastPreviewTapAt < 340 &&
+      Math.hypot(t.clientX - lastPreviewTapX, t.clientY - lastPreviewTapY) < 28
+    ) {
+      lastPreviewTapAt = 0;
+      event.preventDefault();
+      const pos = cmView?.posAtCoords({ x: t.clientX, y: t.clientY }) ?? null;
+      onToggleViewMode();
+      requestAnimationFrame(() => {
+        if (!cmView) return;
+        if (pos !== null) {
+          cmView.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+        }
+        cmView.focus();
+      });
+      return;
+    }
+    lastPreviewTapAt = now;
+    lastPreviewTapX = t.clientX;
+    lastPreviewTapY = t.clientY;
+  }
+
   let rawTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let collabSessionKey = $derived(
     cmView && activeCollabShareId && stableVaultPath && stableRelPath && isMarkdown && !rawCode
@@ -1174,6 +1214,7 @@
         }),
         themeCompartment.of(editorTheme(untrack(() => colorScheme === "dark"))),
         collabCompartment.of([]),
+        remoteTableCaretsExtension,
         modeCompartment.of([
           EditorView.editable.of(!initialPreview),
           EditorState.readOnly.of(initialPreview),
@@ -1439,7 +1480,11 @@
         return;
       }
     } else {
+      const activeEl = document.activeElement;
+      const editorHasFocus =
+        cmView.hasFocus || (activeEl !== null && cmView.dom.contains(activeEl));
       if (
+        (yCollabDocActive && editorHasFocus) ||
         pendingChangeValue !== null ||
         pendingChangeTimer !== null ||
         pendingChangeMaxTimer !== null
@@ -2006,6 +2051,7 @@
         class="rn-cm-host"
         data-rn-pane={isPreview ? "reading-view" : "live-editor"}
         bind:this={cmHostEl}
+        ontouchend={handlePreviewTouchEnd}
         onclick={(event) => {
           const target = event.target as HTMLElement | null;
           if (

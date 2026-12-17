@@ -1,7 +1,7 @@
 import { completionStatus } from "@codemirror/autocomplete";
 import { redo, undo } from "@codemirror/commands";
-import { Transaction } from "@codemirror/state";
-import { EditorView, WidgetType } from "@codemirror/view";
+import { StateEffect, StateField, Transaction } from "@codemirror/state";
+import { EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import katex from "katex";
 import { readVaultBinaryDataUrl } from "$lib/api/vault";
 import {
@@ -44,12 +44,53 @@ interface CellRangeSelection {
   endCol: number;
 }
 
+export interface RemoteDocCaret {
+  clientId: number;
+  name: string;
+  color: string;
+  colorLight?: string;
+  head: number;
+  anchor: number;
+}
+
+export const setRemoteDocCaretsEffect = StateEffect.define<RemoteDocCaret[]>();
+
+export const remoteDocCaretsField = StateField.define<RemoteDocCaret[]>({
+  create: () => [],
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setRemoteDocCaretsEffect)) return e.value;
+    }
+    return value;
+  },
+});
+
+const remoteTableCaretPlugin = ViewPlugin.fromClass(
+  class {
+    update(vu: ViewUpdate) {
+      const caretsChanged = vu.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(setRemoteDocCaretsEffect))
+      );
+      if (!caretsChanged && !vu.docChanged && !vu.geometryChanged) return;
+      for (const el of vu.view.dom.querySelectorAll<HTMLElement>(".cm-rn-table-widget")) {
+        controllers.get(el)?.renderRemoteCarets();
+      }
+    }
+  }
+);
+
+export const remoteTableCaretsExtension = [
+  remoteDocCaretsField,
+  remoteTableCaretPlugin,
+];
+
 interface TableController {
   syncFromWidget: (next: TableWidget, view: EditorView) => void;
   enterFromOutside: (
     direction: "down" | "up" | "left" | "right",
     clientX: number | null
   ) => boolean;
+  renderRemoteCarets: () => void;
   destroy: () => void;
 }
 
@@ -751,8 +792,12 @@ export class TableWidget extends WidgetType {
     const selectionBox = document.createElement("div");
     selectionBox.className = "cm-rn-table-selection-box";
     selectionBox.hidden = true;
+    const remoteCaretLayer = document.createElement("div");
+    remoteCaretLayer.className = "cm-rn-table-remote-carets";
+    remoteCaretLayer.setAttribute("aria-hidden", "true");
     tableWrap.appendChild(table);
     tableWrap.appendChild(selectionBox);
+    tableWrap.appendChild(remoteCaretLayer);
     scroll.appendChild(tableWrap);
     wrap.appendChild(scroll);
 
@@ -2913,6 +2958,9 @@ export class TableWidget extends WidgetType {
                 const cols = table.querySelectorAll("col");
                 if (!cols.length) {
                   render();
+    requestAnimationFrame(() => {
+      if (wrap.isConnected) renderRemoteCarets();
+    });
                   return;
                 }
                 if (cols[index]) {
@@ -3113,6 +3161,123 @@ export class TableWidget extends WidgetType {
       applyRangeClasses();
     };
 
+    const renderRemoteCarets = () => {
+      remoteCaretLayer.replaceChildren();
+      const carets = view.state.field(remoteDocCaretsField, false) ?? [];
+      if (carets.length === 0) return;
+      const range = tableRange();
+      const matching = carets.filter(
+        (c) =>
+          (c.head >= range.from && c.head <= range.to) ||
+          (c.anchor >= range.from && c.anchor <= range.to)
+      );
+      if (matching.length === 0) return;
+      const spans = parseRowSpans(currentSource, range.from);
+      const wrapRect = tableWrap.getBoundingClientRect();
+      if (wrapRect.width === 0 && wrapRect.height === 0) return;
+
+      const locateDocPos = (
+        pos: number
+      ): { row: number; col: number; offset: number; cell: HTMLElement } | null => {
+        for (let r = 0; r < spans.length; r += 1) {
+          for (let c = 0; c < spans[r].length; c += 1) {
+            const sp = spans[r][c];
+            if (pos >= sp.rawFrom && pos <= sp.rawTo) {
+              const cell = cellMap.get(`${r}:${c}`);
+              if (!cell) return null;
+              const rawOffset = Math.max(0, Math.min(sp.mdText.length, pos - sp.from));
+              const plainOffset = sp.mdText.slice(0, rawOffset).replace(/\\\|/g, "|").length;
+              return { row: r, col: c, offset: plainOffset, cell };
+            }
+          }
+        }
+        return null;
+      };
+
+      for (const caret of matching) {
+        const headLoc = locateDocPos(caret.head);
+        if (!headLoc) continue;
+
+        if (caret.anchor !== caret.head) {
+          const anchorLoc = locateDocPos(caret.anchor);
+          if (
+            anchorLoc &&
+            anchorLoc.row === headLoc.row &&
+            anchorLoc.col === headLoc.col
+          ) {
+            try {
+              const startPt = cellOffsetToDomPoint(
+                headLoc.cell,
+                Math.min(anchorLoc.offset, headLoc.offset)
+              );
+              const endPt = cellOffsetToDomPoint(
+                headLoc.cell,
+                Math.max(anchorLoc.offset, headLoc.offset)
+              );
+              const selRange = document.createRange();
+              selRange.setStart(startPt.node, startPt.offset);
+              selRange.setEnd(endPt.node, endPt.offset);
+              for (const rect of selRange.getClientRects()) {
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                const selBox = document.createElement("div");
+                selBox.className = "cm-rn-table-remote-sel";
+                selBox.style.left = `${rect.left - wrapRect.left + tableWrap.scrollLeft}px`;
+                selBox.style.top = `${rect.top - wrapRect.top + tableWrap.scrollTop}px`;
+                selBox.style.width = `${rect.width}px`;
+                selBox.style.height = `${rect.height}px`;
+                selBox.style.backgroundColor = caret.colorLight || `${caret.color}33`;
+                remoteCaretLayer.appendChild(selBox);
+              }
+            } catch {
+              // ignore invalid DOM range
+            }
+          }
+        }
+
+        let left = 0;
+        let top = 0;
+        let height = 18;
+        let positioned = false;
+        try {
+          const pt = cellOffsetToDomPoint(headLoc.cell, headLoc.offset);
+          const r = document.createRange();
+          r.setStart(pt.node, pt.offset);
+          r.collapse(true);
+          const rect = r.getBoundingClientRect();
+          if (rect.height > 0 && (rect.left > 0 || rect.top > 0)) {
+            left = rect.left - wrapRect.left + tableWrap.scrollLeft;
+            top = rect.top - wrapRect.top + tableWrap.scrollTop;
+            height = Math.max(14, rect.height);
+            positioned = true;
+          }
+        } catch {
+          // fallback below
+        }
+        if (!positioned) {
+          const cellRect = headLoc.cell.getBoundingClientRect();
+          left = cellRect.left - wrapRect.left + tableWrap.scrollLeft + 8;
+          top = cellRect.top - wrapRect.top + tableWrap.scrollTop + 6;
+          height = Math.max(14, cellRect.height - 12);
+        }
+
+        const caretEl = document.createElement("div");
+        caretEl.className = "cm-rn-table-remote-caret";
+        caretEl.style.left = `${left}px`;
+        caretEl.style.top = `${top}px`;
+        caretEl.style.height = `${height}px`;
+        caretEl.style.borderLeftColor = caret.color;
+
+        if (caret.name) {
+          const label = document.createElement("div");
+          label.className = "cm-rn-table-remote-label";
+          label.textContent = caret.name;
+          label.style.backgroundColor = caret.color;
+          caretEl.appendChild(label);
+        }
+        remoteCaretLayer.appendChild(caretEl);
+      }
+    };
+
     controllers.set(wrap, {
       syncFromWidget(next: TableWidget) {
         currentFrom = next.from;
@@ -3149,6 +3314,9 @@ export class TableWidget extends WidgetType {
         model = parseTable(currentSource);
         activeCellSpan = null;
         render();
+    requestAnimationFrame(() => {
+      if (wrap.isConnected) renderRemoteCarets();
+    });
         if (wasFocused) {
           restoreSelectionFromCM();
         } else {
@@ -3193,6 +3361,7 @@ export class TableWidget extends WidgetType {
           clientX
         );
       },
+      renderRemoteCarets,
       destroy() {
         for (const el of wrap.querySelectorAll<HTMLElement>("[data-rn-exec-kind]")) {
           (el as HTMLElement & { __rnExecCleanup?: () => void }).__rnExecCleanup?.();
@@ -3205,6 +3374,9 @@ export class TableWidget extends WidgetType {
     });
 
     render();
+    requestAnimationFrame(() => {
+      if (wrap.isConnected) renderRemoteCarets();
+    });
     if (currentExternalSelect) {
       applyExternalSelection(currentExternalSelect);
     } else if (!readOnly && view.hasFocus) {

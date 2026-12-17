@@ -111,3 +111,42 @@ pub fn share_rel_to_vault_rel(
         format!("{local_root}/{clean}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::types::ShareScope;
+
+    fn sample_share(scope: ShareScope, target: &str, local_root: &str) -> ShareEntry {
+        ShareEntry {
+            id: "s1".to_string(),
+            name: "Shared".to_string(),
+            scope,
+            target_path: target.to_string(),
+            local_root: local_root.to_string(),
+            owner_node_id: "owner".to_string(),
+            owner_name: "Owner".to_string(),
+            owner_author_id: String::new(),
+            namespace_id: String::new(),
+            doc_ticket: String::new(),
+            peers: Vec::new(),
+            topic_id: String::new(),
+            share_media: false,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn share_rel_roundtrips_for_owner_and_receiver() {
+        let share = sample_share(ShareScope::Folder, "Projects/Alpha", "Mounted/Alpha");
+        assert_eq!(
+            vault_rel_to_share_rel(&share, "owner", "Projects/Alpha/note.md"),
+            Some("note.md".to_string())
+        );
+        assert_eq!(
+            share_rel_to_vault_rel(&share, "peer", "note.md"),
+            "Mounted/Alpha/note.md".to_string()
+        );
+        assert_eq!(vault_rel_to_share_rel(&share, "peer", "Other/note.md"), None);
+    }
+}

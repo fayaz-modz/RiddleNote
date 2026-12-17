@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
   import {
     AlertDialog,
@@ -93,6 +93,21 @@
     type DbColumn,
     type DbSchema,
   } from "$lib/api/database";
+  import { listen } from "@tauri-apps/api/event";
+  import { collabSendDbCursor } from "$lib/api/collab";
+  import {
+    collabStore,
+    findShareForPath,
+    getPeerDisplayName,
+    shareLocalPath,
+  } from "$lib/collab/collab.svelte";
+
+  const PEER_COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2"];
+  function peerCursorColor(id: string): string {
+    let h = 0;
+    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
+    return PEER_COLORS[Math.abs(h) % PEER_COLORS.length];
+  }
   import { clampFixedMenu } from "$lib/utils/clampMenu";
   import { parseDbClipboardGrid } from "$lib/utils/clipboardGrid";
   import { readClipboardText, writeClipboardText } from "$lib/utils/clipboard";
@@ -253,6 +268,127 @@
   let cellDragCleanup: (() => void) | null = null;
   let cellCtxMenu = $state<CellCtxMenu | null>(null);
   let cellCtxMenuEl = $state<HTMLElement | null>(null);
+
+  type RemoteDbCursor = {
+    senderId: string;
+    name: string;
+    color: string;
+    tableId: string;
+    rowId: string;
+    columnId: string;
+    seq: number;
+    seenAt: number;
+  };
+  let remoteDbCursors = $state<Record<string, RemoteDbCursor>>({});
+  const remoteDbCursorSeq: Record<string, number> = {};
+  let localDbCursorSeq = 0;
+
+  $effect(() => {
+    const vp = vaultPath;
+    const rp = relPath;
+    const share = findShareForPath(rp);
+    const shareId = share?.id;
+    if (!vp || !rp || !share || !shareId) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    const pruneTimer = setInterval(() => {
+      const onlineIds = new Set(
+        collabStore.peerStatuses.filter((p) => p.online).map((p) => p.nodeId)
+      );
+      let changed = false;
+      const next: Record<string, RemoteDbCursor> = {};
+      for (const [k, v] of Object.entries(remoteDbCursors)) {
+        if (onlineIds.size === 0 || onlineIds.has(v.senderId)) next[k] = v;
+        else changed = true;
+      }
+      if (changed) remoteDbCursors = next;
+    }, 5_000);
+
+    void listen<{
+      shareId: string;
+      relPath: string;
+      senderId: string;
+      senderName: string;
+      tableId: string;
+      rowId: string | null;
+      columnId: string | null;
+      seq?: number;
+    }>("collab-db-cursor", (ev) => {
+      if (cancelled || ev.payload.shareId !== shareId) return;
+      const curShare = untrack(() => findShareForPath(rp)) ?? share;
+      const localMapped = shareLocalPath(curShare, ev.payload.relPath);
+      if (
+        ev.payload.relPath !== rp &&
+        localMapped !== rp &&
+        ev.payload.relPath.toLowerCase() !== rp.toLowerCase()
+      ) {
+        return;
+      }
+      const seq = ev.payload.seq ?? 0;
+      const prevSeq = remoteDbCursorSeq[ev.payload.senderId] ?? 0;
+      if (seq > 0 && prevSeq > 0 && seq < prevSeq) {
+        return;
+      }
+      if (seq > 0) {
+        remoteDbCursorSeq[ev.payload.senderId] = seq;
+      }
+      if (!ev.payload.rowId || !ev.payload.columnId) {
+        const next = { ...remoteDbCursors };
+        delete next[ev.payload.senderId];
+        remoteDbCursors = next;
+        return;
+      }
+      const color = peerCursorColor(ev.payload.senderId);
+      remoteDbCursors = {
+        ...remoteDbCursors,
+        [ev.payload.senderId]: {
+          senderId: ev.payload.senderId,
+          name: getPeerDisplayName(ev.payload.senderId, ev.payload.senderName),
+          color,
+          tableId: ev.payload.tableId,
+          rowId: ev.payload.rowId,
+          columnId: ev.payload.columnId,
+          seq,
+          seenAt: Date.now(),
+        },
+      };
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      clearInterval(pruneTimer);
+      unlisten?.();
+    };
+  });
+
+  onDestroy(() => {
+    const tid = currentTable?.tableId ?? "";
+    if (vaultPath && relPath && tid && findShareForPath(relPath)) {
+      localDbCursorSeq += 1;
+      void collabSendDbCursor(vaultPath, relPath, tid, null, null, localDbCursorSeq).catch(
+        () => {}
+      );
+    }
+  });
+
+  let lastSentDbCursorKey = "";
+
+  $effect(() => {
+    const vp = vaultPath;
+    const rp = relPath;
+    const tid = currentTable?.tableId;
+    if (!vp || !rp || !tid || !findShareForPath(rp)) return;
+    const rowId = editing?.rowId ?? (activeCell ? rows[activeCell.row]?.rowId ?? null : null);
+    const colId = editing?.columnId ?? (activeCell ? columns[activeCell.col]?.columnId ?? null : null);
+    const key = `${vp}|${rp}|${tid}|${rowId ?? ""}|${colId ?? ""}`;
+    if (key === lastSentDbCursorKey) return;
+    lastSentDbCursorKey = key;
+    localDbCursorSeq += 1;
+    void collabSendDbCursor(vp, rp, tid, rowId, colId, localDbCursorSeq).catch(() => {});
+  });
 
   // ---- Undo/redo history (cell edits + row insert/delete) ----
   type CellChange = { rowId: string; columnId: string; before: unknown; after: unknown };
@@ -720,9 +856,18 @@
   }
 
   function focusEditContainer(node: HTMLElement, pos: { x: number; y: number }) {
-    queueMicrotask(() => {
+    const focusNow = () => {
       const field = node.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
       if (field) focusEdit(field, pos);
+    };
+    void tick().then(() => {
+      focusNow();
+      requestAnimationFrame(() => {
+        const field = node.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
+        if (field && document.activeElement !== field) {
+          focusEdit(field, pos);
+        }
+      });
     });
   }
 
@@ -1289,10 +1434,10 @@
       !!target.closest(".rn-db-cell-editor") &&
       editing?.rowId === rows[r]?.rowId &&
       editing?.columnId === columns[c]?.columnId;
-    if (
-      !inThisEditor &&
-      target.closest("button, input, textarea, select, [contenteditable='true']")
-    ) {
+    const hitInteractive = target.closest(
+      "button, input, textarea, select, [contenteditable='true']"
+    );
+    if (!inThisEditor && hitInteractive && wrapEl?.contains(hitInteractive)) {
       return;
     }
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -2287,6 +2432,21 @@
 <div
   bind:this={wrapEl}
   class="rn-db-wrap"
+  onfocusout={() => {
+    queueMicrotask(() => {
+      const active = document.activeElement;
+      if (
+        active &&
+        active !== document.body &&
+        !wrapEl?.contains(active) &&
+        !editing &&
+        !datePopup &&
+        !cellCtxMenu
+      ) {
+        activeCell = null;
+      }
+    });
+  }}
   class:is-cell-selecting={selectingCells}
   data-rn-database={relPath}
   data-rn-embedded={embedded ? "true" : undefined}
@@ -2443,10 +2603,18 @@
                 {@const cellBox = rangeBoxOf()}
                 {@const inRange = cellBox ? isInBox(cellBox, rowIndex, colIndex) : false}
                 {@const isActiveCell = activeCell?.row === rowIndex && activeCell?.col === colIndex}
+                {@const remoteHere = Object.values(remoteDbCursors).find(
+                  (rc) =>
+                    rc.tableId === currentTable?.tableId &&
+                    rc.rowId === row.rowId &&
+                    rc.columnId === col.columnId
+                )}
                 <td
                   class="rn-db-cell{col.kind === "int" || col.kind === "real" ? " rn-db-num" : ""}{col.kind === "bool" || col.kind === "checkbox" ? " rn-db-bool" : ""}"
                   class:rn-db-cell-selected={inRange}
                   class:rn-db-cell-active={isActiveCell}
+                  class:rn-db-cell-remote={!!remoteHere}
+                  style={remoteHere ? `--rn-remote-color: ${remoteHere.color};` : undefined}
                   data-rn-row={rowIndex}
                   data-rn-col={colIndex}
                   title={isEditing ? undefined : cellText(col, row.values[col.columnId])}
@@ -2455,11 +2623,10 @@
                   onclick={(e) => {
                     if (Date.now() < suppressCellClickUntil || cellCtxMenu) return;
                     const target = e.target instanceof Element ? e.target : null;
-                    if (
-                      target?.closest(
-                        "input, textarea, button, select, [contenteditable='true'], .rn-db-cell-editor, .rn-db-resize"
-                      )
-                    ) {
+                    const hitInteractive = target?.closest(
+                      "input, textarea, button, select, [contenteditable='true'], .rn-db-cell-editor, .rn-db-resize"
+                    );
+                    if (hitInteractive && wrapEl?.contains(hitInteractive)) {
                       return;
                     }
                     if (displaySelectionInCell(rowIndex, colIndex)) return;
@@ -2595,6 +2762,11 @@
                     {/if}
                   {:else}
                     {cellText(col, row.values[col.columnId])}
+                  {/if}
+                  {#if remoteHere}
+                    <span class="rn-db-remote-badge" style={`background: ${remoteHere.color};`}>
+                      {remoteHere.name}
+                    </span>
                   {/if}
                   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                   <span

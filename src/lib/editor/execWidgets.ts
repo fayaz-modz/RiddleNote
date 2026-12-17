@@ -28,6 +28,18 @@ async function runSqlInto(
   view.requestMeasure();
 }
 
+function resolveWidgetPos(
+  view: EditorView,
+  el: HTMLElement,
+  fallback: number
+): number {
+  try {
+    return view.posAtDOM(el);
+  } catch {
+    return fallback;
+  }
+}
+
 /** ```sql: / ```js: fenced block in Live Preview, collapsed to its result. */
 export class ExecBlockWidget extends WidgetType {
   detach: (() => void) | null = null;
@@ -51,7 +63,6 @@ export class ExecBlockWidget extends WidgetType {
     return (
       other.kind === this.kind &&
       other.code === this.code &&
-      other.sourcePos === this.sourcePos &&
       other.allowJs === this.allowJs &&
       other.vaultPath === this.vaultPath &&
       other.relPath === this.relPath &&
@@ -80,7 +91,7 @@ export class ExecBlockWidget extends WidgetType {
       e.stopPropagation();
       if (view.state.readOnly) return;
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();
@@ -140,7 +151,7 @@ export class ExecBlockWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
-        selection: { anchor: this.sourcePos },
+        selection: { anchor: resolveWidgetPos(view, wrap, this.sourcePos) },
         scrollIntoView: true,
       });
       view.focus();
@@ -149,8 +160,13 @@ export class ExecBlockWidget extends WidgetType {
   }
 
   ignoreEvent(event: Event) {
-    const target = event.target as HTMLElement | null;
-    return Boolean(target?.closest("a"));
+    const el =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    return Boolean(el?.closest("a"));
   }
 
   destroy() {
@@ -185,7 +201,6 @@ export class ExecInlineWidget extends WidgetType {
     return (
       other.kind === this.kind &&
       other.code === this.code &&
-      other.sourcePos === this.sourcePos &&
       other.allowJs === this.allowJs &&
       other.vaultPath === this.vaultPath &&
       other.relPath === this.relPath &&

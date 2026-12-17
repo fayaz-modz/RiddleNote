@@ -196,7 +196,7 @@ export interface IncomingDeleteNotice {
   createdAt: number;
 }
 
-export type SyncStatusState = "indexing" | "syncing" | "synced" | "pending" | "offline";
+export type SyncStatusState = "indexing" | "syncing" | "synced" | "pending" | "offline" | "error";
 
 export interface SyncStatusPayload {
   state: SyncStatusState;

@@ -297,9 +297,16 @@ export async function mountCollabShare(
   vaultPath: string,
   shareId: string,
   localPath: string,
-  supersedeShareIds?: string[]
+  supersedeShareIds?: string[],
+  targetVaultPath?: string
 ) {
-  const res = await collabMountShare(vaultPath, shareId, localPath, supersedeShareIds);
+  const res = await collabMountShare(
+    vaultPath,
+    shareId,
+    localPath,
+    supersedeShareIds,
+    targetVaultPath
+  );
   applyState(res);
   return res;
 }
