@@ -1,4 +1,4 @@
-package com.fayaz.riddlenote
+package com.snauts.riddlenote
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

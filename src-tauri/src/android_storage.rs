@@ -23,7 +23,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             #[cfg(target_os = "android")]
             {
                 let handle =
-                    _api.register_android_plugin("com.fayaz.riddlenote", "StoragePermissionPlugin")?;
+                    _api.register_android_plugin("com.snauts.riddlenote", "StoragePermissionPlugin")?;
                 _app.manage(StoragePluginState(handle));
             }
             Ok(())
