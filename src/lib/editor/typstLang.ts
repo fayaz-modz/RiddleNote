@@ -1,4 +1,9 @@
-import { StreamLanguage, type StringStream } from "@codemirror/language";
+import {
+  HighlightStyle,
+  StreamLanguage,
+  syntaxHighlighting,
+  type StringStream,
+} from "@codemirror/language";
 import { RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
@@ -225,6 +230,15 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
     closeBrackets: { brackets: ["(", "[", "{", '"', "$"] },
   },
 });
+
+export const typstHighlightStyle = HighlightStyle.define([
+  { tag: tags.heading, color: "var(--rn-hl-type)", fontWeight: "700" },
+  { tag: tags.strong, fontWeight: "700" },
+  { tag: tags.emphasis, fontStyle: "italic" },
+  { tag: tags.monospace, color: "var(--rn-hl-string)" },
+]);
+
+export const typstSyntaxHighlighting = syntaxHighlighting(typstHighlightStyle);
 
 export const setTypstDiagnosticsEffect =
   StateEffect.define<TypstDiagnostic[]>();

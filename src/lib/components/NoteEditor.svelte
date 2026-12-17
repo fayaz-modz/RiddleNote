@@ -121,6 +121,7 @@
     setTypstDiagnosticsEffect,
     typstDiagnosticsField,
     typstLanguage,
+    typstSyntaxHighlighting,
   } from "$lib/editor/typstLang";
   import type { TypstDiagnostic } from "$lib/api/typst";
   import {
@@ -199,6 +200,45 @@
       typstLiveSplit = s.liveSplitPreview;
     });
   });
+
+  function applyTypstSnippet(before: string, after = "") {
+    if (!cmView) return;
+    const sel = cmView.state.selection.main;
+    const selected = cmView.state.sliceDoc(sel.from, sel.to);
+    const insert = `${before}${selected}${after}`;
+    const anchor = sel.from + before.length + selected.length;
+    cmView.dispatch({
+      changes: { from: sel.from, to: sel.to, insert },
+      selection: { anchor },
+    });
+    cmView.focus();
+  }
+
+  function applyTypstLinePrefix(prefix: string) {
+    if (!cmView) return;
+    const sel = cmView.state.selection.main;
+    const line = cmView.state.doc.lineAt(sel.head);
+    cmView.dispatch({
+      changes: { from: line.from, to: line.from, insert: prefix },
+      selection: { anchor: sel.head + prefix.length },
+    });
+    cmView.focus();
+  }
+
+  function applyTypstHeading(level: number) {
+    if (!cmView) return;
+    const sel = cmView.state.selection.main;
+    const line = cmView.state.doc.lineAt(sel.head);
+    const m = line.text.match(/^=+\s*/);
+    const existingLen = m ? m[0].length : 0;
+    const nextPrefix = level > 0 ? `${"=".repeat(level)} ` : "";
+    cmView.dispatch({
+      changes: { from: line.from, to: line.from + existingLen, insert: nextPrefix },
+      selection: { anchor: Math.max(line.from + nextPrefix.length, sel.head - existingLen + nextPrefix.length) },
+    });
+    headingSheetOpen = false;
+    cmView.focus();
+  }
 
   function jumpToTypstLine(line: number, column: number) {
     if (!cmView) return;
@@ -1240,7 +1280,7 @@
           return out;
         }),
         ...(isTypst
-          ? [typstLanguage, typstDiagnosticsField]
+          ? [typstLanguage, typstSyntaxHighlighting, typstDiagnosticsField]
           : [markdown({ base: markdownLanguage, codeLanguages: languages })]),
         createSyntaxHighlightExtension(),
         EditorView.lineWrapping,
@@ -2253,7 +2293,7 @@
         type="button"
         class="rn-heading-option"
         onpointerdown={(event) => event.preventDefault()}
-        onclick={() => setHeading(0)}
+        onclick={() => (isTypst ? applyTypstHeading(0) : setHeading(0))}
       >
         Body
       </button>
@@ -2262,14 +2302,149 @@
           type="button"
           class="rn-heading-option"
           onpointerdown={(event) => event.preventDefault()}
-          onclick={() => setHeading(level)}
+          onclick={() => (isTypst ? applyTypstHeading(level) : setHeading(level))}
         >
-          H{level}
+          {isTypst ? "=".repeat(level) : `H${level}`}
         </button>
       {/each}
     </div>
   {/if}
 
+  {#if isTypst}
+    <div
+      class="rn-format-ribbon rn-typst-ribbon"
+      role="toolbar"
+      aria-label="Typst formatting"
+      style={`bottom: calc(env(safe-area-inset-bottom) + ${keyboardInset}px)`}
+    >
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Insert hash"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("#")}
+      >#</button>
+      <span class="rn-format-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Undo"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={runUndo}
+      ><ArrowCounterClockwise size={17} /></button>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Redo"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={runRedo}
+      ><ArrowClockwise size={17} /></button>
+      <span class="rn-format-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Indent"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={runIndent}
+      ><TextIndent size={17} /></button>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Outdent"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={runOutdent}
+      ><TextOutdent size={17} /></button>
+      <span class="rn-format-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="rn-format-btn"
+        data-rn-active={headingSheetOpen}
+        aria-label="Heading"
+        aria-expanded={headingSheetOpen}
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => (headingSheetOpen = !headingSheetOpen)}
+      ><TextH size={17} /></button>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Bold"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("*", "*")}
+      ><TextB size={17} /></button>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Italic"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("_", "_")}
+      ><TextItalic size={17} /></button>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Math"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("$", "$")}
+      >$</button>
+      <button
+        type="button"
+        class="rn-format-btn"
+        aria-label="Raw code"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("`", "`")}
+      ><Code size={17} /></button>
+      <span class="rn-format-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Parentheses"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("(", ")")}
+      >()</button>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Content block"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("[", "]")}
+      >[]</button>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Code block"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("{", "}")}
+      >{"{}"}</button>
+      <span class="rn-format-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Let binding"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("#let ")}
+      >let</button>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Set rule"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet("#set ")}
+      >set</button>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Import"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstSnippet('#import "', '"')}
+      >imp</button>
+      <button
+        type="button"
+        class="rn-format-btn rn-format-text"
+        aria-label="Comment"
+        onpointerdown={(event) => event.preventDefault()}
+        onclick={() => applyTypstLinePrefix("// ")}
+      >//</button>
+    </div>
+  {:else}
   <div
     class="rn-format-ribbon"
     role="toolbar"
@@ -2478,6 +2653,7 @@
       </button>
     {/if}
   </div>
+  {/if}
 {/if}
 
 {#if ctxMenu}
