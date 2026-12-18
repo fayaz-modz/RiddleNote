@@ -97,6 +97,7 @@
     totalKnownPeers,
     upsertPresence,
   } from "$lib/collab/collab.svelte";
+  import { typstInitTemplate } from "$lib/api/typst";
   import { TabSaveState } from "$lib/workspace/tabSaveState";
   import ShareModal from "./ShareModal.svelte";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
@@ -209,6 +210,47 @@
   let colorScheme = $state<"light" | "dark">("dark");
 
   let newItemMode = $state<"note" | "typst" | "folder" | null>(null);
+  let typstInitOpen = $state(false);
+  let typstInitSpec = $state("");
+  let typstInitDir = $state("");
+  let typstInitBusy = $state(false);
+  let typstInitError = $state("");
+
+  const TYPST_POPULAR_TEMPLATES = [
+    "@preview/charged-ieee",
+    "@preview/clean-academic",
+    "@preview/basic-resume",
+    "@preview/modern-cv",
+    "@preview/touying",
+  ];
+
+  async function confirmTypstInit() {
+    const spec = typstInitSpec.trim();
+    if (!spec) {
+      typstInitError = "Enter a package spec like @preview/charged-ieee.";
+      return;
+    }
+    typstInitBusy = true;
+    typstInitError = "";
+    try {
+      const res = await typstInitTemplate(
+        vaultPath,
+        spec,
+        typstInitDir.trim() || undefined
+      );
+      typstInitOpen = false;
+      typstInitSpec = "";
+      typstInitDir = "";
+      await refreshTree(true);
+      expandedDirs = { ...expandedDirs, [res.dir]: true };
+      await openFile(res.entrypoint, layout.focusedPaneId);
+      statusMsg = `Initialized ${spec} in ${res.dir}`;
+    } catch (err) {
+      typstInitError = String(err);
+    } finally {
+      typstInitBusy = false;
+    }
+  }
   let newItemParent = $state<string>("");
   let newItemName = $state("");
 
@@ -1977,6 +2019,14 @@
       case "action:new-note":
         startCreateEntry("note");
         break;
+      case "action:new-typst":
+        startCreateEntry("typst");
+        break;
+      case "action:typst-init":
+        typstInitError = "";
+        typstInitBusy = false;
+        typstInitOpen = true;
+        break;
       case "action:new-database":
         void createDatabase();
         break;
@@ -3382,6 +3432,20 @@
         <UsersThree size="1em" />
       </button>
     </div>
+    <div class="rn-ribbon-group" style="margin-top: auto;">
+      <button
+        type="button"
+        class="rn-icon-btn"
+        title="Settings"
+        aria-label="Settings"
+        onclick={() => {
+          settingsSection = null;
+          settingsOpen = true;
+        }}
+      >
+        <Gear size="1em" />
+      </button>
+    </div>
   </aside>
 
   <Resizable class="rn-resizable-root">
@@ -4652,6 +4716,70 @@
           Cancel
         </Button>
         <Button type="submit" class="rn-btn-done" data-rn-variant="neutral">Save</Button>
+      </div>
+    </form>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={typstInitOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-command-dialog rn-typst-init-dialog" data-rn-modal="typst-init" aria-label="Initialize Typst template">
+    <form
+      class="rn-preset-dialog"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void confirmTypstInit();
+      }}
+    >
+      <DialogTitle>Initialize Typst template</DialogTitle>
+      <div class="rn-typst-init-chips" role="group" aria-label="Popular templates">
+        {#each TYPST_POPULAR_TEMPLATES as tpl (tpl)}
+          <button
+            type="button"
+            class="rn-typst-init-chip"
+            class:is-active={typstInitSpec.trim() === tpl}
+            onclick={() => {
+              typstInitSpec = tpl;
+              typstInitError = "";
+            }}
+          >
+            {tpl.replace("@preview/", "")}
+          </button>
+        {/each}
+      </div>
+      <Input
+        bind:value={typstInitSpec}
+        placeholder="@preview/charged-ieee or @preview/pkg:0.1.0"
+        aria-label="Typst package spec"
+        disabled={typstInitBusy}
+      />
+      <Input
+        bind:value={typstInitDir}
+        placeholder="Folder name (optional)"
+        aria-label="Target folder name"
+        disabled={typstInitBusy}
+      />
+      {#if typstInitError}
+        <div class="rn-typst-init-error" role="alert">{typstInitError}</div>
+      {/if}
+      <div class="rn-row" style="justify-content: flex-end; gap: 0.45rem;">
+        <Button
+          type="button"
+          class="rn-btn-cancel"
+          data-rn-variant="cancel"
+          disabled={typstInitBusy}
+          onclick={() => (typstInitOpen = false)}
+        >
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          class="rn-btn-done"
+          data-rn-variant="neutral"
+          disabled={typstInitBusy || !typstInitSpec.trim()}
+        >
+          {typstInitBusy ? "Initializing…" : "Initialize"}
+        </Button>
       </div>
     </form>
   </DialogContent>

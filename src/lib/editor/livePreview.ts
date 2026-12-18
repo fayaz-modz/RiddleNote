@@ -3301,7 +3301,9 @@ export function createLivePreviewExtension(
       const extEl = target?.closest<HTMLElement>("[data-rn-external-href]");
       if (extEl?.dataset.rnExternalHref && (callbacks.isPreview() || event.ctrlKey || event.metaKey)) {
         event.preventDefault();
-        window.open(extEl.dataset.rnExternalHref, "_blank", "noopener,noreferrer");
+        void import("$lib/utils/openExternal").then(({ openExternalUrl }) =>
+          openExternalUrl(extEl.dataset.rnExternalHref!)
+        );
         return true;
       }
       return false;

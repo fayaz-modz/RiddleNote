@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
+  import { openExternalUrl } from "$lib/utils/openExternal";
   import { startCompletion } from "@codemirror/autocomplete";
   import {
     defaultKeymap,
@@ -118,6 +119,7 @@
   import MarkdownPreview from "./MarkdownPreview.svelte";
   import TypstPreview from "./TypstPreview.svelte";
   import {
+    createTypstIdeExtension,
     setTypstDiagnosticsEffect,
     typstDiagnosticsField,
     typstLanguage,
@@ -191,7 +193,32 @@
 
   ensureTypstPluginRegistered();
   let typstLiveSplit = $state(true);
+  let typstSplitPct = $state(50);
+  let typstSplitEl = $state<HTMLElement | null>(null);
   let typstLiveSource = $state(untrack(() => content));
+
+  function startTypstSplitResize(e: PointerEvent) {
+    if (!typstSplitEl) return;
+    e.preventDefault();
+    const target = e.currentTarget as HTMLElement;
+    target.setPointerCapture(e.pointerId);
+    const rect = typstSplitEl.getBoundingClientRect();
+    const isStacked = window.innerWidth <= 820;
+    const onMove = (ev: PointerEvent) => {
+      const ratio = isStacked
+        ? ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100
+        : ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+      typstSplitPct = Math.max(20, Math.min(80, ratio));
+    };
+    const onUp = () => {
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  }
 
   $effect(() => {
     const vp = vaultPath;
@@ -201,11 +228,63 @@
     });
   });
 
+  function toggleWrapRange(prefix: string, suffix: string, fallbackText = ""): boolean {
+    if (!cmView || isPreview) return false;
+    const { from, to } = cmView.state.selection.main;
+    const doc = cmView.state.doc;
+    const selected = doc.sliceString(from, to);
+
+    if (
+      suffix &&
+      selected.length >= prefix.length + suffix.length &&
+      selected.startsWith(prefix) &&
+      selected.endsWith(suffix)
+    ) {
+      const inner = selected.slice(prefix.length, selected.length - suffix.length);
+      cmView.dispatch({
+        changes: { from, to, insert: inner },
+        selection: { anchor: from, head: from + inner.length },
+      });
+      return true;
+    }
+
+    const beforeFrom = from - prefix.length;
+    const afterTo = to + suffix.length;
+    if (
+      suffix &&
+      beforeFrom >= 0 &&
+      afterTo <= doc.length &&
+      doc.sliceString(beforeFrom, from) === prefix &&
+      doc.sliceString(to, afterTo) === suffix
+    ) {
+      cmView.dispatch({
+        changes: { from: beforeFrom, to: afterTo, insert: selected },
+        selection: { anchor: beforeFrom, head: beforeFrom + selected.length },
+      });
+      return true;
+    }
+
+    const inner = selected || fallbackText;
+    cmView.dispatch({
+      changes: { from, to, insert: `${prefix}${inner}${suffix}` },
+      selection: {
+        anchor: from + prefix.length,
+        head: from + prefix.length + inner.length,
+      },
+    });
+    return true;
+  }
+
   function applyTypstSnippet(before: string, after = "") {
     if (!cmView) return;
+    if (after) {
+      toggleWrapRange(before, after, "");
+      cmView.focus();
+      return;
+    }
     const sel = cmView.state.selection.main;
     const selected = cmView.state.sliceDoc(sel.from, sel.to);
-    const insert = `${before}${selected}${after}`;
+    const insert = `${before}${selected}`;
     const anchor = sel.from + before.length + selected.length;
     cmView.dispatch({
       changes: { from: sel.from, to: sel.to, insert },
@@ -320,7 +399,7 @@
     const rawHref = anchor?.getAttribute("href") ?? "";
     if (anchor && rawHref && !rawHref.startsWith("#")) {
       event.preventDefault();
-      window.open(anchor.href, "_blank", "noopener,noreferrer");
+      void openExternalUrl(anchor.href);
       return;
     }
     if (target instanceof HTMLImageElement && target.src) {
@@ -837,7 +916,7 @@
   }
 
   async function savePastedImage(file: File): Promise<string | null> {
-    if (shouldStoreImageAsBase64(relPath)) {
+    if (!isTypst && shouldStoreImageAsBase64(relPath)) {
       const dataUrl = await new Promise<string | null>((resolve) => {
         const reader = new FileReader();
         reader.onload = () =>
@@ -853,7 +932,7 @@
     try {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
       await writeVaultBinaryFile(vaultPath, target, bytes);
-      return `![[${target}]]`;
+      return isTypst ? `#image("/${target}")` : `![[${target}]]`;
     } catch (err) {
       console.error("Could not save pasted image", err);
       return null;
@@ -1280,7 +1359,16 @@
           return out;
         }),
         ...(isTypst
-          ? [typstLanguage, typstSyntaxHighlighting, typstDiagnosticsField]
+          ? [
+              typstLanguage,
+              typstSyntaxHighlighting,
+              typstDiagnosticsField,
+              createTypstIdeExtension({
+                getVaultPath: () => vaultPath,
+                getRelPath: () => relPath,
+                onOpenFile: (target) => onOpenWikilink?.(target),
+              }),
+            ]
           : [markdown({ base: markdownLanguage, codeLanguages: languages })]),
         createSyntaxHighlightExtension(),
         EditorView.lineWrapping,
@@ -1698,17 +1786,8 @@
   }
 
   function wrapSelection(prefix: string, suffix = prefix) {
-    if (!cmView || isPreview) return;
-    const { from, to } = cmView.state.selection.main;
-    const selected = cmView.state.doc.sliceString(from, to) || "text";
-    cmView.dispatch({
-      changes: { from, to, insert: `${prefix}${selected}${suffix}` },
-      selection: {
-        anchor: from + prefix.length,
-        head: from + prefix.length + selected.length,
-      },
-    });
-    cmView.focus();
+    if (!toggleWrapRange(prefix, suffix, "text")) return;
+    cmView?.focus();
     ctxMenu = null;
   }
 
@@ -2088,7 +2167,11 @@
       onDiagnostics={applyTypstDiagnostics}
     />
   {:else}
-    <div class={isTypst && typstLiveSplit ? "rn-typst-split" : "rn-typst-single"}>
+    <div
+      bind:this={typstSplitEl}
+      class={isTypst && typstLiveSplit ? "rn-typst-split" : "rn-typst-single"}
+      style={isTypst && typstLiveSplit ? `--rn-typst-split: ${typstSplitPct}%;` : undefined}
+    >
     <div
       class={noteCssClasses ? `rn-editor-scroll-shell ${noteCssClasses}` : "rn-editor-scroll-shell"}
       bind:this={scrollShellEl}
@@ -2129,7 +2212,7 @@
             {outOfScopeWarnings.map((w) => w.raw).join(", ")}
           </div>
         {/if}
-        {#if showProperties && (!isPreview || parsedFm.entries.length > 0)}
+        {#if isMarkdown && showProperties && (!isPreview || parsedFm.entries.length > 0)}
           <PropertiesPanel
             {vaultPath}
             entries={parsedFm.entries}
@@ -2269,13 +2352,28 @@
       {/if}
     </div>
     {#if isTypst && typstLiveSplit}
+      <div
+        class="rn-typst-resizer"
+        role="separator"
+        aria-label="Resize Typst preview"
+        onpointerdown={startTypstSplitResize}
+      ></div>
       <TypstPreview
         {vaultPath}
         {relPath}
         source={typstLiveSource}
         onJumpToLine={jumpToTypstLine}
         onDiagnostics={applyTypstDiagnostics}
+        onHidePreview={() => (typstLiveSplit = false)}
       />
+    {:else if isTypst}
+      <button
+        type="button"
+        class="rn-typst-show-preview-btn"
+        onclick={() => (typstLiveSplit = true)}
+      >
+        Show preview
+      </button>
     {/if}
     </div>
   {/if}
@@ -2501,6 +2599,7 @@
     >
       <TextOutdent size={17} />
     </button>
+    {#if !tableEdit.actions}
     <button
       type="button"
       class="rn-format-btn"
@@ -2533,6 +2632,7 @@
     >
       <TextH size={17} />
     </button>
+    {/if}
     <button
       type="button"
       class="rn-format-btn"

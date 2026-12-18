@@ -6,6 +6,45 @@ mod collab;
 mod typst_engine;
 mod vault;
 
+use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
+
+fn is_internal_url(webview: &tauri::Webview, url: &tauri::Url) -> bool {
+    let scheme = url.scheme();
+    if matches!(scheme, "about" | "data" | "blob" | "tauri" | "asset" | "ipc") {
+        return true;
+    }
+    if matches!(
+        url.host_str(),
+        Some("tauri.localhost") | Some("asset.localhost")
+    ) {
+        return true;
+    }
+    if let Ok(current) = webview.url() {
+        if current.origin() == url.origin() {
+            return true;
+        }
+    }
+    if cfg!(debug_assertions) && scheme == "http" && url.port() == Some(1420) {
+        return true;
+    }
+    false
+}
+
+fn external_links_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("external-links")
+        .on_navigation(|webview, url| {
+            if matches!(url.scheme(), "http" | "https" | "mailto" | "tel")
+                && !is_internal_url(webview, url)
+            {
+                let _ = webview.app_handle().opener().open_url(url.as_str(), None::<&str>);
+                return false;
+            }
+            true
+        })
+        .build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -16,6 +55,7 @@ pub fn run() {
         .plugin(android_storage::init())
         .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(external_links_plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
@@ -31,6 +71,11 @@ pub fn run() {
             typst_engine::commands::typst_render_svg,
             typst_engine::commands::typst_export_pdf,
             typst_engine::commands::typst_export_svg,
+            typst_engine::commands::typst_init_template,
+            typst_engine::ide::typst_complete,
+            typst_engine::ide::typst_hover,
+            typst_engine::ide::typst_definition,
+            typst_engine::ide::typst_format,
             vault::get_app_config,
             vault::get_default_vault_parent,
             vault::create_vault,

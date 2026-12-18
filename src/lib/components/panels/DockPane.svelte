@@ -1,6 +1,6 @@
 <script lang="ts">
   import { save } from "@tauri-apps/plugin-dialog";
-  import { typstExportPdf, typstExportSvg } from "$lib/api/typst";
+  import { typstExportPdf, typstExportSvg, typstFormat } from "$lib/api/typst";
   import {
     getTypstPluginSettings,
     setTypstLiveSplitPreview,
@@ -885,6 +885,20 @@
             </button>
             {#if activeDocRelPath.toLowerCase().endsWith(".typ") && activeDocument}
               <div class="rn-ctx-sep"></div>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={async () => {
+                  editorMenuOpen = false;
+                  const formatted = await typstFormat(activeDocument.content);
+                  if (formatted !== activeDocument.content) {
+                    ctx.updateContent(activeDocRelPath, formatted);
+                  }
+                }}
+              >
+                <Code size={14} />
+                <span>Format document</span>
+              </button>
               <button
                 type="button"
                 class="rn-ctx-item"

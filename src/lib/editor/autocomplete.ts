@@ -578,36 +578,49 @@ export async function riddlenoteCompletionSource(
   return null;
 }
 
-const autocompleteTheme = EditorView.theme({
+export const autocompleteTheme = EditorView.theme({
   ".cm-tooltip.cm-tooltip-autocomplete": {
     backgroundColor: "var(--rn-surface-elevated)",
     color: "var(--ui-foreground)",
     border: "var(--rn-hairline)",
-    borderRadius: "6px",
+    borderRadius: "8px",
     fontFamily: "var(--rn-font-mono)",
-    fontSize: "0.9rem",
+    fontSize: "0.86rem",
     lineHeight: "1.45",
     overflow: "hidden",
     minWidth: "260px",
+    maxWidth: "min(460px, calc(100vw - 16px))",
+    boxShadow: "var(--rn-shadow-elevated)",
   },
   ".cm-tooltip.cm-tooltip-autocomplete > ul": {
     fontFamily: "inherit",
     maxHeight: "18rem",
+    overscrollBehavior: "contain",
   },
   ".cm-tooltip.cm-tooltip-autocomplete > ul > li": {
-    padding: "0.42rem 0.75rem",
+    padding: "0.36rem 0.7rem",
     display: "flex",
     alignItems: "center",
-    gap: "0.6rem",
+    justifyContent: "flex-start",
+    gap: "0.5rem",
     color: "var(--ui-foreground)",
   },
   ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {
     backgroundColor: "var(--rn-active-bg, var(--ui-muted))",
     color: "var(--ui-foreground)",
   },
+  ".cm-tooltip-autocomplete .cm-completionIcon": {
+    flexShrink: "0",
+    width: "1.1em",
+    padding: "0",
+    textAlign: "left",
+    opacity: "0.65",
+  },
   ".cm-tooltip-autocomplete .cm-completionLabel": {
+    flexShrink: "0",
     fontWeight: "500",
     color: "inherit",
+    textAlign: "left",
   },
   ".cm-tooltip-autocomplete .cm-completionMatchedText": {
     color: "var(--rn-blue, var(--rn-accent))",
@@ -616,9 +629,14 @@ const autocompleteTheme = EditorView.theme({
   },
   ".cm-tooltip-autocomplete .cm-completionDetail": {
     color: "var(--ui-muted-foreground)",
-    fontSize: "0.78rem",
+    fontSize: "0.76rem",
     fontStyle: "normal",
     marginLeft: "auto",
+    paddingLeft: "0.75rem",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    minWidth: "0",
   },
 });
 

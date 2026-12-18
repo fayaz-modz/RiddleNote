@@ -52,3 +52,29 @@ pub async fn pick_android_directory<R: Runtime>(app: AppHandle<R>) -> Result<Opt
         Err("pick_android_directory is only supported on Android".to_string())
     }
 }
+
+pub fn write_content_uri<R: Runtime>(
+    app: &AppHandle<R>,
+    uri: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let state = app.state::<StoragePluginState<R>>();
+        let payload = serde_json::json!({
+            "uri": uri,
+            "dataB64": STANDARD.encode(bytes),
+        });
+        state
+            .0
+            .run_mobile_plugin::<serde_json::Value>("writeContentUri", payload)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri, bytes);
+        Err("content:// URIs are only supported on Android".to_string())
+    }
+}

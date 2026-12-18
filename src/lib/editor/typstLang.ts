@@ -1,13 +1,36 @@
 import {
+  autocompletion,
+  type CompletionContext,
+  type CompletionResult,
+} from "@codemirror/autocomplete";
+import {
   HighlightStyle,
   StreamLanguage,
   syntaxHighlighting,
   type StringStream,
 } from "@codemirror/language";
-import { RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView } from "@codemirror/view";
+import {
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+  type Extension,
+} from "@codemirror/state";
+import {
+  Decoration,
+  EditorView,
+  hoverTooltip,
+  keymap,
+  type DecorationSet,
+} from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import type { TypstDiagnostic } from "$lib/api/typst";
+import { autocompleteTheme } from "$lib/editor/autocomplete";
+import {
+  typstComplete,
+  typstDefinition,
+  typstFormat,
+  typstHover,
+  type TypstDiagnostic,
+} from "$lib/api/typst";
 
 interface TypstState {
   commentDepth: number;
@@ -293,3 +316,154 @@ export const typstDiagnosticsField = StateField.define<DecorationSet>({
   },
   provide: (f) => EditorView.decorations.from(f),
 });
+
+export interface TypstIdeOptions {
+  getVaultPath: () => string;
+  getRelPath: () => string;
+  onOpenFile?: (relPath: string) => void;
+}
+
+function cleanTypstSnippet(raw: string): { text: string; caretOffset: number | null } {
+  const firstPlaceholder = raw.indexOf("${");
+  const text = raw.replace(/\$\{([^}]*)\}/g, "$1");
+  return {
+    text,
+    caretOffset: firstPlaceholder >= 0 ? firstPlaceholder : null,
+  };
+}
+
+export function createTypstIdeExtension(opts: TypstIdeOptions): Extension {
+  const completionSource = async (
+    ctx: CompletionContext
+  ): Promise<CompletionResult | null> => {
+    const vp = opts.getVaultPath();
+    const rp = opts.getRelPath();
+    if (!vp || !rp) return null;
+    if (!ctx.explicit && !ctx.matchBefore(/[#@<"'./\w-]+/)) return null;
+    try {
+      const res = await typstComplete(
+        vp,
+        rp,
+        ctx.state.doc.toString(),
+        ctx.pos,
+        ctx.explicit
+      );
+      if (!res || res.items.length === 0) return null;
+      return {
+        from: res.from,
+        options: res.items.map((item) => ({
+          label: item.label,
+          type: item.kind,
+          detail: item.detail ?? undefined,
+          apply: item.apply
+            ? (view: EditorView, _completion: unknown, from: number, to: number) => {
+                const { text, caretOffset } = cleanTypstSnippet(item.apply!);
+                const anchor =
+                  caretOffset !== null ? from + caretOffset : from + text.length;
+                view.dispatch({
+                  changes: { from, to, insert: text },
+                  selection: { anchor },
+                });
+              }
+            : undefined,
+        })),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const hover = hoverTooltip(async (view, pos) => {
+    const vp = opts.getVaultPath();
+    const rp = opts.getRelPath();
+    if (!vp || !rp) return null;
+    try {
+      const res = await typstHover(vp, rp, view.state.doc.toString(), pos);
+      if (!res || !res.content.trim()) return null;
+      return {
+        pos,
+        above: true,
+        create() {
+          const dom = document.createElement("div");
+          dom.className = `rn-typst-tooltip is-${res.kind}`;
+          if (res.kind === "code") {
+            const pre = document.createElement("pre");
+            pre.textContent = res.content;
+            dom.appendChild(pre);
+          } else {
+            dom.textContent = res.content;
+          }
+          return { dom };
+        },
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  const goToDef = async (view: EditorView, pos: number): Promise<boolean> => {
+    const vp = opts.getVaultPath();
+    const rp = opts.getRelPath();
+    if (!vp || !rp) return false;
+    try {
+      const def = await typstDefinition(vp, rp, view.state.doc.toString(), pos);
+      if (!def) return false;
+      if (def.relPath === rp) {
+        const lineNum = Math.min(view.state.doc.lines, Math.max(1, def.line));
+        const ln = view.state.doc.line(lineNum);
+        const anchor = Math.min(ln.to, ln.from + Math.max(0, def.column - 1));
+        view.dispatch({ selection: { anchor }, scrollIntoView: true });
+        return true;
+      }
+      opts.onOpenFile?.(def.relPath);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const formatDoc = (view: EditorView): boolean => {
+    if (view.state.readOnly) return false;
+    const prev = view.state.doc.toString();
+    void typstFormat(prev)
+      .then((next) => {
+        if (next === prev || !view.dom.isConnected) return;
+        const head = Math.min(view.state.selection.main.head, next.length);
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: next },
+          selection: { anchor: head },
+        });
+      })
+      .catch(() => {});
+    return true;
+  };
+
+  return [
+    autocompleteTheme,
+    autocompletion({ override: [completionSource] }),
+    hover,
+    EditorView.domEventHandlers({
+      mousedown(e, view) {
+        if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return false;
+        const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+        if (pos === null) return false;
+        e.preventDefault();
+        void goToDef(view, pos);
+        return true;
+      },
+    }),
+    keymap.of([
+      {
+        key: "F12",
+        run: (view) => {
+          void goToDef(view, view.state.selection.main.head);
+          return true;
+        },
+      },
+      {
+        key: "Shift-Alt-f",
+        run: formatDoc,
+      },
+    ]),
+  ];
+}

@@ -161,4 +161,29 @@ class StoragePermissionPlugin(private val activity: Activity) : Plugin(activity)
     val fallback = File("/storage/$volumeId")
     return if (fallback.exists() && fallback.isDirectory) fallback.absolutePath else null
   }
+
+  @Command
+  fun writeContentUri(invoke: Invoke) {
+    try {
+      val args = invoke.getArgs()
+      val uriStr = args.getString("uri")
+      val dataB64 = args.getString("dataB64")
+      if (uriStr.isNullOrEmpty() || dataB64 == null) {
+        invoke.reject("Missing uri or dataB64")
+        return
+      }
+      val bytes = android.util.Base64.decode(dataB64, android.util.Base64.DEFAULT)
+      val uri = Uri.parse(uriStr)
+      val stream = activity.contentResolver.openOutputStream(uri, "wt")
+        ?: activity.contentResolver.openOutputStream(uri)
+        ?: run {
+          invoke.reject("Could not open output stream for $uriStr")
+          return
+        }
+      stream.use { it.write(bytes) }
+      invoke.resolve()
+    } catch (e: Exception) {
+      invoke.reject("Failed to write content URI: ${e.message}")
+    }
+  }
 }

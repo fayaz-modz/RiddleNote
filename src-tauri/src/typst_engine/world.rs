@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use tauri::{AppHandle, Emitter};
 use typst::diag::FileResult;
 use typst::foundations::{Bytes, Datetime, Duration};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
@@ -33,7 +35,7 @@ impl Downloader for NoopDownloader {
         &self,
         _spec: &(dyn std::any::Any + 'static),
         _url: &str,
-    ) -> std::io::Result<(Option<usize>, Box<dyn std::io::Read + 'static>)> {
+    ) -> std::io::Result<(Option<usize>, Box<dyn Read + 'static>)> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Package download disabled or offline",
@@ -41,16 +43,83 @@ impl Downloader for NoopDownloader {
     }
 }
 
-fn build_packages(auto_fetch: bool) -> SystemPackages {
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct ProgressDownloader {
+    inner: typst_kit::downloader::SystemDownloader,
+    app: Option<AppHandle>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl ProgressDownloader {
+    fn emit(&self, stage: &str, url: &str, downloaded: usize, total: Option<usize>, message: String) {
+        if let Some(ref app) = self.app {
+            let _ = app.emit(
+                "typst-package-progress",
+                serde_json::json!({
+                    "stage": stage,
+                    "url": url,
+                    "downloaded": downloaded,
+                    "total": total,
+                    "message": message,
+                }),
+            );
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Downloader for ProgressDownloader {
+    fn download(
+        &self,
+        spec: &(dyn std::any::Any + 'static),
+        url: &str,
+    ) -> std::io::Result<Vec<u8>> {
+        self.emit("downloading", url, 0, None, format!("Downloading {url}…"));
+        let res = self.inner.download(spec, url);
+        match &res {
+            Ok(bytes) => {
+                self.emit(
+                    "done",
+                    url,
+                    bytes.len(),
+                    Some(bytes.len()),
+                    format!("Downloaded {} ({} KB)", url, (bytes.len() + 1023) / 1024),
+                );
+            }
+            Err(e) => {
+                self.emit("error", url, 0, None, format!("Download failed: {e}"));
+            }
+        }
+        res
+    }
+
+    fn stream(
+        &self,
+        spec: &(dyn std::any::Any + 'static),
+        url: &str,
+    ) -> std::io::Result<(Option<usize>, Box<dyn Read + 'static>)> {
+        self.emit("resolving", url, 0, None, format!("Resolving {url}…"));
+        let res = self.inner.stream(spec, url);
+        if let Err(ref e) = res {
+            self.emit("error", url, 0, None, format!("Download failed: {e}"));
+        }
+        res
+    }
+}
+
+pub(crate) fn build_packages_with_progress(
+    auto_fetch: bool,
+    app: Option<AppHandle>,
+) -> SystemPackages {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if auto_fetch {
-            let downloader =
-                typst_kit::downloader::SystemDownloader::new("Riddlenote/0.1 (Typst)");
+            let inner = typst_kit::downloader::SystemDownloader::new("Riddlenote/0.1 (Typst)");
+            let downloader = ProgressDownloader { inner, app };
             return SystemPackages::new(downloader);
         }
     }
-    let _ = auto_fetch;
+    let _ = (auto_fetch, app);
     SystemPackages::from_parts(
         FsPackages::system_data(),
         FsPackages::system_cache(),
@@ -58,11 +127,17 @@ fn build_packages(auto_fetch: bool) -> SystemPackages {
     )
 }
 
+pub(crate) fn build_packages(auto_fetch: bool) -> SystemPackages {
+    build_packages_with_progress(auto_fetch, None)
+}
+
 pub(crate) struct VaultFileLoader {
     vault_root: PathBuf,
     main_id: FileId,
     source_override: Option<String>,
     packages: SystemPackages,
+    auto_fetch: bool,
+    app: Option<AppHandle>,
 }
 
 impl FileLoader for VaultFileLoader {
@@ -86,11 +161,142 @@ impl FileLoader for VaultFileLoader {
                 if vault_pkg_root.is_dir() {
                     return FsRoot::new(vault_pkg_root).load(id.vpath());
                 }
-                let root = self.packages.obtain(spec)?;
-                root.load(id.vpath())
+                if let Ok(root) = self.packages.obtain(spec) {
+                    return root.load(id.vpath());
+                }
+                if self.auto_fetch && spec.namespace == "preview" {
+                    match fetch_preview_package(spec, &vault_pkg_root, self.app.as_ref()) {
+                        Ok(()) => return FsRoot::new(vault_pkg_root).load(id.vpath()),
+                        Err(msg) => {
+                            emit_pkg_progress(self.app.as_ref(), "error", "", 0, None, msg);
+                        }
+                    }
+                }
+                Err(typst::diag::FileError::Package(
+                    typst::diag::PackageError::NotFound(spec.clone()),
+                ))
             }
         }
     }
+}
+
+fn emit_pkg_progress(
+    app: Option<&AppHandle>,
+    stage: &str,
+    url: &str,
+    downloaded: usize,
+    total: Option<usize>,
+    message: String,
+) {
+    if let Some(app) = app {
+        let _ = app.emit(
+            "typst-package-progress",
+            serde_json::json!({
+                "stage": stage,
+                "url": url,
+                "downloaded": downloaded,
+                "total": total,
+                "message": message,
+            }),
+        );
+    }
+}
+
+fn fetch_preview_package(
+    spec: &typst::syntax::package::PackageSpec,
+    dest_dir: &Path,
+    app: Option<&AppHandle>,
+) -> Result<(), String> {
+    let url = format!(
+        "https://packages.typst.org/preview/{}-{}.tar.gz",
+        spec.name, spec.version
+    );
+    emit_pkg_progress(
+        app,
+        "resolving",
+        &url,
+        0,
+        None,
+        format!("Resolving {spec}…"),
+    );
+
+    let data = tauri::async_runtime::block_on(async {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_cfg)
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Network error fetching {spec}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Failed to fetch {spec}: HTTP {}", resp.status()));
+        }
+        let total = resp.content_length().map(|n| n as usize);
+        emit_pkg_progress(
+            app,
+            "downloading",
+            &url,
+            0,
+            total,
+            format!("Downloading {spec}…"),
+        );
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Read error fetching {spec}: {e}"))?;
+        Ok::<Vec<u8>, String>(bytes.to_vec())
+    })?;
+
+    let parent = dest_dir
+        .parent()
+        .ok_or_else(|| "Invalid package destination".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp_dir = parent.join(format!(
+        ".tmp-{}-{}-{}",
+        spec.version,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(&data));
+    let mut archive = tar::Archive::new(decoder);
+    if let Err(e) = archive.unpack(&tmp_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("Failed to unpack {spec}: {e}"));
+    }
+
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    } else if let Err(e) = fs::rename(&tmp_dir, dest_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("Failed to install {spec}: {e}"));
+    }
+
+    emit_pkg_progress(
+        app,
+        "done",
+        &url,
+        data.len(),
+        Some(data.len()),
+        format!("Installed {spec} ({} KB)", (data.len() + 1023) / 1024),
+    );
+    Ok(())
 }
 
 static SHARED_FONT_STORE: OnceLock<Arc<FontStore>> = OnceLock::new();
@@ -123,6 +329,16 @@ impl RiddlenoteWorld {
         source_override: Option<String>,
         auto_fetch_packages: bool,
     ) -> Result<Self, String> {
+        Self::new_with_app(vault_path, rel_path, source_override, auto_fetch_packages, None)
+    }
+
+    pub(crate) fn new_with_app(
+        vault_path: &str,
+        rel_path: &str,
+        source_override: Option<String>,
+        auto_fetch_packages: bool,
+        app: Option<AppHandle>,
+    ) -> Result<Self, String> {
         let vault_root = fs::canonicalize(vault_path).map_err(|e| e.to_string())?;
         let norm_rel = rel_path.trim_start_matches('/').replace('\\', "/");
         if norm_rel.is_empty() || norm_rel.contains("..") {
@@ -153,7 +369,9 @@ impl RiddlenoteWorld {
             vault_root,
             main_id: main,
             source_override,
-            packages: build_packages(auto_fetch_packages),
+            packages: build_packages_with_progress(auto_fetch_packages, app.clone()),
+            auto_fetch: auto_fetch_packages,
+            app,
         };
 
         Ok(Self {
@@ -169,6 +387,10 @@ impl RiddlenoteWorld {
 
     pub(crate) fn compile(&self) -> typst::diag::Warned<typst::diag::SourceResult<PagedDocument>> {
         typst::compile::<PagedDocument>(self)
+    }
+
+    pub(crate) fn vault_root(&self) -> &Path {
+        &self.files.loader().vault_root
     }
 }
 
