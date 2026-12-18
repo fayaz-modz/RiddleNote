@@ -73,20 +73,24 @@ impl CollabEngine {
                 let docs = self.inner.yrs_docs.lock().await;
                 let key = (vp, share_id, clean_p);
                 if let Some(doc) = docs.get(&key) {
-                    let remote_sv = BASE64
-                        .decode(&state_vector_b64)
-                        .ok()
-                        .and_then(|b| <StateVector as yrs::updates::decoder::Decode>::decode_v1(&b).ok())
-                        .unwrap_or_default();
-                    let txn = doc.transact();
-                    let diff = yrs::ReadTxn::encode_diff_v1(&txn, &remote_sv);
-                    let my_sv = yrs::ReadTxn::state_vector(&txn);
-                    use yrs::updates::encoder::Encode;
-                    return SyncWireResponse::CollabDocState {
-                        has_doc: true,
-                        update_b64: BASE64.encode(diff),
-                        state_vector_b64: BASE64.encode(my_sv.encode_v1()),
-                    };
+                    if !doc_is_empty_sv(doc) {
+                        let remote_sv = BASE64
+                            .decode(&state_vector_b64)
+                            .ok()
+                            .and_then(|b| {
+                                <StateVector as yrs::updates::decoder::Decode>::decode_v1(&b).ok()
+                            })
+                            .unwrap_or_default();
+                        let txn = doc.transact();
+                        let diff = yrs::ReadTxn::encode_diff_v1(&txn, &remote_sv);
+                        let my_sv = yrs::ReadTxn::state_vector(&txn);
+                        use yrs::updates::encoder::Encode;
+                        return SyncWireResponse::CollabDocState {
+                            has_doc: true,
+                            update_b64: BASE64.encode(diff),
+                            state_vector_b64: BASE64.encode(my_sv.encode_v1()),
+                        };
+                    }
                 }
                 SyncWireResponse::CollabDocState {
                     has_doc: false,

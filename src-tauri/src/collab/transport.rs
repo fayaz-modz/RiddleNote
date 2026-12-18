@@ -412,13 +412,16 @@ impl CollabEngine {
                         .await;
                     if let Ok(bytes) = BASE64.decode(&update_b64) {
                         let key = (vp.clone(), share_id.clone(), clean_p.clone());
-                        {
+                        let changed = {
                             let mut docs = self.inner.yrs_docs.lock().await;
-                            if let Some(doc) = docs.get_mut(&key) {
-                                crdt::apply_updates(doc, &[bytes]);
-                            }
+                            let doc = docs
+                                .entry(key.clone())
+                                .or_insert_with(|| new_device_doc(&local_id, &share_id, &clean_p));
+                            crdt::apply_updates(doc, &[bytes]).0
+                        };
+                        if changed {
+                            self.inner.dirty_crdt_docs.lock().await.insert(key);
                         }
-                        self.inner.dirty_crdt_docs.lock().await.insert(key);
                     }
                 }
                 let _ = app.emit(

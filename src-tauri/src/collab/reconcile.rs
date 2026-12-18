@@ -418,6 +418,7 @@ impl CollabEngine {
                 .await;
 
             // Collect new unapplied remote CRDT state updates from authorized authors.
+            let force_reload_crdt = doc_is_empty_sv(&ydoc);
             let mut updates_to_apply: Vec<Vec<u8>> = Vec::new();
             let mut newly_applied_keys: Vec<(String, String)> = Vec::new();
             let mut remote_entries_count = 0usize;
@@ -427,7 +428,9 @@ impl CollabEngine {
                 for (author, _node_id, entry) in entries {
                     let hash_hex = entry.content_hash().to_hex().to_string();
                     let cache_key = format!("{}|{}|{}", share.id, author, rel);
-                    if local_sync_state.applied_crdt_hashes.get(&cache_key) == Some(&hash_hex) {
+                    if !force_reload_crdt
+                        && local_sync_state.applied_crdt_hashes.get(&cache_key) == Some(&hash_hex)
+                    {
                         continue;
                     }
                     if let Some(bytes) = self.read_entry_bytes_with_host(host, entry).await {
@@ -484,11 +487,10 @@ impl CollabEngine {
                         } else if doc_is_empty_sv(&ydoc) && !disk_str.is_empty() {
                             local_disk_changed_crdt |= seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str);
                         }
-                    } else if doc_is_empty_sv(&ydoc) && remote_entries_count == 0 && !disk_str.is_empty() {
-                        if share.owner_node_id == local_id {
-                            local_disk_changed_crdt |= seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str);
-                        } else if is_authorized_for_path(&share, &local_id, &rel, true) {
-                            local_disk_changed_crdt |= apply_text_diff(&ydoc, disk_str);
+                    } else if doc_is_empty_sv(&ydoc) && !disk_str.is_empty() {
+                        if remote_entries_count == 0 {
+                            local_disk_changed_crdt |=
+                                seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str);
                         }
                     } else if is_authorized_for_path(&share, &local_id, &rel, true) {
                         let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();

@@ -668,7 +668,7 @@ pub async fn collab_open_doc(
     }
 
     if !applied_remote && !peer_had_doc {
-        if !has_local && crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() {
+        if crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() {
             crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &seed_content);
         } else if has_local && !is_dirty {
             let existing_str = crdt::doc_text(&doc);

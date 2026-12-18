@@ -199,4 +199,24 @@ mod tests {
         assert_ne!(b, c);
         assert_ne!(a, c);
     }
+
+    #[test]
+    fn concurrent_seed_does_not_duplicate_content() {
+        let share = "share-dup";
+        let path = "note.md";
+        let initial = "# Title\n\nParagraph 1\nParagraph 2\n";
+
+        let doc_a = new_device_doc("node-A", share, path);
+        let doc_b = new_device_doc("node-B", share, path);
+        assert!(seed_doc_if_empty(&doc_a, share, path, initial));
+        assert!(seed_doc_if_empty(&doc_b, share, path, initial));
+
+        let state_a = doc_full_state(&doc_a);
+        let state_b = doc_full_state(&doc_b);
+        apply_updates(&doc_a, &[state_b]);
+        apply_updates(&doc_b, &[state_a]);
+
+        assert_eq!(doc_text(&doc_a), initial);
+        assert_eq!(doc_text(&doc_b), initial);
+    }
 }

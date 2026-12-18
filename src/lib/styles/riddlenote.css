@@ -5370,10 +5370,24 @@
     gap: 0.5rem;
     padding: 0.55rem 0.7rem;
     border-bottom: var(--rn-hairline);
+    transition: border-color 120ms ease;
+  }
+
+  .rn-command-input:focus-within {
+    border-bottom-color: color-mix(in oklab, var(--ui-ring) 45%, var(--ui-border));
   }
 
   .rn-command-input [data-slot="command-input"] {
     flex: 1;
+    border: 0;
+    outline: none;
+    box-shadow: none;
+  }
+
+  .rn-command-input [data-slot="command-input"]:focus,
+  .rn-command-input [data-slot="command-input"]:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .rn-command-dialog [data-slot="command-item"] {
