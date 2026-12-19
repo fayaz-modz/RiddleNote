@@ -3272,11 +3272,7 @@
 <svelte:window
   onkeydown={handleGlobalKeydown}
   onclick={() => {
-    fileCtxMenu = null;
-    emptyExplorerCtxMenu = null;
-    tabCtxMenu = null;
     if (!isMobile) notificationsOpen = false;
-    vaultMenuOpen = false;
   }}
   onblur={() => {
     for (const tab of tabs) {

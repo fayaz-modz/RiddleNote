@@ -615,14 +615,10 @@
   }
 
   .rn-vault-menu {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: calc(100% + 4px);
     z-index: 70;
-    width: 100%;
-    min-width: 0;
-    max-width: 100%;
+    width: var(--anchor-width, 240px);
+    min-width: 210px;
+    max-width: min(320px, calc(100vw - 16px));
     box-sizing: border-box;
     max-height: min(50vh, 320px);
     overflow: auto;
