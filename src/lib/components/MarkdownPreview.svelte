@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Menu, MenuContent, MenuItem } from "@ui-sdk/svelte/menu";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
   import { scrollElementToCenter } from "$lib/editor/livePreview";
   import {
@@ -352,34 +353,24 @@
   </div>
   {#if statusMenu}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="rn-preview-status-backdrop"
-      onclick={() => (statusMenu = null)}
-      oncontextmenu={(e) => {
-        e.preventDefault();
-        statusMenu = null;
+    <Menu
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) statusMenu = null;
       }}
     >
-      <div
+      <MenuContent
+        presentation="auto"
+        anchor={{ x: statusMenu.x, y: statusMenu.y }}
         class="rn-preview-status-menu"
-        role="menu"
-        style={`left: ${statusMenu.x}px; top: ${statusMenu.y}px;`}
-        onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => {
-          if (e.key === "Escape") statusMenu = null;
-        }}
       >
         {#each TASK_STATUS_ORDER as marker (marker)}
           {@const status = getTaskStatus(marker)}
           {#if status}
-            <button
-              type="button"
-              class="rn-preview-status-item"
-              class:is-active={status.marker === statusMenu.current}
-              role="menuitem"
+            <MenuItem
+              class={status.marker === statusMenu.current ? "rn-preview-status-item is-active" : "rn-preview-status-item"}
               title={status.label}
-              onclick={() => {
+              onSelect={() => {
                 const menu = statusMenu;
                 statusMenu = null;
                 if (menu) setTaskMarker(menu.index, status.marker);
@@ -395,11 +386,11 @@
                 {/if}
               </span>
               <span class="rn-preview-status-label">{status.label}</span>
-            </button>
+            </MenuItem>
           {/if}
         {/each}
-      </div>
-    </div>
+      </MenuContent>
+    </Menu>
   {/if}
   {#if fnPopover}
     <!-- svelte-ignore a11y_no_static_element_interactions -->

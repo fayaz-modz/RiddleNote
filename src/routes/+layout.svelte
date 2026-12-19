@@ -3,6 +3,7 @@
   import "katex/dist/katex.min.css";
   import "$lib/styles/riddlenote.css";
   import { isExternalUrl, openExternalUrl } from "$lib/utils/openExternal";
+  import ImageLightbox from "$lib/components/ImageLightbox.svelte";
 
   let { children } = $props();
 
@@ -38,3 +39,4 @@
 </script>
 
 {@render children()}
+<ImageLightbox />

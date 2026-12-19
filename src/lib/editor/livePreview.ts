@@ -399,6 +399,9 @@ class MathWidget extends WidgetType {
   toDOM(view: EditorView) {
     const isDisplay = this.mode !== "inline";
     const el = document.createElement(this.mode === "block" ? "div" : "span");
+    if (!view.state.readOnly) {
+      el.contentEditable = "false";
+    }
     el.className =
       this.mode === "inline"
         ? "cm-rn-math-inline"
@@ -409,21 +412,45 @@ class MathWidget extends WidgetType {
       displayMode: isDisplay,
       throwOnError: false,
     });
+    let downX = 0;
+    let downY = 0;
     el.addEventListener("mousedown", (e) => {
-      if (!view.state.readOnly) {
-        e.preventDefault();
-        e.stopPropagation();
-        view.dispatch({
-          selection: { anchor: resolveWidgetPos(view, el, this.sourcePos) + (isDisplay ? 2 : 1) },
-          scrollIntoView: true,
-        });
-        view.focus();
-      }
+      const me = e as MouseEvent;
+      downX = me.clientX;
+      downY = me.clientY;
+      e.stopPropagation();
+    });
+    el.addEventListener("click", (e) => {
+      if (view.state.readOnly) return;
+      const me = e as MouseEvent;
+      const moved = Math.hypot(me.clientX - downX, me.clientY - downY) > 4;
+      const hasSelection = (window.getSelection()?.toString().length ?? 0) > 0;
+      if (moved || hasSelection) return;
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({
+        selection: { anchor: resolveWidgetPos(view, el, this.sourcePos) + (isDisplay ? 2 : 1) },
+        scrollIntoView: true,
+      });
+      view.focus();
+    });
+    el.addEventListener("dragstart", (e) => {
+      e.stopPropagation();
     });
     return el;
   }
 
-  ignoreEvent() {
+  ignoreEvent(event: Event) {
+    if (
+      event.type === "mousedown" ||
+      event.type === "mousemove" ||
+      event.type === "mouseup" ||
+      event.type === "click" ||
+      event.type === "selectstart" ||
+      event.type === "copy"
+    ) {
+      return true;
+    }
     return false;
   }
 }
@@ -1792,8 +1819,8 @@ function buildDecorations(
       }
     }
 
-    // Executable ```sql: / ```js: fenced blocks (collapsed to their result)
-    const execFence = trimmed.match(/^```(sql|js):$/);
+    // Executable ```sql: / ```js: / ```typst: fenced blocks (collapsed to their result)
+    const execFence = trimmed.match(/^```(sql|js|typst):$/);
     if (execFence) {
       let endLineNo = lineNo + 1;
       const buf: string[] = [];
@@ -1806,7 +1833,7 @@ function buildDecorations(
         const code = buf.join("\n").trim();
         const entriesNow = callbacks.getVaultEntries?.() ?? [];
         const widget = new ExecBlockWidget(
-          execFence[1] as "sql" | "js", code, line.from, vaultPath, relPath, allowJs,
+          execFence[1] as "sql" | "js" | "typst", code, line.from, vaultPath, relPath, allowJs,
           entriesNow.map((e) => e.relPath).join("|"), entriesNow
         );
         const inside = cursorOverlaps(line.from, endLine.to);
@@ -2496,7 +2523,7 @@ function buildDecorations(
         continue;
       }
       protectedRanges.push({ from: start, to: end });
-      const execInline = /^(sql|js):[ \t]+(\S.*)$/.exec(cm[1]);
+      const execInline = /^(sql|js|typst):[ \t]+(\S.*)$/.exec(cm[1]);
       if (execInline) {
         if (!cursorOverlaps(start, end)) {
           const entriesNow = callbacks.getVaultEntries?.() ?? [];
@@ -2504,7 +2531,7 @@ function buildDecorations(
             from: start, to: end,
             deco: Decoration.replace({
               widget: new ExecInlineWidget(
-                execInline[1] as "sql" | "js", execInline[2].trim(), start, vaultPath, relPath, allowJs,
+                execInline[1] as "sql" | "js" | "typst", execInline[2].trim(), start, vaultPath, relPath, allowJs,
                 entriesNow.map((e) => e.relPath).join("|"), entriesNow
               ),
             }),
@@ -3271,6 +3298,34 @@ export function createLivePreviewExtension(
       {
         key: "Enter",
         run: (view) => exitEmptyQuoteLine(view, callbacks),
+      },
+      {
+        key: "Backspace",
+        run: (view) => {
+          if (callbacks.isPreview() || view.state.readOnly) return false;
+          const sel = view.state.selection.main;
+          if (!sel.empty) return false;
+          const doc = view.state.doc;
+          const curLine = doc.lineAt(sel.head);
+          if (sel.head !== curLine.from || curLine.number <= 1) return false;
+          const prevLine = doc.line(curLine.number - 1);
+          const isTableRow = (text: string) => {
+            const t = text.trim();
+            return t.length >= 2 && t.startsWith("|") && t.includes("|", 1);
+          };
+          if (!isTableRow(prevLine.text)) return false;
+          let startNo = prevLine.number;
+          while (startNo > 1 && isTableRow(doc.line(startNo - 1).text)) {
+            startNo--;
+          }
+          const startLine = doc.line(startNo);
+          const endPos = Math.min(curLine.from, prevLine.to);
+          view.dispatch({
+            selection: { anchor: startLine.from, head: endPos },
+            scrollIntoView: true,
+          });
+          return true;
+        },
       },
     ])
   );

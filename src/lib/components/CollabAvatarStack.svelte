@@ -1,6 +1,13 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
   import {
+    Drawer,
+    DrawerBackdrop,
+    DrawerContent,
+    DrawerTitle,
+  } from "@ui-sdk/svelte/drawer";
+  import { Popover, PopoverContent } from "@ui-sdk/svelte/popover";
+  import {
     ArrowsClockwise,
     Check,
     GearSix,
@@ -307,61 +314,41 @@
   </div>
 {/snippet}
 
-{#if menuOpen}
-  {#if isMobile}
-    <div
-      class="rn-prop-sheet-backdrop"
-      role="presentation"
-      onclick={() => {
-        menuOpen = false;
-        editingNodeId = null;
-      }}
-      onkeydown={(e) => {
-        if (e.key === "Escape") {
-          menuOpen = false;
-          editingNodeId = null;
-        }
-      }}
-    >
-      <div
-        class="rn-prop-sheet"
-        role="dialog"
-        tabindex="-1"
-        aria-label="Collaborators"
-        onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => {
-          if (e.key === "Escape") {
-            menuOpen = false;
-            editingNodeId = null;
-          }
-        }}
-      >
-        <div class="rn-prop-sheet-handle" aria-hidden="true"></div>
-        <div class="rn-prop-sheet-header">
-          <span class="rn-prop-sheet-title">
-            {share?.name || "Sync & Members"}
-          </span>
-        </div>
-        <div class="rn-prop-sheet-list">
-          {@render syncMenuBody()}
-        </div>
+{#if isMobile}
+  <Drawer
+    bind:open={menuOpen}
+    onOpenChange={(open) => {
+      if (!open) editingNodeId = null;
+    }}
+  >
+    <DrawerBackdrop />
+    <DrawerContent class="rn-ui-drawer-sheet">
+      <div data-slot="grip" aria-hidden="true"></div>
+      <DrawerTitle class="rn-ui-drawer-title">
+        {share?.name || "Sync & Members"}
+      </DrawerTitle>
+      <div class="rn-ui-drawer-body">
+        {@render syncMenuBody()}
       </div>
-    </div>
-  {:else}
-    <div
+    </DrawerContent>
+  </Drawer>
+{:else}
+  <Popover
+    bind:open={menuOpen}
+    onOpenChange={(open) => {
+      if (!open) editingNodeId = null;
+    }}
+  >
+    <PopoverContent
+      anchor={{ x: menuAnchor.left, y: menuAnchor.top }}
+      side="bottom"
+      align="end"
+      sideOffset={6}
       class="rn-context-menu rn-sync-popover"
-      style={`left: ${menuAnchor.left}px; top: ${menuAnchor.top}px; width: 290px; max-height: 360px; overflow-y: auto;`}
-      role="dialog"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => {
-        if (e.key === "Escape") {
-          menuOpen = false;
-          editingNodeId = null;
-        }
-      }}
+      style="width: 290px; max-height: 360px; overflow-y: auto;"
+      aria-label={share?.name || "Sync & Members"}
     >
       {@render syncMenuBody()}
-    </div>
-  {/if}
+    </PopoverContent>
+  </Popover>
 {/if}

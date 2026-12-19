@@ -1,6 +1,19 @@
 <script lang="ts">
   import { Button } from "@ui-sdk/svelte/button";
   import {
+    Drawer,
+    DrawerBackdrop,
+    DrawerContent,
+    DrawerTitle,
+  } from "@ui-sdk/svelte/drawer";
+  import {
+    Menu,
+    MenuContent,
+    MenuItem,
+    MenuSeparator,
+  } from "@ui-sdk/svelte/menu";
+  import { MediaQuery } from "svelte/reactivity";
+  import {
     ArrowsClockwise,
     CaretDown,
     CaretRight,
@@ -30,6 +43,7 @@
   import type { ShareEntry } from "$lib/types";
 
   const ctx = getDockContext();
+  const narrowMq = new MediaQuery("(max-width: 768px)");
 
   let expanded = $state<Record<string, boolean>>({});
   let folderMenu = $state<{ x: number; y: number; share: ShareEntry } | null>(
@@ -220,56 +234,107 @@
   {/if}
 </div>
 
-{#if folderMenu}
-  {@const fm = folderMenu}
-  <div
-    class="rn-context-menu"
-    style={`left: ${fm.x}px; top: ${fm.y}px; width: 220px;`}
-    use:clampFixedMenu={folderMenu}
-    role="menu"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === "Escape") folderMenu = null;
+{#if narrowMq.current}
+  <Drawer
+    open={!!folderMenu}
+    onOpenChange={(open) => {
+      if (!open) folderMenu = null;
     }}
   >
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        folderMenu = null;
-        openShareDialog({
-          scope: fm.share.scope,
-          targetPath: fm.share.targetPath,
-          shareId: fm.share.id,
-        });
-      }}
+    <DrawerBackdrop />
+    <DrawerContent class="rn-ui-drawer-sheet">
+      {#if folderMenu}
+        {@const fm = folderMenu}
+        <div data-slot="grip" aria-hidden="true"></div>
+        <DrawerTitle class="rn-ui-drawer-title">{fm.share.name}</DrawerTitle>
+        <div class="rn-ui-drawer-body">
+          <button
+            type="button"
+            class="rn-ctx-item"
+            onclick={() => {
+              folderMenu = null;
+              openShareDialog({
+                scope: fm.share.scope,
+                targetPath: fm.share.targetPath,
+                shareId: fm.share.id,
+              });
+            }}
+          >
+            <ShareNetwork size={15} />
+            <span>Manage devices / users</span>
+          </button>
+          <button
+            type="button"
+            class="rn-ctx-item"
+            onclick={() => {
+              folderMenu = null;
+              void syncCollabShare(ctx.vaultPath, fm.share.id);
+            }}
+          >
+            <ArrowsClockwise size={15} />
+            <span>Sync now</span>
+          </button>
+          <div class="rn-ctx-sep"></div>
+          <button
+            type="button"
+            class="rn-ctx-item rn-ctx-danger"
+            onclick={() => {
+              folderMenu = null;
+              void deleteCollabShare(ctx.vaultPath, fm.share.id);
+            }}
+          >
+            <Trash size={15} />
+            <span>Stop sharing</span>
+          </button>
+        </div>
+      {/if}
+    </DrawerContent>
+  </Drawer>
+{:else if folderMenu}
+  {@const fm = folderMenu}
+  <Menu
+    open={true}
+    onOpenChange={(open) => {
+      if (!open) folderMenu = null;
+    }}
+  >
+    <MenuContent
+      anchor={{ x: fm.x, y: fm.y }}
+      class="rn-context-menu"
+      style="width: 220px;"
     >
-      <ShareNetwork size={15} />
-      <span>Manage devices / users</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        folderMenu = null;
-        void syncCollabShare(ctx.vaultPath, fm.share.id);
-      }}
-    >
-      <ArrowsClockwise size={15} />
-      <span>Sync now</span>
-    </button>
-    <div class="rn-ctx-sep"></div>
-    <button
-      type="button"
-      class="rn-ctx-item rn-ctx-danger"
-      onclick={() => {
-        folderMenu = null;
-        void deleteCollabShare(ctx.vaultPath, fm.share.id);
-      }}
-    >
-      <Trash size={15} />
-      <span>Stop sharing</span>
-    </button>
-  </div>
+      <MenuItem
+        class="rn-ctx-item"
+        onSelect={() => {
+          openShareDialog({
+            scope: fm.share.scope,
+            targetPath: fm.share.targetPath,
+            shareId: fm.share.id,
+          });
+        }}
+      >
+        <ShareNetwork size={15} />
+        <span>Manage devices / users</span>
+      </MenuItem>
+      <MenuItem
+        class="rn-ctx-item"
+        onSelect={() => {
+          void syncCollabShare(ctx.vaultPath, fm.share.id);
+        }}
+      >
+        <ArrowsClockwise size={15} />
+        <span>Sync now</span>
+      </MenuItem>
+      <MenuSeparator class="rn-ctx-sep" />
+      <MenuItem
+        class="rn-ctx-item rn-ctx-danger"
+        onSelect={() => {
+          void deleteCollabShare(ctx.vaultPath, fm.share.id);
+        }}
+      >
+        <Trash size={15} />
+        <span>Stop sharing</span>
+      </MenuItem>
+    </MenuContent>
+  </Menu>
 {/if}

@@ -29,7 +29,7 @@
 {:else if view === "collab"}
   <CollabPanel />
 {:else if view === "tags"}
-  <TagsPanel />
+  <TagsPanel scope="file" />
 {:else if view === "links"}
   <LinksPanel />
 {/if}

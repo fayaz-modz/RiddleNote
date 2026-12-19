@@ -48,7 +48,24 @@ function stripCode(body: string): string {
 }
 
 export function normalizeTag(tag: string): string {
-  return tag.replace(/^#+/, "").trim().toLowerCase();
+  return tag
+    .replace(/^#+/, "")
+    .trim()
+    .replace(/^\/+|\/+$/g, "")
+    .replace(/[.,:;!?]+$/g, "")
+    .replace(/\/{2,}/g, "/")
+    .toLowerCase();
+}
+
+export function expandTagHierarchy(tag: string): string[] {
+  const clean = normalizeTag(tag);
+  if (!clean) return [];
+  const parts = clean.split("/").filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    out.push(parts.slice(0, i + 1).join("/"));
+  }
+  return out;
 }
 
 export function extractLinks(body: string): string[] {
@@ -70,7 +87,8 @@ export function extractTags(body: string): string[] {
   const text = stripCode(body);
   const tags = new Set<string>();
   for (const match of text.matchAll(/(?:^|[\s(])#([\w/-]*[A-Za-z][\w/-]*)/g)) {
-    tags.add(normalizeTag(match[1]));
+    const normalized = normalizeTag(match[1]);
+    if (normalized) tags.add(normalized);
   }
   return [...tags];
 }

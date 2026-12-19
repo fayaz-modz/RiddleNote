@@ -1,5 +1,6 @@
 import { EditorView, WidgetType } from "@codemirror/view";
 import { vaultQuery } from "$lib/api/database";
+import { renderTypstPagesWithText, typstRenderSvg } from "$lib/api/typst";
 import {
   attachRiddleIframe,
   buildVaultTables,
@@ -40,14 +41,47 @@ function resolveWidgetPos(
   }
 }
 
-/** ```sql: / ```js: fenced block in Live Preview, collapsed to its result. */
+async function runTypstInto(
+  target: HTMLElement,
+  vaultPath: string,
+  relPath: string,
+  code: string | null,
+  inline: boolean
+) {
+  try {
+    const sourceOverride =
+      code === null
+        ? null
+        : inline
+          ? `#set page(width: auto, height: auto, margin: 0.15em, fill: none)\n${code}`
+          : `#set page(width: auto, height: auto, margin: 0.6em, fill: none)\n${code}`;
+    const res = await typstRenderSvg(vaultPath, relPath, sourceOverride, true);
+    if (!target.isConnected) return;
+    if (res.pages.length > 0) {
+      renderTypstPagesWithText(target, res, { inline });
+    } else {
+      const errMsg = res.diagnostics.find((d) => d.severity === "error")?.message ?? "Typst error";
+      target.innerHTML = "";
+      const err = document.createElement(inline ? "span" : "div");
+      err.className = "rn-typst-embed-err";
+      err.textContent = errMsg;
+      target.appendChild(err);
+    }
+  } catch (err) {
+    if (!target.isConnected) return;
+    target.textContent = String(err);
+    target.classList.add("rn-typst-embed-err");
+  }
+}
+
+/** ```sql: / ```js: / ```typst: fenced block in Live Preview, collapsed to its result. */
 export class ExecBlockWidget extends WidgetType {
   detach: (() => void) | null = null;
   unsubVault: (() => void) | null = null;
   refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
-    readonly kind: "sql" | "js",
+    readonly kind: "sql" | "js" | "typst",
     readonly code: string,
     readonly sourcePos: number,
     readonly vaultPath: string,
@@ -77,7 +111,8 @@ export class ExecBlockWidget extends WidgetType {
     head.className = "rn-exec-head";
     const label = document.createElement("span");
     label.className = "rn-exec-label";
-    label.textContent = this.kind === "sql" ? "SQL query" : "JS query";
+    label.textContent =
+      this.kind === "sql" ? "SQL query" : this.kind === "js" ? "JS query" : "Typst";
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "rn-exec-edit";
@@ -101,6 +136,12 @@ export class ExecBlockWidget extends WidgetType {
     result.className = "rn-exec-result";
     wrap.append(head, result);
 
+    if (this.kind === "typst") {
+      result.className = "rn-typst-embed-block";
+      result.textContent = "Rendering Typst…";
+      void runTypstInto(result, this.vaultPath, this.relPath, this.code, false);
+      return wrap;
+    }
     if (this.kind === "sql") {
       result.textContent = "Running…";
       void runSqlInto(result, this.code, view, true);
@@ -178,14 +219,14 @@ export class ExecBlockWidget extends WidgetType {
   }
 }
 
-/** Inline `sql: …` / `js: …` line in Live Preview, replaced by its result. */
+/** Inline `sql: …` / `js: …` / `typst: …` line in Live Preview, replaced by its result. */
 export class ExecInlineWidget extends WidgetType {
   detach: (() => void) | null = null;
   unsubVault: (() => void) | null = null;
   refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
-    readonly kind: "sql" | "js",
+    readonly kind: "sql" | "js" | "typst",
     readonly code: string,
     readonly sourcePos: number,
     readonly vaultPath: string,
@@ -212,6 +253,12 @@ export class ExecInlineWidget extends WidgetType {
     const span = document.createElement("span");
     span.className = `rn-exec-inline rn-exec-inline-${this.kind}`;
     span.title = `${this.kind}: ${this.code}`;
+    if (this.kind === "typst") {
+      span.className += " rn-typst-embed-inline";
+      span.textContent = "…";
+      void runTypstInto(span, this.vaultPath, this.relPath, this.code, true);
+      return span;
+    }
     if (this.kind === "sql") {
       span.textContent = "…";
       void runSqlInto(span, this.code, view, false);

@@ -353,7 +353,7 @@
                 <div class="rn-typst-text-layer">
                   {#each spans as span, si (si)}
                     <span
-                      style={`left:${(span.x / pw) * 100}%;top:${((span.y - span.size * 0.82) / ph) * 100}%;width:${(span.width / pw) * 100}%;font-size:${(span.size / pw) * 100}cqw;`}
+                      style={`left:${(span.x / pw) * 100}%;top:${((span.y - span.size * 0.82) / ph) * 100}%;width:${(span.width / pw) * 100}%;font-size:calc(${((span.size / pw) * 720).toFixed(2)}px * var(--rn-typst-zoom, 1));`}
                     >{span.text}</span>
                   {/each}
                 </div>

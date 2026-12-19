@@ -2,7 +2,6 @@
   import { onDestroy } from "svelte";
   import { drag } from "d3-drag";
   import {
-    forceCenter,
     forceCollide,
     forceLink,
     forceManyBody,
@@ -141,7 +140,6 @@
           .strength(0.5)
       )
       .force("charge", forceManyBody<SimNode>().strength(charge))
-      .force("center", forceCenter(width / 2, boxHeight / 2))
       .force("x", forceX<SimNode>(width / 2).strength(gravity))
       .force("y", forceY<SimNode>(boxHeight / 2).strength(gravity))
       .force(
@@ -296,7 +294,6 @@
       boxHeight = nextHeight;
       svg.attr("viewBox", [0, 0, width, boxHeight]);
       simulation
-        .force("center", forceCenter(width / 2, boxHeight / 2))
         .force("x", forceX<SimNode>(width / 2).strength(gravity))
         .force("y", forceY<SimNode>(boxHeight / 2).strength(gravity));
       for (const entry of simNodes) {

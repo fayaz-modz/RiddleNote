@@ -9,6 +9,14 @@ import {
   type LinkRef,
 } from "./links";
 
+export interface TagTreeNode {
+  name: string;
+  fullPath: string;
+  directNotes: string[];
+  totalCount: number;
+  children: TagTreeNode[];
+}
+
 export interface TagGroup {
   tag: string;
   notes: string[];
@@ -70,13 +78,21 @@ export class VaultIndex {
     this.loading = true;
     this.error = "";
 
+    const parseForPath = (relPath: string, content: string): FileMeta => {
+      const meta = parseFile(content);
+      if (!relPath.toLowerCase().endsWith(".md")) {
+        meta.tags = [];
+      }
+      return meta;
+    };
+
     const next: Record<string, FileMeta> = {};
     const existing = this.files;
     await Promise.all(
       notes.map(async (relPath) => {
         const override = this.overrides.get(relPath);
         if (override !== undefined) {
-          next[relPath] = parseFile(override);
+          next[relPath] = parseForPath(relPath, override);
           return;
         }
         if (!force && existing[relPath]) {
@@ -85,7 +101,7 @@ export class VaultIndex {
         }
         try {
           const content = await readVaultFile(vaultPath, relPath);
-          next[relPath] = parseFile(content);
+          next[relPath] = parseForPath(relPath, content);
         } catch (err) {
           this.error = String(err);
         }
@@ -98,7 +114,11 @@ export class VaultIndex {
 
   setContent(relPath: string, content: string) {
     this.overrides.set(relPath, content);
-    this.files = { ...this.files, [relPath]: parseFile(content) };
+    const meta = parseFile(content);
+    if (!relPath.toLowerCase().endsWith(".md")) {
+      meta.tags = [];
+    }
+    this.files = { ...this.files, [relPath]: meta };
     for (const fn of [...contentChangeListeners]) fn(relPath);
   }
 
@@ -183,7 +203,76 @@ export class VaultIndex {
     }
     return [...map.entries()]
       .map(([tag, notes]) => ({ tag, notes: [...notes].sort() }))
-      .sort((a, b) => a.tag.localeCompare(b.tag));
+      .sort((a, b) => b.notes.length - a.notes.length || a.tag.localeCompare(b.tag));
+  }
+
+  /** Build nested tag folders (tags containing `/` or having children), sorted by total mentions descending. */
+  tagTree(): TagTreeNode[] {
+    interface MutableNode {
+      name: string;
+      fullPath: string;
+      direct: Set<string>;
+      all: Set<string>;
+      children: Map<string, MutableNode>;
+    }
+    const roots = new Map<string, MutableNode>();
+
+    for (const [path, meta] of Object.entries(this.files)) {
+      for (const rawTag of meta.tags) {
+        const parts = rawTag.split("/").filter(Boolean);
+        if (parts.length === 0) continue;
+        let currentMap = roots;
+        let acc = "";
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          acc = acc ? `${acc}/${part}` : part;
+          let node = currentMap.get(part);
+          if (!node) {
+            node = {
+              name: part,
+              fullPath: acc,
+              direct: new Set(),
+              all: new Set(),
+              children: new Map(),
+            };
+            currentMap.set(part, node);
+          }
+          node.all.add(path);
+          if (i === parts.length - 1) {
+            node.direct.add(path);
+          }
+          currentMap = node.children;
+        }
+      }
+    }
+
+    const finalize = (m: MutableNode): TagTreeNode => ({
+      name: m.name,
+      fullPath: m.fullPath,
+      directNotes: [...m.direct].sort(),
+      totalCount: m.all.size,
+      children: [...m.children.values()]
+        .map(finalize)
+        .sort((a, b) => b.totalCount - a.totalCount || a.name.localeCompare(b.name)),
+    });
+
+    return [...roots.values()]
+      .filter((n) => n.children.size > 0)
+      .map(finalize)
+      .sort((a, b) => b.totalCount - a.totalCount || a.name.localeCompare(b.name));
+  }
+
+  /** Top-level tags with no nesting (no `/` and no child tags), sorted by mention count descending. */
+  orphanTags(): TagGroup[] {
+    const groups = this.tagGroups();
+    const parentsWithChildren = new Set<string>();
+    for (const g of groups) {
+      const idx = g.tag.indexOf("/");
+      if (idx > 0) parentsWithChildren.add(g.tag.slice(0, idx));
+    }
+    return groups.filter(
+      (g) => !g.tag.includes("/") && !parentsWithChildren.has(g.tag)
+    );
   }
 
   propertyGroups(): PropertyGroup[] {

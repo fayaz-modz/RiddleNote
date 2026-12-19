@@ -15,6 +15,13 @@
     DialogTitle,
   } from "@ui-sdk/svelte/dialog";
   import {
+    Menu,
+    MenuContent,
+    MenuItem,
+    MenuSeparator,
+    MenuTrigger,
+  } from "@ui-sdk/svelte/menu";
+  import {
     ArrowLeft,
     ArrowRight,
     CirclesThreePlus,
@@ -60,6 +67,7 @@
   } from "$lib/panels/types";
   import NoteEditor from "../NoteEditor.svelte";
   import DatabaseGrid from "../DatabaseGrid.svelte";
+  import MediaViewer from "../MediaViewer.svelte";
   import SidebarView from "./views/SidebarView.svelte";
 
   interface Props {
@@ -641,8 +649,6 @@
   onclick={() => {
     if (pane.activeTabId) ctx.activateTab(pane.id, pane.activeTabId);
     else ctx.layout.setFocused(pane.id);
-    addMenuOpen = false;
-    editorMenuOpen = false;
   }}
   onkeydown={(event) => {
     if (event.key === "Enter") ctx.layout.setFocused(pane.id);
@@ -755,49 +761,32 @@
     {/if}
 
     <div class="rn-pane-add-wrap">
-      <button
-        type="button"
-        class="rn-icon-btn rn-pane-add"
-        title="Add note or panel"
-        aria-label="Add note or panel"
-        aria-expanded={addMenuOpen}
-        onclick={(event) => {
-          event.stopPropagation();
-          addMenuOpen = !addMenuOpen;
-        }}
-      >
-        <Plus size="1em" />
-      </button>
-      {#if addMenuOpen}
-        <div class="rn-add-menu" role="menu">
-          <button
-            type="button"
-            class="rn-ctx-item"
-            onclick={() => {
-              addMenuOpen = false;
-              ctx.createNote(pane.id);
-            }}
-          >
+      <Menu bind:open={addMenuOpen}>
+        <MenuTrigger
+          class="rn-icon-btn rn-pane-add"
+          title="Add note or panel"
+          aria-label="Add note or panel"
+        >
+          <Plus size="1em" />
+        </MenuTrigger>
+        <MenuContent class="rn-add-menu">
+          <MenuItem class="rn-ctx-item" onSelect={() => ctx.createNote(pane.id)}>
             <NotePencil size={14} />
             <span>New note</span>
-          </button>
+          </MenuItem>
           {#if missingViews.length > 0}
-            <div class="rn-ctx-sep"></div>
+            <MenuSeparator class="rn-ctx-sep" />
           {/if}
           {#each missingViews as view (view)}
-            <button
-              type="button"
+            <MenuItem
               class="rn-ctx-item"
-              onclick={() => {
-                addMenuOpen = false;
-                ctx.layout.addTab(pane.id, makeViewTab(view));
-              }}
+              onSelect={() => ctx.layout.addTab(pane.id, makeViewTab(view))}
             >
               <span>{VIEW_LABELS[view]}</span>
-            </button>
+            </MenuItem>
           {/each}
-        </div>
-      {/if}
+        </MenuContent>
+      </Menu>
     </div>
     {#if headerTrail}
       <div class="rn-pane-header-controls">
@@ -846,142 +835,125 @@
         </button>
       {/if}
       <div class="rn-editor-menu-wrap">
-        <button
-          type="button"
-          class="rn-icon-btn"
-          aria-label="More file actions"
-          title="More"
-          aria-expanded={editorMenuOpen}
-          onclick={(event) => {
-            event.stopPropagation();
-            editorMenuOpen = !editorMenuOpen;
-          }}
-        >
-          <DotsThreeVertical size="1em" />
-        </button>
-        {#if editorMenuOpen}
-          <div class="rn-add-menu" role="menu">
-            <button
-              type="button"
-              class="rn-ctx-item"
-              onclick={() => {
-                editorMenuOpen = false;
-                ctx.renameFile(activeDocRelPath);
-              }}
-            >
+        <Menu bind:open={editorMenuOpen}>
+          <MenuTrigger
+            class="rn-icon-btn"
+            aria-label="More file actions"
+            title="More"
+          >
+            <DotsThreeVertical size="1em" />
+          </MenuTrigger>
+          <MenuContent class="rn-add-menu">
+            <MenuItem class="rn-ctx-item" onSelect={() => ctx.renameFile(activeDocRelPath)}>
               <PencilSimple size={14} />
               <span>Rename file</span>
-            </button>
-            <button
-              type="button"
+            </MenuItem>
+            <MenuItem
               class="rn-ctx-item rn-ctx-danger"
-              onclick={() => {
-                editorMenuOpen = false;
-                ctx.deleteFile(activeDocRelPath);
-              }}
+              onSelect={() => ctx.deleteFile(activeDocRelPath)}
             >
               <Trash size={14} />
               <span>Delete file</span>
-            </button>
+            </MenuItem>
             {#if activeDocRelPath.toLowerCase().endsWith(".typ") && activeDocument}
-              <div class="rn-ctx-sep"></div>
-              <button
-                type="button"
+              <MenuSeparator class="rn-ctx-sep" />
+              <MenuItem
                 class="rn-ctx-item"
-                onclick={async () => {
-                  editorMenuOpen = false;
-                  const formatted = await typstFormat(activeDocument.content);
-                  if (formatted !== activeDocument.content) {
-                    ctx.updateContent(activeDocRelPath, formatted);
-                  }
+                onSelect={() => {
+                  void (async () => {
+                    const formatted = await typstFormat(activeDocument.content);
+                    if (formatted !== activeDocument.content) {
+                      ctx.updateContent(activeDocRelPath, formatted);
+                    }
+                  })();
                 }}
               >
                 <Code size={14} />
                 <span>Format document</span>
-              </button>
-              <button
-                type="button"
+              </MenuItem>
+              <MenuItem
                 class="rn-ctx-item"
-                onclick={async () => {
-                  editorMenuOpen = false;
-                  const base = activeDocRelPath.split("/").pop()?.replace(/\.typ$/i, "") || "document";
-                  const outPath = await save({
-                    defaultPath: `${base}.pdf`,
-                    filters: [{ name: "PDF", extensions: ["pdf"] }],
-                  });
-                  if (!outPath) return;
-                  const s = await getTypstPluginSettings(ctx.vaultPath);
-                  await typstExportPdf(
-                    ctx.vaultPath,
-                    activeDocRelPath,
-                    activeDocument.content,
-                    outPath,
-                    s.autoFetchPackages
-                  );
+                onSelect={() => {
+                  void (async () => {
+                    const base = activeDocRelPath.split("/").pop()?.replace(/\.typ$/i, "") || "document";
+                    const outPath = await save({
+                      defaultPath: `${base}.pdf`,
+                      filters: [{ name: "PDF", extensions: ["pdf"] }],
+                    });
+                    if (!outPath) return;
+                    const s = await getTypstPluginSettings(ctx.vaultPath);
+                    await typstExportPdf(
+                      ctx.vaultPath,
+                      activeDocRelPath,
+                      activeDocument.content,
+                      outPath,
+                      s.autoFetchPackages
+                    );
+                  })();
                 }}
               >
                 <FileText size={14} />
                 <span>Export as PDF</span>
-              </button>
-              <button
-                type="button"
+              </MenuItem>
+              <MenuItem
                 class="rn-ctx-item"
-                onclick={async () => {
-                  editorMenuOpen = false;
-                  const base = activeDocRelPath.split("/").pop()?.replace(/\.typ$/i, "") || "document";
-                  const outPath = await save({
-                    defaultPath: `${base}.svg`,
-                    filters: [{ name: "SVG", extensions: ["svg"] }],
-                  });
-                  if (!outPath) return;
-                  const s = await getTypstPluginSettings(ctx.vaultPath);
-                  await typstExportSvg(
-                    ctx.vaultPath,
-                    activeDocRelPath,
-                    activeDocument.content,
-                    outPath,
-                    s.autoFetchPackages
-                  );
+                onSelect={() => {
+                  void (async () => {
+                    const base = activeDocRelPath.split("/").pop()?.replace(/\.typ$/i, "") || "document";
+                    const outPath = await save({
+                      defaultPath: `${base}.svg`,
+                      filters: [{ name: "SVG", extensions: ["svg"] }],
+                    });
+                    if (!outPath) return;
+                    const s = await getTypstPluginSettings(ctx.vaultPath);
+                    await typstExportSvg(
+                      ctx.vaultPath,
+                      activeDocRelPath,
+                      activeDocument.content,
+                      outPath,
+                      s.autoFetchPackages
+                    );
+                  })();
                 }}
               >
                 <Image size={14} />
                 <span>Export as SVG</span>
-              </button>
-              <button
-                type="button"
+              </MenuItem>
+              <MenuItem
                 class="rn-ctx-item"
-                onclick={async () => {
-                  editorMenuOpen = false;
-                  const s = await getTypstPluginSettings(ctx.vaultPath);
-                  await setTypstLiveSplitPreview(ctx.vaultPath, !s.liveSplitPreview);
+                onSelect={() => {
+                  void (async () => {
+                    const s = await getTypstPluginSettings(ctx.vaultPath);
+                    await setTypstLiveSplitPreview(ctx.vaultPath, !s.liveSplitPreview);
+                  })();
                 }}
               >
                 <Eye size={14} />
                 <span>Toggle live split preview</span>
-              </button>
+              </MenuItem>
             {/if}
             {#if !activeDocRelPath.toLowerCase().endsWith(".rdb")}
-              <div class="rn-ctx-sep"></div>
-              <button
-                type="button"
+              <MenuSeparator class="rn-ctx-sep" />
+              <MenuItem
                 class="rn-ctx-item"
-                onclick={() => {
-                  editorMenuOpen = false;
+                onSelect={() => {
                   rawCodeTabId = rawCode ? null : (activeTab?.id ?? null);
                 }}
               >
                 <Code size={14} />
                 <span>{rawCode ? "Hide raw code" : "Show raw code"}</span>
-              </button>
+              </MenuItem>
             {/if}
-          </div>
-        {/if}
+          </MenuContent>
+        </Menu>
       </div>
     </div>
 
     <div class="rn-pane-body">
       {#if activeDocRelPath.toLowerCase().endsWith(".rdb")}
         <DatabaseGrid vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
+      {:else if /\.(png|jpe?g|gif|webp|avif|bmp|ico|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|aac)$/i.test(activeDocRelPath)}
+        <MediaViewer vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
       {:else if activeDocument}
       {#key activeTab?.id ?? activeDocRelPath}
         <NoteEditor

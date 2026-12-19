@@ -1,4 +1,6 @@
 import { pdfRenderPage, readVaultBinaryDataUrl, readVaultFile } from "$lib/api/vault";
+import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
+import { renderTypstPagesWithText, typstRenderSvg } from "$lib/api/typst";
 import {
   attachCodeCopyButtons,
   buildSandboxedHtmlSrcdoc,
@@ -317,8 +319,16 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
         bodyEl.replaceChildren(titleNode, iframe);
       }
     } else if (kind === "svg") {
-      bodyEl.replaceChildren(titleNode);
-      bodyEl.insertAdjacentHTML("beforeend", await readVaultFile(vp, src));
+      const rawSvg = await readVaultFile(vp, src);
+      const wrap = document.createElement("div");
+      wrap.innerHTML = rawSvg;
+      wrap.style.cursor = "zoom-in";
+      wrap.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rawSvg)}`;
+        openImageLightbox(dataUrl, src);
+      });
+      bodyEl.replaceChildren(titleNode, wrap);
     } else if (kind === "image") {
       const dataUrl = await readVaultBinaryDataUrl(vp, src);
       const img = document.createElement("img");
@@ -350,6 +360,26 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
       audio.src = dataUrl;
       audio.controls = true;
       bodyEl.replaceChildren(titleNode, audio);
+    } else if (kind === "typst") {
+      const res = await typstRenderSvg(vp, src, null, true);
+      const wrap = document.createElement("div");
+      wrap.className = "rn-typst-embed-block";
+      if (res.pages.length > 0) {
+        renderTypstPagesWithText(wrap, res, { inline: false });
+        wrap.style.cursor = "zoom-in";
+        wrap.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(res.pages[0])}`;
+          openImageLightbox(dataUrl, src);
+        });
+      } else {
+        const errMsg = res.diagnostics.find((d) => d.severity === "error")?.message ?? "Typst error";
+        const err = document.createElement("div");
+        err.className = "rn-typst-embed-err";
+        err.textContent = errMsg;
+        wrap.appendChild(err);
+      }
+      bodyEl.replaceChildren(titleNode, wrap);
     } else if (kind === "pdf") {
       // First-page render (hayro) instead of an iframe data URL; opening
       // the PDF tab gives the full viewer (search/annotations/thumbs).

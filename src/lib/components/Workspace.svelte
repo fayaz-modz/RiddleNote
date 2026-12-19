@@ -2,7 +2,14 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { exit, onBackButtonPress } from "@tauri-apps/api/app";
+  import {
+    vaultIndexRebuild,
+    vaultIndexUpdateFile,
+    type TagIndexStatus,
+  } from "$lib/api/tagIndex";
   import { listen } from "@tauri-apps/api/event";
+  import TagsPanel from "$lib/components/panels/views/TagsPanel.svelte";
+  import { Tag } from "phosphor-svelte";
   import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
@@ -21,6 +28,23 @@
     DialogContent,
     DialogTitle,
   } from "@ui-sdk/svelte/dialog";
+  import {
+    Drawer,
+    DrawerBackdrop,
+    DrawerContent,
+    DrawerTitle,
+  } from "@ui-sdk/svelte/drawer";
+  import {
+    Menu,
+    MenuContent,
+    MenuItem,
+    MenuSeparator,
+    MenuTrigger,
+  } from "@ui-sdk/svelte/menu";
+  import {
+    Popover,
+    PopoverContent,
+  } from "@ui-sdk/svelte/popover";
   import { Input } from "@ui-sdk/svelte/input";
   import {
     Resizable,
@@ -261,7 +285,7 @@
   let renameFileValue = $state("");
 
   let selectedPaths = $state<string[]>([]);
-  let leftExplorerMode = $state<"files" | "collab">("files");
+  let leftExplorerMode = $state<"files" | "collab" | "tags">("files");
   let multiSelectMode = $state(false);
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
   let importFileInput = $state<HTMLInputElement | null>(null);
@@ -1762,19 +1786,24 @@
     const textExts = ["md", "typ", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
     const isPdf = ext === "pdf";
     const isDb = ext === "rdb";
-    if (!textExts.includes(ext) && !isPdf && !isDb) {
+    const isMedia = [
+      "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
+      "mp4", "webm", "mov", "m4v", "ogv",
+      "mp3", "wav", "ogg", "m4a", "flac", "aac",
+    ].includes(ext);
+    if (!textExts.includes(ext) && !isPdf && !isDb && !isMedia) {
       statusMsg = `Binary asset: ${relPath} (embed via ![[${relPath}]])`;
       return;
     }
 
     if (!tabs.some((tab) => tab.relPath === relPath)) {
-      const content = isPdf || isDb ? "" : await readVaultFile(vaultPath, relPath);
+      const content = isPdf || isDb || isMedia ? "" : await readVaultFile(vaultPath, relPath);
       const name = relPath.split("/").pop() ?? relPath;
       tabs = [
         ...tabs,
         { relPath, name, content, savedContent: content, dirty: false },
       ];
-      if (!isPdf && !isDb) {
+      if (!isPdf && !isDb && !isMedia) {
         index.setContent(relPath, content);
       }
     }
@@ -1805,6 +1834,35 @@
     statusMsg = `Opened ${relPath}`;
   }
 
+  let tagIndexStatus = $state<TagIndexStatus>({
+    state: "idle",
+    indexed: 0,
+    total: 0,
+    tagCount: 0,
+  });
+
+  $effect(() => {
+    const vp = vaultPath;
+    if (!vp) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void listen<TagIndexStatus>("vault-index-status", (ev) => {
+      if (!cancelled) tagIndexStatus = ev.payload;
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    void vaultIndexRebuild(vp).catch(() => {});
+    const timer = setInterval(() => {
+      void vaultIndexRebuild(vp).catch(() => {});
+    }, 300_000);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      clearInterval(timer);
+    };
+  });
+
   async function persistTab(relPath: string) {
     if (relPath.toLowerCase().endsWith(".pdf")) return;
     tabSave.cancelTimer(relPath);
@@ -1819,6 +1877,9 @@
     tabSave.beginSave(relPath);
     try {
       await writeVaultFile(vaultPath, relPath, contentToSave);
+      if (relPath.toLowerCase().endsWith(".md")) {
+        void vaultIndexUpdateFile(vaultPath, relPath, contentToSave).catch(() => {});
+      }
       tabSave.recordWrite(relPath);
       tabs = tabs.map((tab) => {
         if (tab.relPath !== relPath) return tab;
@@ -3296,49 +3357,29 @@
 {#snippet sidebarFooter()}
   <div class="rn-sidebar-footer">
     <div class="rn-vault-menu-wrap">
-      <button
-        type="button"
-        class="rn-vault-switch"
-        aria-haspopup="menu"
-        aria-expanded={vaultMenuOpen}
-        title={vaultPath}
-        onclick={(event) => {
-          event.stopPropagation();
-          vaultMenuOpen = !vaultMenuOpen;
-        }}
-      >
-        <span class="rn-vault-title">{vaultName}</span>
-        <CaretDown size={11} />
-      </button>
-      {#if vaultMenuOpen}
-        <div class="rn-vault-menu" role="menu">
+      <Menu bind:open={vaultMenuOpen}>
+        <MenuTrigger class="rn-vault-switch" title={vaultPath}>
+          <span class="rn-vault-title">{vaultName}</span>
+          <CaretDown size={11} />
+        </MenuTrigger>
+        <MenuContent class="rn-vault-menu">
           {#each config.recentVaults as vault (vault.path)}
-            <button
-              type="button"
+            <MenuItem
               class="rn-vault-menu-item"
-              role="menuitem"
               data-rn-active={vault.path === vaultPath}
-              onclick={() => void switchVault(vault.path)}
+              onSelect={() => void switchVault(vault.path)}
             >
               <span class="rn-vault-menu-name">{vault.name}</span>
               <span class="rn-vault-menu-path">{vault.path}</span>
-            </button>
+            </MenuItem>
           {/each}
-          <div class="rn-ctx-sep"></div>
-          <button
-            type="button"
-            class="rn-ctx-item"
-            role="menuitem"
-            onclick={() => {
-              vaultMenuOpen = false;
-              void openVaultManager();
-            }}
-          >
+          <MenuSeparator class="rn-ctx-sep" />
+          <MenuItem class="rn-ctx-item" onSelect={() => void openVaultManager()}>
             <FolderOpen size={14} />
             <span>Manage vaults</span>
-          </button>
-        </div>
-      {/if}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
     </div>
     <button
       type="button"
@@ -3431,6 +3472,19 @@
       >
         <UsersThree size="1em" />
       </button>
+      <button
+        type="button"
+        class="rn-icon-btn"
+        data-rn-active={leftExplorerMode === "tags"}
+        title="Tags"
+        aria-label="Tags"
+        onclick={() => {
+          leftExplorerMode = leftExplorerMode === "tags" ? "files" : "tags";
+          sidebarOpen = true;
+        }}
+      >
+        <Tag size="1em" />
+      </button>
     </div>
     <div class="rn-ribbon-group" style="margin-top: auto;">
       <button
@@ -3453,42 +3507,57 @@
       <ResizablePanel defaultSize={22} minSize={15} maxSize={45} id="rn-sidebar-left">
         <div class="rn-sidebar-header">
           <div class="rn-row">
-            <button
-              type="button"
-              class="rn-icon-btn"
-              title="New Note"
-              aria-label="New Note"
-              onclick={() => startCreateEntry("note")}
-            >
-              <NotePencil size="1em" />
-            </button>
-            <button
-              type="button"
-              class="rn-icon-btn"
-              title="New Folder"
-              aria-label="New Folder"
-              onclick={() => startCreateEntry("folder")}
-            >
-              <FolderPlus size="1em" />
-            </button>
-            <button
-              type="button"
-              class="rn-icon-btn"
-              title="Import files"
-              aria-label="Import files"
-              onclick={() => void importFiles()}
-            >
-              <UploadSimple size="1em" />
-            </button>
-            <button
-              type="button"
-              class="rn-icon-btn"
-              title="Share / Collaborate"
-              aria-label="Share / Collaborate"
-              onclick={() => openShareDialog({ scope: "vault", targetPath: "" })}
-            >
-              <ShareNetwork size="1em" />
-            </button>
+            {#if leftExplorerMode === "files"}
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="New Note"
+                aria-label="New Note"
+                onclick={() => startCreateEntry("note")}
+              >
+                <NotePencil size="1em" />
+              </button>
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="New Folder"
+                aria-label="New Folder"
+                onclick={() => startCreateEntry("folder")}
+              >
+                <FolderPlus size="1em" />
+              </button>
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="Import files"
+                aria-label="Import files"
+                onclick={() => void importFiles()}
+              >
+                <UploadSimple size="1em" />
+              </button>
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="Share / Collaborate"
+                aria-label="Share / Collaborate"
+                onclick={() => openShareDialog({ scope: "vault", targetPath: "" })}
+              >
+                <ShareNetwork size="1em" />
+              </button>
+            {:else if leftExplorerMode === "collab"}
+              <span class="rn-sidebar-title">Collab</span>
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="Share / Collaborate"
+                aria-label="Share / Collaborate"
+                onclick={() => openShareDialog({ scope: "vault", targetPath: "" })}
+              >
+                <ShareNetwork size="1em" />
+              </button>
+            {:else if leftExplorerMode === "tags"}
+              <span class="rn-sidebar-title">Tags</span>
+            {/if}
           </div>
           <button
             type="button"
@@ -3567,12 +3636,15 @@
             emptyExplorerCtxMenu = { x: e.clientX, y: e.clientY };
           }}
         >
-          {#if newItemMode && !newItemParent}
-            {@render inlineNewEntryRow()}
-          {/if}
-          {#if leftExplorerMode === "collab" && visibleEntries.length === 0 && !newItemMode}
-            {@render collabEmptyState()}
-          {/if}
+          {#if leftExplorerMode === "tags"}
+            <TagsPanel scope="vault" />
+          {:else}
+            {#if newItemMode && !newItemParent}
+              {@render inlineNewEntryRow()}
+            {/if}
+            {#if leftExplorerMode === "collab" && visibleEntries.length === 0 && !newItemMode}
+              {@render collabEmptyState()}
+            {/if}
           {#each visibleEntries as entry (entry.relPath)}
             {@const depth = entry.relPath.split("/").length - 1}
             {@const isExpanded = !!expandedDirs[entry.relPath]}
@@ -3700,6 +3772,7 @@
               {@render inlineNewEntryRow()}
             {/if}
           {/each}
+          {/if}
         </div>
         {@render sidebarFooter()}
       </ResizablePanel>
@@ -3775,6 +3848,16 @@
           onclick={() => (leftExplorerMode = leftExplorerMode === "collab" ? "files" : "collab")}
         >
           <UsersThree size={15} />
+        </button>
+        <button
+          type="button"
+          class="rn-icon-btn"
+          data-rn-active={leftExplorerMode === "tags"}
+          title="Tags"
+          aria-label="Tags"
+          onclick={() => (leftExplorerMode = leftExplorerMode === "tags" ? "files" : "tags")}
+        >
+          <Tag size={15} />
         </button>
         <button
           type="button"
@@ -3898,7 +3981,9 @@
       {#if newItemMode && !newItemParent}
         {@render inlineNewEntryRow()}
       {/if}
-      {#if leftExplorerMode === "collab" && visibleEntries.length === 0 && !newItemMode}
+      {#if leftExplorerMode === "tags"}
+        <TagsPanel scope="vault" />
+      {:else if leftExplorerMode === "collab" && visibleEntries.length === 0 && !newItemMode}
         {@render collabEmptyState()}
       {/if}
       {#each visibleEntries as entry (entry.relPath)}
@@ -4005,82 +4090,67 @@
       {/each}
     </div>
     <div class="rn-mobile-tools-wrap">
-      <button
-        type="button"
-        class="rn-mobile-tools-trigger"
-        aria-expanded={mobileToolsOpen}
-        onclick={() => (mobileToolsOpen = !mobileToolsOpen)}
-      >
-        <span class="rn-row">
-          <UsersThree size={15} />
-          <span>Tools & Collab</span>
-        </span>
-        <CaretDown size={13} />
-      </button>
-      {#if mobileToolsOpen}
-        <div class="rn-mobile-tools-menu" role="menu">
-          <button
-            type="button"
+      <Menu bind:open={mobileToolsOpen}>
+        <MenuTrigger class="rn-mobile-tools-trigger">
+          <span class="rn-row">
+            <UsersThree size={15} />
+            <span>Tools & Collab</span>
+          </span>
+          <CaretDown size={13} />
+        </MenuTrigger>
+        <MenuContent presentation="auto" class="rn-mobile-tools-menu">
+          <MenuItem
             class="rn-ctx-item"
-            onclick={() => {
-              mobileToolsOpen = false;
+            onSelect={() => {
               leftDrawerOpen = false;
               void openDailyNote();
             }}
           >
             <CalendarBlank size={15} />
             <span>Daily note</span>
-          </button>
-          <button
-            type="button"
+          </MenuItem>
+          <MenuItem
             class="rn-ctx-item"
-            onclick={() => {
-              mobileToolsOpen = false;
+            onSelect={() => {
               leftDrawerOpen = false;
               paletteOpen = true;
             }}
           >
             <MagnifyingGlass size={15} />
             <span>Command palette</span>
-          </button>
-          <button
-            type="button"
+          </MenuItem>
+          <MenuItem
             class="rn-ctx-item"
-            onclick={() => {
-              mobileToolsOpen = false;
+            onSelect={() => {
               leftDrawerOpen = false;
               openView("global-graph");
             }}
           >
             <CirclesThreePlus size={15} />
             <span>Global graph</span>
-          </button>
-          <button
-            type="button"
+          </MenuItem>
+          <MenuItem
             class="rn-ctx-item"
-            onclick={() => {
-              mobileToolsOpen = false;
+            onSelect={() => {
               leftExplorerMode = leftExplorerMode === "collab" ? "files" : "collab";
               leftDrawerOpen = true;
             }}
           >
             <UsersThree size={15} />
             <span>Collab (Shared folders)</span>
-          </button>
-          <button
-            type="button"
+          </MenuItem>
+          <MenuItem
             class="rn-ctx-item"
-            onclick={() => {
-              mobileToolsOpen = false;
+            onSelect={() => {
               leftDrawerOpen = false;
               openShareDialog({ scope: "vault", targetPath: "" });
             }}
           >
             <ShareNetwork size={15} />
             <span>Share / Join Iroh</span>
-          </button>
-        </div>
-      {/if}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
     </div>
         {@render sidebarFooter()}
   </aside>
@@ -4114,6 +4184,12 @@
 <footer id="rn-statusbar" data-rn-region="statusbar" data-rn-chrome-hidden={mobileChromeHidden}>
   <span class="rn-status-msg" title={statusMsg}>{statusMsg}</span>
   <div class="rn-row rn-status-meta">
+    {#if tagIndexStatus.state === "indexing"}
+      <span class="rn-status-indexing" title="Indexing vault tags into local index.db">
+        Indexing {tagIndexStatus.indexed}/{tagIndexStatus.total}…
+      </span>
+      <span>•</span>
+    {/if}
     <span>{wordCount} words</span>
     <span>•</span>
     {#if collabStore.localNodeId}
@@ -4170,7 +4246,7 @@
   </div>
 </footer>
 
-{#if syncPopoverOpen}
+<Popover bind:open={syncPopoverOpen}>
   {@const online = onlinePeerCount()}
   {@const total = totalKnownPeers()}
   {@const s = collabStore.syncStatus}
@@ -4180,15 +4256,14 @@
       : total > 0 && online === 0
         ? "offline"
         : s.state}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="rn-sync-popover-backdrop"
-    onclick={() => (syncPopoverOpen = false)}
-    onkeydown={(e) => {
-      if (e.key === "Escape") syncPopoverOpen = false;
-    }}
-  ></div>
-  <div class="rn-sync-popover" role="dialog" aria-label="Sync status">
+  <PopoverContent
+    anchor={syncBtnEl}
+    side="top"
+    align="end"
+    sideOffset={8}
+    class="rn-sync-popover"
+    aria-label="Sync status"
+  >
     <div class="rn-sync-popover-row">
       {#if effectiveState === "indexing"}
         <ArrowsClockwise size={15} class="rn-spin" />
@@ -4242,8 +4317,8 @@
         <span>Sync now</span>
       </Button>
     {/if}
-  </div>
-{/if}
+  </PopoverContent>
+</Popover>
 
 {#if collabStore.pendingRequests.some((r) => r.status === "pending")}
   <div class="rn-pairing-toast" role="alert">
@@ -4286,382 +4361,482 @@
   onchange={handleImportInputChange}
 />
 
-{#if fileCtxMenu}
+{#if isMobile}
+  <Drawer
+    open={!!fileCtxMenu}
+    onOpenChange={(open) => {
+      if (!open) fileCtxMenu = null;
+    }}
+  >
+    <DrawerBackdrop />
+    <DrawerContent class="rn-ui-drawer-sheet">
+      {#if fileCtxMenu}
+        {@const item = fileCtxMenu.entry}
+        {@const multiSelected = selectedPaths.length > 1 && selectedPaths.includes(item.relPath)}
+        {@const topSelected = multiSelected ? topLevelPaths(selectedPaths) : [item.relPath]}
+        {@const canMoveRoot = topSelected.some((p) => p.includes("/"))}
+        <div data-slot="grip" aria-hidden="true"></div>
+        <DrawerTitle class="rn-ui-drawer-title">{item.name}</DrawerTitle>
+        <div class="rn-ui-drawer-body">
+          {#if !multiSelected}
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                multiSelectMode = true;
+                selectedPaths = selectedPaths.includes(item.relPath)
+                  ? selectedPaths.filter((p) => p !== item.relPath)
+                  : [...selectedPaths, item.relPath];
+                fileCtxMenu = null;
+              }}
+            >
+              <span>{selectedPaths.includes(item.relPath) ? "Deselect" : "Select"}</span>
+            </button>
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                multiSelectMode = true;
+                if (!selectedPaths.includes(item.relPath)) {
+                  selectedPaths = [...selectedPaths, item.relPath];
+                }
+                fileCtxMenu = null;
+              }}
+            >
+              <span>Select multiple</span>
+            </button>
+          {/if}
+          {#if multiSelected}
+            {#if canMoveRoot}
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  moveSelectedEntries(topSelected, "");
+                  fileCtxMenu = null;
+                }}
+              >
+                <Folder size={15} />
+                <span>Move {topSelected.length} items to root</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                copyExplorerItems(topSelected);
+                fileCtxMenu = null;
+              }}
+            >
+              <Copy size={15} />
+              <span>Copy {topSelected.length} items</span>
+            </button>
+            <button
+              type="button"
+              class="rn-ctx-item rn-ctx-danger"
+              onclick={() => {
+                requestDeleteEntry(item);
+                fileCtxMenu = null;
+              }}
+            >
+              <Trash size={15} />
+              <span>Delete {topSelected.length} items</span>
+            </button>
+          {:else}
+            {#if !item.isDir}
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  openFile(item.relPath);
+                  fileCtxMenu = null;
+                }}
+              >
+                <FileText size={15} />
+                <span>Open note</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  startCreateEntry("note", item.relPath);
+                  fileCtxMenu = null;
+                }}
+              >
+                <NotePencil size={15} />
+                <span>New note here</span>
+              </button>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  startCreateEntry("typst", item.relPath);
+                  fileCtxMenu = null;
+                }}
+              >
+                <FileCode size={15} />
+                <span>New Typst file here</span>
+              </button>
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  startCreateEntry("folder", item.relPath);
+                  fileCtxMenu = null;
+                }}
+              >
+                <FolderPlus size={15} />
+                <span>New folder here</span>
+              </button>
+              {#if copiedExplorerPaths.length > 0}
+                <button
+                  type="button"
+                  class="rn-ctx-item"
+                  onclick={() => {
+                    void pasteExplorerItems(item.relPath);
+                    fileCtxMenu = null;
+                  }}
+                >
+                  <Copy size={15} />
+                  <span>Paste ({copiedExplorerPaths.length})</span>
+                </button>
+              {/if}
+              {#if selectedPaths.length > 0 && canDropInto(topLevelPaths(selectedPaths), item.relPath)}
+                <button
+                  type="button"
+                  class="rn-ctx-item"
+                  onclick={() => {
+                    void moveSelectedEntries(topLevelPaths(selectedPaths), item.relPath);
+                    fileCtxMenu = null;
+                  }}
+                >
+                  <Folder size={15} />
+                  <span>Move selected here</span>
+                </button>
+              {/if}
+            {/if}
+            <div class="rn-ctx-sep"></div>
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                openShareDialog({
+                  scope: item.isDir ? "folder" : "file",
+                  targetPath: item.relPath,
+                });
+                fileCtxMenu = null;
+              }}
+            >
+              <ShareNetwork size={15} />
+              <span>{item.isDir ? "Share / Manage devices…" : "Share file…"}</span>
+            </button>
+            <div class="rn-ctx-sep"></div>
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                copyExplorerItems([item.relPath]);
+                fileCtxMenu = null;
+              }}
+            >
+              <Copy size={15} />
+              <span>Copy</span>
+            </button>
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                copyEntryPath(item);
+                fileCtxMenu = null;
+              }}
+            >
+              <Copy size={15} />
+              <span>Copy path</span>
+            </button>
+            <button
+              type="button"
+              class="rn-ctx-item"
+              onclick={() => {
+                startRename(item);
+                fileCtxMenu = null;
+              }}
+            >
+              <PencilSimple size={15} />
+              <span>Rename…</span>
+            </button>
+            {#if canMoveRoot}
+              <button
+                type="button"
+                class="rn-ctx-item"
+                onclick={() => {
+                  moveSelectedEntries([item.relPath], "");
+                  fileCtxMenu = null;
+                }}
+              >
+                <Folder size={15} />
+                <span>Move to root</span>
+              </button>
+            {/if}
+            <div class="rn-ctx-sep"></div>
+            <button
+              type="button"
+              class="rn-ctx-item rn-ctx-danger"
+              onclick={() => {
+                requestDeleteEntry(item);
+                fileCtxMenu = null;
+              }}
+            >
+              <Trash size={15} />
+              <span>Delete</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </DrawerContent>
+  </Drawer>
+{:else if fileCtxMenu}
   {@const item = fileCtxMenu.entry}
   {@const multiSelected = selectedPaths.length > 1 && selectedPaths.includes(item.relPath)}
   {@const topSelected = multiSelected ? topLevelPaths(selectedPaths) : [item.relPath]}
   {@const canMoveRoot = topSelected.some((p) => p.includes("/"))}
-  {#if isMobile}
-    <button
-      type="button"
-      class="rn-ctx-backdrop"
-      aria-label="Close menu"
-      onclick={() => (fileCtxMenu = null)}
-    ></button>
-  {/if}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class={isMobile ? "rn-context-menu rn-ctx-bottom-sheet" : "rn-context-menu"}
-    style={isMobile ? "" : `left: ${fileCtxMenu.x}px; top: ${fileCtxMenu.y}px;`}
-    use:clampFixedMenu={fileCtxMenu}
-    role="menu"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === "Escape") fileCtxMenu = null;
+  <Menu
+    open={true}
+    onOpenChange={(open) => {
+      if (!open) fileCtxMenu = null;
     }}
   >
-    {#if isMobile}<div class="rn-prop-sheet-handle" aria-hidden="true"></div>{/if}
-    {#if !multiSelected}
-      <button
-        type="button"
-        class="rn-ctx-item"
-        onclick={() => {
-          multiSelectMode = true;
-          if (selectedPaths.includes(item.relPath)) {
-            selectedPaths = selectedPaths.filter((p) => p !== item.relPath);
-          } else {
-            selectedPaths = [...selectedPaths, item.relPath];
-          }
-          fileCtxMenu = null;
-        }}
-      >
-        <span>{selectedPaths.includes(item.relPath) ? "Deselect" : "Select"}</span>
-      </button>
-    {/if}
-    {#if multiSelected}
-      {#if canMoveRoot}
-        <button
-          type="button"
+    <MenuContent anchor={{ x: fileCtxMenu.x, y: fileCtxMenu.y }} class="rn-context-menu">
+      {#if !multiSelected}
+        <MenuItem
           class="rn-ctx-item"
-          onclick={() => {
-            moveSelectedEntries(topSelected, "");
-            fileCtxMenu = null;
+          onSelect={() => {
+            multiSelectMode = true;
+            if (selectedPaths.includes(item.relPath)) {
+              selectedPaths = selectedPaths.filter((p) => p !== item.relPath);
+            } else {
+              selectedPaths = [...selectedPaths, item.relPath];
+            }
           }}
         >
-          <Folder size={15} />
-          <span>Move {topSelected.length} items to root</span>
-        </button>
+          <span>{selectedPaths.includes(item.relPath) ? "Deselect" : "Select"}</span>
+        </MenuItem>
+        <MenuItem
+          class="rn-ctx-item"
+          onSelect={() => {
+            multiSelectMode = true;
+            if (!selectedPaths.includes(item.relPath)) {
+              selectedPaths = [...selectedPaths, item.relPath];
+            }
+          }}
+        >
+          <span>Select multiple</span>
+        </MenuItem>
       {/if}
-      <button
-        type="button"
-        class="rn-ctx-item"
-        onclick={() => copyExplorerItems(topSelected)}
-      >
-        <Copy size={15} />
-        <span>Copy {topSelected.length} items</span>
-      </button>
-      <button
-        type="button"
-        class="rn-ctx-item rn-ctx-danger"
-        onclick={() => requestDeleteEntry(item)}
-      >
-        <Trash size={15} />
-        <span>Delete {topSelected.length} items</span>
-      </button>
-    {:else}
-      {#if !item.isDir}
-        <button
-          type="button"
-          class="rn-ctx-item"
-          onclick={() => {
-            openFile(item.relPath);
-            fileCtxMenu = null;
-          }}
-        >
-          <FileText size={15} />
-          <span>Open note</span>
-        </button>
-        <button
-          type="button"
-          class="rn-ctx-item"
-          onclick={() => void importFiles(parentDirOf(item.relPath))}
-        >
-          <UploadSimple size={15} />
-          <span>Import files here…</span>
-        </button>
-      {:else}
-        <button
-          type="button"
-          class="rn-ctx-item"
-          onclick={() => startCreateEntry("note", item.relPath)}
-        >
-          <NotePencil size={15} />
-          <span>New note here</span>
-        </button>
-        <button
-          type="button"
-          class="rn-ctx-item"
-          onclick={() => startCreateEntry("typst", item.relPath)}
-        >
-          <FileCode size={15} />
-          <span>New Typst file here</span>
-        </button>
-        <button
-          type="button"
-          class="rn-ctx-item"
-          onclick={() => startCreateEntry("folder", item.relPath)}
-        >
-          <FolderPlus size={15} />
-          <span>New folder here</span>
-        </button>
-        <button
-          type="button"
-          class="rn-ctx-item"
-          onclick={() => void importFiles(item.relPath)}
-        >
-          <UploadSimple size={15} />
-          <span>Import files here…</span>
-        </button>
-        {#if copiedExplorerPaths.length > 0}
-          <button
-            type="button"
-            class="rn-ctx-item"
-            onclick={() => void pasteExplorerItems(item.relPath)}
-          >
-            <Copy size={15} />
-            <span>Paste ({copiedExplorerPaths.length})</span>
-          </button>
-        {/if}
-        {#if selectedPaths.length > 0 && canDropInto(topLevelPaths(selectedPaths), item.relPath)}
-          <button
-            type="button"
-            class="rn-ctx-item"
-            onclick={() => {
-              void moveSelectedEntries(topLevelPaths(selectedPaths), item.relPath);
-              fileCtxMenu = null;
-            }}
-          >
+      {#if multiSelected}
+        {#if canMoveRoot}
+          <MenuItem class="rn-ctx-item" onSelect={() => moveSelectedEntries(topSelected, "")}>
             <Folder size={15} />
-            <span>Move selected here</span>
-          </button>
+            <span>Move {topSelected.length} items to root</span>
+          </MenuItem>
         {/if}
-      {/if}
-      <div class="rn-ctx-sep"></div>
-      <button
-        type="button"
-        class="rn-ctx-item"
-        onclick={() => {
-          openShareDialog({
-            scope: item.isDir ? "folder" : "file",
-            targetPath: item.relPath,
-          });
-          fileCtxMenu = null;
-        }}
-      >
-        <ShareNetwork size={15} />
-        <span>{item.isDir ? "Share / Manage devices…" : "Share file…"}</span>
-      </button>
-      <div class="rn-ctx-sep"></div>
-      <button type="button" class="rn-ctx-item" onclick={() => copyExplorerItems([item.relPath])}>
-        <Copy size={15} />
-        <span>Copy</span>
-      </button>
-      <button type="button" class="rn-ctx-item" onclick={() => copyEntryPath(item)}>
-        <Copy size={15} />
-        <span>Copy path</span>
-      </button>
-      <button type="button" class="rn-ctx-item" onclick={() => startRename(item)}>
-        <PencilSimple size={15} />
-        <span>Rename…</span>
-      </button>
-      {#if canMoveRoot}
-        <button
-          type="button"
+        <MenuItem class="rn-ctx-item" onSelect={() => copyExplorerItems(topSelected)}>
+          <Copy size={15} />
+          <span>Copy {topSelected.length} items</span>
+        </MenuItem>
+        <MenuItem class="rn-ctx-item rn-ctx-danger" onSelect={() => requestDeleteEntry(item)}>
+          <Trash size={15} />
+          <span>Delete {topSelected.length} items</span>
+        </MenuItem>
+      {:else}
+        {#if !item.isDir}
+          <MenuItem class="rn-ctx-item" onSelect={() => openFile(item.relPath)}>
+            <FileText size={15} />
+            <span>Open note</span>
+          </MenuItem>
+          <MenuItem class="rn-ctx-item" onSelect={() => void importFiles(parentDirOf(item.relPath))}>
+            <UploadSimple size={15} />
+            <span>Import files here…</span>
+          </MenuItem>
+        {:else}
+          <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("note", item.relPath)}>
+            <NotePencil size={15} />
+            <span>New note here</span>
+          </MenuItem>
+          <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("typst", item.relPath)}>
+            <FileCode size={15} />
+            <span>New Typst file here</span>
+          </MenuItem>
+          <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("folder", item.relPath)}>
+            <FolderPlus size={15} />
+            <span>New folder here</span>
+          </MenuItem>
+          <MenuItem class="rn-ctx-item" onSelect={() => void importFiles(item.relPath)}>
+            <UploadSimple size={15} />
+            <span>Import files here…</span>
+          </MenuItem>
+          {#if copiedExplorerPaths.length > 0}
+            <MenuItem class="rn-ctx-item" onSelect={() => void pasteExplorerItems(item.relPath)}>
+              <Copy size={15} />
+              <span>Paste ({copiedExplorerPaths.length})</span>
+            </MenuItem>
+          {/if}
+          {#if selectedPaths.length > 0 && canDropInto(topLevelPaths(selectedPaths), item.relPath)}
+            <MenuItem
+              class="rn-ctx-item"
+              onSelect={() => void moveSelectedEntries(topLevelPaths(selectedPaths), item.relPath)}
+            >
+              <Folder size={15} />
+              <span>Move selected here</span>
+            </MenuItem>
+          {/if}
+        {/if}
+        <MenuSeparator class="rn-ctx-sep" />
+        <MenuItem
           class="rn-ctx-item"
-          onclick={() => {
-            moveSelectedEntries([item.relPath], "");
-            fileCtxMenu = null;
+          onSelect={() => {
+            openShareDialog({
+              scope: item.isDir ? "folder" : "file",
+              targetPath: item.relPath,
+            });
           }}
         >
-          <Folder size={15} />
-          <span>Move to root</span>
-        </button>
+          <ShareNetwork size={15} />
+          <span>{item.isDir ? "Share / Manage devices…" : "Share file…"}</span>
+        </MenuItem>
+        <MenuSeparator class="rn-ctx-sep" />
+        <MenuItem class="rn-ctx-item" onSelect={() => copyExplorerItems([item.relPath])}>
+          <Copy size={15} />
+          <span>Copy</span>
+        </MenuItem>
+        <MenuItem class="rn-ctx-item" onSelect={() => copyEntryPath(item)}>
+          <Copy size={15} />
+          <span>Copy path</span>
+        </MenuItem>
+        <MenuItem class="rn-ctx-item" onSelect={() => startRename(item)}>
+          <PencilSimple size={15} />
+          <span>Rename…</span>
+        </MenuItem>
+        {#if canMoveRoot}
+          <MenuItem class="rn-ctx-item" onSelect={() => moveSelectedEntries([item.relPath], "")}>
+            <Folder size={15} />
+            <span>Move to root</span>
+          </MenuItem>
+        {/if}
+        <MenuSeparator class="rn-ctx-sep" />
+        <MenuItem class="rn-ctx-item rn-ctx-danger" onSelect={() => requestDeleteEntry(item)}>
+          <Trash size={15} />
+          <span>Delete</span>
+        </MenuItem>
       {/if}
-      <div class="rn-ctx-sep"></div>
-      <button
-        type="button"
-        class="rn-ctx-item rn-ctx-danger"
-        onclick={() => requestDeleteEntry(item)}
-      >
-        <Trash size={15} />
-        <span>Delete</span>
-      </button>
-    {/if}
-  </div>
+    </MenuContent>
+  </Menu>
 {/if}
 
 {#if tabCtxMenu}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="rn-context-menu"
-    style={`left: ${tabCtxMenu.x}px; top: ${tabCtxMenu.y}px;`}
-    use:clampFixedMenu={tabCtxMenu}
-    role="menu"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === "Escape") tabCtxMenu = null;
+  {@const tm = tabCtxMenu}
+  <Menu
+    open={true}
+    onOpenChange={(open) => {
+      if (!open) tabCtxMenu = null;
     }}
   >
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        layout.moveTabToSide(tabCtxMenu!.tabId, tabCtxMenu!.paneId, "right");
-        tabCtxMenu = null;
-      }}
-    >
-      <ArrowsLeftRight size={15} />
-      <span>Split right</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        layout.moveTabToSide(tabCtxMenu!.tabId, tabCtxMenu!.paneId, "bottom");
-        tabCtxMenu = null;
-      }}
-    >
-      <ArrowsLeftRight size={15} style="transform: rotate(90deg);" />
-      <span>Split down</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        const sidebar = ensureSidebarPane();
-        layout.moveTab(tabCtxMenu!.tabId, sidebar.id);
-        tabCtxMenu = null;
-      }}
-    >
-      <LinkSimple size={15} />
-      <span>Move to sidebar</span>
-    </button>
-    <div class="rn-ctx-sep"></div>
-    <button
-      type="button"
-      class="rn-ctx-item rn-ctx-danger"
-      onclick={() => {
-        const tab = layout.tab(tabCtxMenu!.tabId);
-        if (tab) closeTab(tab);
-        tabCtxMenu = null;
-      }}
-    >
-      <X size={15} />
-      <span>Close</span>
-    </button>
-  </div>
+    <MenuContent presentation="auto" anchor={{ x: tm.x, y: tm.y }} class="rn-context-menu">
+      <MenuItem
+        class="rn-ctx-item"
+        onSelect={() => {
+          layout.moveTabToSide(tm.tabId, tm.paneId, "right");
+        }}
+      >
+        <ArrowsLeftRight size={15} />
+        <span>Split right</span>
+      </MenuItem>
+      <MenuItem
+        class="rn-ctx-item"
+        onSelect={() => {
+          layout.moveTabToSide(tm.tabId, tm.paneId, "bottom");
+        }}
+      >
+        <ArrowsLeftRight size={15} style="transform: rotate(90deg);" />
+        <span>Split down</span>
+      </MenuItem>
+      <MenuItem
+        class="rn-ctx-item"
+        onSelect={() => {
+          const sidebar = ensureSidebarPane();
+          layout.moveTab(tm.tabId, sidebar.id);
+        }}
+      >
+        <LinkSimple size={15} />
+        <span>Move to sidebar</span>
+      </MenuItem>
+      <MenuSeparator class="rn-ctx-sep" />
+      <MenuItem
+        class="rn-ctx-item rn-ctx-danger"
+        onSelect={() => {
+          const tab = layout.tab(tm.tabId);
+          if (tab) closeTab(tab);
+        }}
+      >
+        <X size={15} />
+        <span>Close</span>
+      </MenuItem>
+    </MenuContent>
+  </Menu>
 {/if}
 
 {#if emptyExplorerCtxMenu}
-  {#if isMobile}
-    <button
-      type="button"
-      class="rn-ctx-backdrop"
-      aria-label="Close menu"
-      onclick={() => (emptyExplorerCtxMenu = null)}
-    ></button>
-  {/if}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class={isMobile ? "rn-context-menu rn-ctx-bottom-sheet" : "rn-context-menu"}
-    style={isMobile ? "" : `left: ${emptyExplorerCtxMenu.x}px; top: ${emptyExplorerCtxMenu.y}px;`}
-    use:clampFixedMenu={emptyExplorerCtxMenu}
-    role="menu"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === "Escape") emptyExplorerCtxMenu = null;
+  {@const em = emptyExplorerCtxMenu}
+  <Menu
+    open={true}
+    onOpenChange={(open) => {
+      if (!open) emptyExplorerCtxMenu = null;
     }}
   >
-    {#if isMobile}<div class="rn-prop-sheet-handle" aria-hidden="true"></div>{/if}
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        emptyExplorerCtxMenu = null;
-        startCreateEntry("note");
-      }}
-    >
-      <NotePencil size={15} />
-      <span>New note</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        emptyExplorerCtxMenu = null;
-        startCreateEntry("typst");
-      }}
-    >
-      <FileCode size={15} />
-      <span>New Typst file</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        emptyExplorerCtxMenu = null;
-        startCreateEntry("folder");
-      }}
-    >
-      <FolderPlus size={15} />
-      <span>New folder</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        emptyExplorerCtxMenu = null;
-        void createDatabase();
-      }}
-    >
-      <Database size={15} />
-      <span>New database</span>
-    </button>
-    {#if copiedExplorerPaths.length > 0}
-      <button
-        type="button"
+    <MenuContent presentation="auto" anchor={{ x: em.x, y: em.y }} class="rn-context-menu">
+      <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("note")}>
+        <NotePencil size={15} />
+        <span>New note</span>
+      </MenuItem>
+      <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("typst")}>
+        <FileCode size={15} />
+        <span>New Typst file</span>
+      </MenuItem>
+      <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("folder")}>
+        <FolderPlus size={15} />
+        <span>New folder</span>
+      </MenuItem>
+      <MenuItem class="rn-ctx-item" onSelect={() => void createDatabase()}>
+        <Database size={15} />
+        <span>New database</span>
+      </MenuItem>
+      {#if copiedExplorerPaths.length > 0}
+        <MenuItem class="rn-ctx-item" onSelect={() => void pasteExplorerItems("")}>
+          <Copy size={15} />
+          <span>Paste ({copiedExplorerPaths.length})</span>
+        </MenuItem>
+      {/if}
+      <MenuItem class="rn-ctx-item" onSelect={() => void importFiles()}>
+        <UploadSimple size={15} />
+        <span>Import files…</span>
+      </MenuItem>
+      <MenuSeparator class="rn-ctx-sep" />
+      <MenuItem
         class="rn-ctx-item"
-        onclick={() => void pasteExplorerItems("")}
+        onSelect={() => openShareDialog({ scope: "vault", targetPath: "" })}
       >
-        <Copy size={15} />
-        <span>Paste ({copiedExplorerPaths.length})</span>
-      </button>
-    {/if}
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => void importFiles()}
-    >
-      <UploadSimple size={15} />
-      <span>Import files…</span>
-    </button>
-    <div class="rn-ctx-sep"></div>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        emptyExplorerCtxMenu = null;
-        openShareDialog({ scope: "vault", targetPath: "" });
-      }}
-    >
-      <ShareNetwork size={15} />
-      <span>Share whole vault…</span>
-    </button>
-    <button
-      type="button"
-      class="rn-ctx-item"
-      onclick={() => {
-        emptyExplorerCtxMenu = null;
-        openShareDialog({ scope: "vault", targetPath: "", initialTab: "join" });
-      }}
-    >
-      <UsersThree size={15} />
-      <span>Join / Scan invite…</span>
-    </button>
-  </div>
+        <ShareNetwork size={15} />
+        <span>Share whole vault…</span>
+      </MenuItem>
+      <MenuItem
+        class="rn-ctx-item"
+        onSelect={() => openShareDialog({ scope: "vault", targetPath: "", initialTab: "join" })}
+      >
+        <UsersThree size={15} />
+        <span>Join / Scan invite…</span>
+      </MenuItem>
+    </MenuContent>
+  </Menu>
 {/if}
 
 <AlertDialog bind:open={deleteDialogOpen}>

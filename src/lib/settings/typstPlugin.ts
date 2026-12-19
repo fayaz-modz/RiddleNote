@@ -62,4 +62,7 @@ export async function setTypstLiveSplitPreview(
   await savePluginSettings(vaultPath, TYPST_PLUGIN_ID, "desktop", {
     liveSplitPreview: enabled,
   });
+  window.dispatchEvent(
+    new CustomEvent("rn-typst-split-changed", { detail: { vaultPath, enabled } })
+  );
 }

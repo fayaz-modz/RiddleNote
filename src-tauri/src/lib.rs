@@ -2,6 +2,7 @@ mod android_storage;
 pub mod database;
 mod pdf;
 mod status_bar;
+mod tag_index;
 mod collab;
 mod typst_engine;
 mod vault;
@@ -62,6 +63,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             android_storage::pick_android_directory,
             status_bar::set_status_bar_appearance,
+            tag_index::vault_index_rebuild,
+            tag_index::vault_index_update_file,
+            tag_index::vault_index_remove_file,
+            tag_index::vault_index_query_tags,
             pdf::pdf_info,
             pdf::pdf_render_page,
             pdf::pdf_search,

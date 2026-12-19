@@ -114,7 +114,6 @@
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
   import CollabAvatarStack from "./CollabAvatarStack.svelte";
-  import ImageLightbox from "./ImageLightbox.svelte";
   import DatabasePickerDialog from "./DatabasePickerDialog.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
   import TypstPreview from "./TypstPreview.svelte";
@@ -129,6 +128,7 @@
   import {
     ensureTypstPluginRegistered,
     getTypstPluginSettings,
+    setTypstLiveSplitPreview,
   } from "$lib/settings/typstPlugin";
   import PropertiesPanel from "./PropertiesPanel.svelte";
   import type { VaultIndex } from "$lib/markdown/vaultIndex.svelte";
@@ -226,7 +226,38 @@
     void getTypstPluginSettings(vp).then((s) => {
       typstLiveSplit = s.liveSplitPreview;
     });
+    const onToggle = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ vaultPath: string; enabled: boolean }>).detail;
+      if (detail && detail.vaultPath === vp) {
+        typstLiveSplit = detail.enabled;
+      }
+    };
+    window.addEventListener("rn-typst-split-changed", onToggle);
+    return () => window.removeEventListener("rn-typst-split-changed", onToggle);
   });
+
+  function toggleBlockquote() {
+    if (!cmView || isPreview) return;
+    const { from, to } = cmView.state.selection.main;
+    const doc = cmView.state.doc;
+    const startLine = doc.lineAt(from);
+    const endLine = doc.lineAt(to);
+    const lines: Array<{ from: number; to: number; text: string }> = [];
+    for (let n = startLine.number; n <= endLine.number; n++) {
+      const l = doc.line(n);
+      lines.push({ from: l.from, to: l.to, text: l.text });
+    }
+    const allQuoted = lines.every((l) => /^\s*> ?/.test(l.text));
+    const changes = lines.map((l) => {
+      if (allQuoted) {
+        const m = /^(\s*> ?)/.exec(l.text);
+        return { from: l.from, to: l.from + (m ? m[1].length : 0), insert: "" };
+      }
+      return { from: l.from, to: l.from, insert: "> " };
+    });
+    cmView.dispatch({ changes });
+    cmView.focus();
+  }
 
   function toggleWrapRange(prefix: string, suffix: string, fallbackText = ""): boolean {
     if (!cmView || isPreview) return false;
@@ -763,7 +794,7 @@
 
   let rawTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let collabSessionKey = $derived(
-    cmView && activeCollabShareId && stableVaultPath && stableRelPath && usesCodeMirror && !rawCode
+    cmView && activeCollabShareId && stableVaultPath && stableRelPath && usesCodeMirror
       ? `${stableVaultPath}::${stableRelPath}::${activeCollabShareId}::${activeCollabShareRel}`
       : ""
   );
@@ -1038,6 +1069,22 @@
 
   let mobileCtxMode = $state<"pill" | "sheet">("pill");
   let mobileSheetSub = $state<SubmenuKind | null>(null);
+
+  $effect(() => {
+    if (!ctxMenu && !flyout && !mobileSheetSub && !headingSheetOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      flyout = null;
+      ctxMenu = null;
+      mobileSheetSub = null;
+      headingSheetOpen = false;
+      cmView?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  });
   let dbPickerOpen = $state(false);
   let dbPickerInsertPos: number | null = null;
 
@@ -2364,13 +2411,19 @@
         source={typstLiveSource}
         onJumpToLine={jumpToTypstLine}
         onDiagnostics={applyTypstDiagnostics}
-        onHidePreview={() => (typstLiveSplit = false)}
+        onHidePreview={() => {
+          typstLiveSplit = false;
+          void setTypstLiveSplitPreview(vaultPath, false);
+        }}
       />
     {:else if isTypst}
       <button
         type="button"
         class="rn-typst-show-preview-btn"
-        onclick={() => (typstLiveSplit = true)}
+        onclick={() => {
+          typstLiveSplit = true;
+          void setTypstLiveSplitPreview(vaultPath, true);
+        }}
       >
         Show preview
       </button>
@@ -2692,7 +2745,7 @@
       class="rn-format-btn"
       aria-label="Quote"
       onpointerdown={(event) => event.preventDefault()}
-      onclick={() => insertSnippet("> ")}
+      onclick={() => toggleBlockquote()}
     >
       <Quotes size={17} />
     </button>
@@ -2840,7 +2893,7 @@
       <button
         type="button"
         class="rn-ctx-item"
-        onclick={() => insertSnippet("> ")}
+        onclick={() => toggleBlockquote()}
       >
         <Quotes size={15} />
         <span>Quote</span>
@@ -3490,4 +3543,4 @@
   onPick={insertDatabaseEmbed}
 />
 
-<ImageLightbox />
+

@@ -10,6 +10,7 @@ export function classifyEmbed(target: string): string {
   if (ext === "rdb") return "database";
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "svg") return "svg";
+  if (ext === "typ") return "typst";
   if (["png", "jpg", "jpeg", "gif", "webp", "avif"].includes(ext)) return "image";
   if (["mp4", "webm", "mov"].includes(ext)) return "video";
   if (["mp3", "wav", "ogg", "m4a"].includes(ext)) return "audio";

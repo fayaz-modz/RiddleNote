@@ -28,7 +28,7 @@ pub fn next_op_id(prefix: &str) -> String {
 }
 
 pub fn is_text_rel_path(rel_path: &str) -> bool {
-    if rel_path == ".riddlenote/settings.json" {
+    if rel_path == ".riddlenote/settings.json" || rel_path == ".riddlenote/pinned-tags.json" {
         return true;
     }
     let ext = Path::new(rel_path)
@@ -41,6 +41,7 @@ pub fn is_text_rel_path(rel_path: &str) -> bool {
 
 pub fn is_allowed_riddlenote_rel(rel: &str) -> bool {
     rel == ".riddlenote/settings.json"
+        || rel == ".riddlenote/pinned-tags.json"
         || rel.starts_with(".riddlenote/plugins/")
         || rel.starts_with(".riddlenote/themes/")
         || rel.starts_with(".riddlenote/snippets/")
@@ -426,6 +427,27 @@ pub fn merge_json_settings(local: &str, remote: &str) -> Option<String> {
         local_map.insert(k, r_val);
     }
     serde_json::to_string_pretty(&serde_json::Value::Object(local_map)).ok()
+}
+
+pub fn merge_pinned_tags_json(local: &str, remote: &str) -> Option<String> {
+    let local_val = serde_json::from_str::<serde_json::Value>(local).ok()?;
+    let remote_val = serde_json::from_str::<serde_json::Value>(remote).ok()?;
+    let mut merged = serde_json::Map::new();
+    for src in [local_val, remote_val] {
+        if let Some(tags) = src.get("tags").and_then(|v| v.as_object()) {
+            for (tag, entry) in tags {
+                let ts = entry.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+                let replace = match merged.get(tag) {
+                    None => true,
+                    Some(prev) => ts >= prev.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0),
+                };
+                if replace {
+                    merged.insert(tag.clone(), entry.clone());
+                }
+            }
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({ "tags": merged })).ok()
 }
 
 #[cfg(test)]

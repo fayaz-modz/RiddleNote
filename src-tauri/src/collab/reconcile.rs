@@ -409,7 +409,9 @@ impl CollabEngine {
         let total_text_count = all_text_rels.len();
         for rel in all_text_rels {
             completed_count += 1;
-            if rel == ".riddlenote/settings.json" && share.scope != ShareScope::Vault {
+            if (rel == ".riddlenote/settings.json" || rel == ".riddlenote/pinned-tags.json")
+                && share.scope != ShareScope::Vault
+            {
                 continue;
             }
             let abs = base.join(&rel);
@@ -476,10 +478,15 @@ impl CollabEngine {
 
             if !is_open_locally && !is_dirty_crdt {
                 if let Some(ref disk_str) = disk_str_opt {
-                    if rel == ".riddlenote/settings.json" {
+                    if rel == ".riddlenote/settings.json" || rel == ".riddlenote/pinned-tags.json" {
                         let cur_y = doc_text(&ydoc);
                         if !cur_y.is_empty() && cur_y != *disk_str {
-                            if let Some(merged_json) = merge_json_settings(disk_str, &cur_y) {
+                            let merged_opt = if rel == ".riddlenote/pinned-tags.json" {
+                                crate::collab::store::merge_pinned_tags_json(disk_str, &cur_y)
+                            } else {
+                                merge_json_settings(disk_str, &cur_y)
+                            };
+                            if let Some(merged_json) = merged_opt {
                                 if merged_json != cur_y && is_authorized_for_path(&share, &local_id, &rel, true) {
                                     local_disk_changed_crdt |= apply_text_diff(&ydoc, &merged_json);
                                 }
