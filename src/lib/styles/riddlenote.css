@@ -6879,7 +6879,13 @@
 
   .rn-preview-content img,
   [data-rn-preview-readonly="true"] .cm-rn-table-cell img,
-  .cm-rn-embed-body img {
+  .rn-embed-body img {
+    cursor: zoom-in;
+  }
+
+  .rn-preview-content .rn-mermaid svg,
+  [data-rn-preview-readonly="true"] .cm-rn-mermaid-wrap svg,
+  .rn-embed-body .rn-mermaid svg {
     cursor: zoom-in;
   }
 
@@ -7021,6 +7027,20 @@
     outline: none;
     border: 0;
     transform-origin: center center;
+  }
+
+  .rn-lightbox-svg-wrap {
+    display: contents;
+  }
+
+  .rn-lightbox-svg {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    outline: none;
+    border: 0;
   }
 
   @media (max-width: 640px) {

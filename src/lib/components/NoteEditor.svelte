@@ -113,6 +113,7 @@
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
+  import { openMermaidLightbox } from "$lib/markdown/mermaidUtils";
   import CollabAvatarStack from "./CollabAvatarStack.svelte";
   import DatabasePickerDialog from "./DatabasePickerDialog.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
@@ -2280,12 +2281,16 @@
         ontouchend={handlePreviewTouchEnd}
         onclick={(event) => {
           const target = event.target as HTMLElement | null;
-          if (
-            target instanceof HTMLImageElement &&
-            (isPreview || target.closest(".cm-rn-embed-body"))
-          ) {
+          const embedded = isPreview || Boolean(target?.closest(".rn-embed-body"));
+          if (target instanceof HTMLImageElement && embedded) {
             event.preventDefault();
             openImageLightbox(target.src, target.alt);
+            return;
+          }
+          const mermaidSvg = target?.closest<SVGSVGElement>(".rn-mermaid svg");
+          if (mermaidSvg && embedded) {
+            event.preventDefault();
+            openMermaidLightbox(mermaidSvg);
           }
         }}
         onfocusin={() => (editorFocused = true)}

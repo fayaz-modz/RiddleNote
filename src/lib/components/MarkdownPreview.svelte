@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Menu, MenuContent, MenuItem } from "@ui-sdk/svelte/menu";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
+  import { openMermaidLightbox } from "$lib/markdown/mermaidUtils";
   import { scrollElementToCenter } from "$lib/editor/livePreview";
   import {
     buildSandboxedHtmlSrcdoc,
@@ -258,6 +259,13 @@
           fnHighlightTimer = null;
         }, 2100);
       }
+      return;
+    }
+
+    const mermaidSvg = target?.closest<SVGSVGElement>(".rn-mermaid svg");
+    if (mermaidSvg) {
+      event.preventDefault();
+      openMermaidLightbox(mermaidSvg);
       return;
     }
 

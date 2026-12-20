@@ -1,5 +1,30 @@
+import { openSvgLightbox } from "$lib/editor/imageLightbox.svelte";
+
 let mermaidSeq = 0;
 let initializedTheme: string | null = null;
+
+/**
+ * Open a rendered mermaid `<svg>` in the fullscreen image lightbox. The inline
+ * DOM node is cloned so its embedded mermaid `<style>` (scoped to the diagram
+ * id) and foreignObject labels keep rendering exactly as in the note.
+ */
+export function openMermaidLightbox(svg: SVGSVGElement, label = "Mermaid diagram") {
+  const clone = svg.cloneNode(true) as SVGSVGElement;
+  // Mermaid sizes the inline diagram responsively (`width="100%"` +
+  // `style="max-width: …"`). Give the clone an explicit intrinsic size from
+  // its viewBox so the lightbox viewport can measure and center it.
+  const vb = svg.viewBox?.baseVal;
+  const rect = svg.getBoundingClientRect();
+  const width = Math.round(vb && vb.width > 0 ? vb.width : rect.width);
+  const height = Math.round(vb && vb.height > 0 ? vb.height : rect.height);
+  if (width > 0 && height > 0) {
+    clone.setAttribute("width", String(width));
+    clone.setAttribute("height", String(height));
+    clone.style.removeProperty("max-width");
+    clone.classList.add("rn-lightbox-svg");
+  }
+  openSvgLightbox(clone.outerHTML, label);
+}
 
 export async function renderMermaidInto(
   container: HTMLElement,

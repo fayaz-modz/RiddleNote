@@ -38,9 +38,23 @@
     if (next.zoom <= 1) {
       return { x: cx, y: cy, zoom: next.zoom };
     }
-    const img = frameEl.querySelector("img");
-    const contentW = img && img.offsetWidth > 0 ? img.offsetWidth : w;
-    const contentH = img && img.offsetHeight > 0 ? img.offsetHeight : h;
+    const content = frameEl.querySelector<Element>("img, svg");
+    let contentW = w;
+    let contentH = h;
+    if (content instanceof HTMLImageElement) {
+      if (content.offsetWidth > 0) {
+        contentW = content.offsetWidth;
+        contentH = content.offsetHeight;
+      }
+    } else if (content) {
+      // SVG has no offsetWidth; undo the world transform to get its layout box.
+      const r = content.getBoundingClientRect();
+      const scale = vp.zoom || 1;
+      if (r.width > 0 && r.height > 0) {
+        contentW = r.width / scale;
+        contentH = r.height / scale;
+      }
+    }
     const maxPanX = Math.max(0, (contentW * next.zoom - w) / 2) + 120;
     const maxPanY = Math.max(0, (contentH * next.zoom - h) / 2) + 120;
     return {

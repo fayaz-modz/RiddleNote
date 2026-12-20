@@ -32,7 +32,16 @@
     viewportRef?.reset();
   }
 
-  let label = $derived(imageLightbox.alt.split("/").pop() || "Image preview");
+  function toggleZoom() {
+    if (zoom > 1.05) resetZoom();
+    else viewportRef?.zoomIn(2.2);
+  }
+
+  let label = $derived(
+    imageLightbox.svg
+      ? imageLightbox.alt || "Mermaid diagram"
+      : imageLightbox.alt.split("/").pop() || "Image preview"
+  );
 </script>
 
 <Dialog bind:open={imageLightbox.open}>
@@ -84,7 +93,7 @@
     </header>
 
     <div class="rn-lightbox-stage">
-      {#if imageLightbox.src}
+      {#if imageLightbox.svg || imageLightbox.src}
         <Viewport
           bind:this={viewportRef}
           minZoom={0.5}
@@ -93,16 +102,20 @@
           ariaLabel={label}
           onViewportChange={(vp) => (zoom = vp.zoom)}
         >
-          <img
-            class="rn-lightbox-img"
-            src={imageLightbox.src}
-            alt={imageLightbox.alt}
-            draggable="false"
-            ondblclick={() => {
-              if (zoom > 1.05) resetZoom();
-              else viewportRef?.zoomIn(2.2);
-            }}
-          />
+          {#if imageLightbox.svg}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="rn-lightbox-svg-wrap" ondblclick={toggleZoom}>
+              {@html imageLightbox.svg}
+            </div>
+          {:else}
+            <img
+              class="rn-lightbox-img"
+              src={imageLightbox.src}
+              alt={imageLightbox.alt}
+              draggable="false"
+              ondblclick={toggleZoom}
+            />
+          {/if}
         </Viewport>
       {/if}
     </div>
