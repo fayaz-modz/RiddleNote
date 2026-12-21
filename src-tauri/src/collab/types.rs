@@ -166,6 +166,18 @@ pub struct IncomingDeleteNotice {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedDeleteNotice {
+    pub op_id: String,
+    pub share_id: String,
+    pub share_name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub rejected_by: Vec<String>,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CollabFileState {
@@ -208,6 +220,8 @@ pub struct CollabStateResponse {
     pub trusted_devices: Vec<TrustedDevice>,
     pub incoming_offers: Vec<DirectShareOffer>,
     pub incoming_deletes: Vec<IncomingDeleteNotice>,
+    #[serde(default)]
+    pub rejected_deletes: Vec<RejectedDeleteNotice>,
     pub peer_statuses: Vec<PeerStatus>,
     #[serde(default)]
     pub sync_status: SyncStatusPayload,
@@ -350,6 +364,12 @@ pub(crate) enum SyncWireRequest {
         #[serde(default)]
         share_tickets: HashMap<String, ShareTicketSync>,
     },
+    DeleteAck {
+        ack: DocDeleteAck,
+    },
+    SyncTrigger {
+        share_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,6 +409,12 @@ pub(crate) enum SyncWireResponse {
         scoped_open_files: HashMap<String, String>,
         #[serde(default)]
         share_tickets: HashMap<String, ShareTicketSync>,
+    },
+    DeleteAckOk,
+    SyncAck {
+        ok: bool,
+        #[serde(default)]
+        errors: Vec<String>,
     },
     Error {
         message: String,
@@ -446,13 +472,47 @@ pub(crate) struct DocRenameOp {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DocDeleteAck {
+    pub op_id: String,
+    pub share_id: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub peer_node_id: String,
+    #[serde(default)]
+    pub peer_name: String,
+    #[serde(default)]
+    pub peer_avatar_id: String,
+    pub accepted: bool,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DeleteTombstoneStatus {
+    #[default]
+    Pending,
+    Rejected,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalDeleteTombstone {
+    #[serde(default)]
+    pub op_id: String,
     pub share_id: String,
     pub rel_path: String,
     pub is_dir: bool,
     pub created_at: u64,
+    #[serde(default)]
+    pub pending_peers: Vec<String>,
+    #[serde(default)]
+    pub accepted_peers: Vec<String>,
+    #[serde(default)]
+    pub rejected_peers: Vec<String>,
+    #[serde(default)]
+    pub status: DeleteTombstoneStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

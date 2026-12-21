@@ -206,6 +206,16 @@ export interface SyncStatusPayload {
   message: string;
 }
 
+export interface RejectedDeleteNotice {
+  opId: string;
+  shareId: string;
+  shareName: string;
+  relPath: string;
+  isDir: boolean;
+  rejectedBy: string[];
+  createdAt: number;
+}
+
 export interface CollabStateResponse {
   localNodeId: string;
   shares: ShareEntry[];
@@ -214,6 +224,7 @@ export interface CollabStateResponse {
   trustedDevices: TrustedDevice[];
   incomingOffers?: DirectShareOffer[];
   incomingDeletes?: IncomingDeleteNotice[];
+  rejectedDeletes?: RejectedDeleteNotice[];
   peerStatuses: PeerStatus[];
   syncStatus?: SyncStatusPayload;
 }

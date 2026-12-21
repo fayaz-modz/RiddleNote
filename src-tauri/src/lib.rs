@@ -122,6 +122,7 @@ pub fn run() {
             collab::collab_respond_share_offer,
             collab::collab_remove_trusted_device,
             collab::collab_respond_delete_notice,
+            collab::collab_restore_rejected_delete,
             database::db_create,
             database::db_open,
             database::db_add_table,

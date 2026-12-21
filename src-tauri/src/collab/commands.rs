@@ -809,5 +809,58 @@ pub async fn collab_sync_now(
     share_id: String,
 ) -> Result<CollabSyncResult, String> {
     engine.ping_all_peers(&app, &vault_path).await;
-    engine.rescan_and_sync_share(&app, &vault_path, &share_id).await
+    let mut local_res = engine
+        .rescan_and_sync_share(&app, &vault_path, &share_id)
+        .await?;
+
+    if let Ok(node) = engine.ensure_node(&app).await {
+        if let Ok(state) = load_collab_file(&vault_path) {
+            if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
+                let peers = CollabEngine::peer_ids_for_share(share, &node.node_id_str);
+                let mut tasks = Vec::new();
+                for peer_ep in peers {
+                    let node_c = node.clone();
+                    let sid = share_id.clone();
+                    let peer_label = peer_ep.to_string();
+                    tasks.push((
+                        peer_label,
+                        tauri::async_runtime::spawn(async move {
+                            let req = SyncWireRequest::SyncTrigger { share_id: sid };
+                            CollabEngine::send_request_with_timeout(&node_c, peer_ep, &req, 15_000)
+                                .await
+                        }),
+                    ));
+                }
+                for (peer_label, task) in tasks {
+                    let short = &peer_label[..peer_label.len().min(8)];
+                    match task.await {
+                        Ok(Ok(SyncWireResponse::SyncAck { ok, errors })) => {
+                            if !ok {
+                                local_res.errors.extend(errors);
+                            }
+                        }
+                        Ok(Ok(SyncWireResponse::Error { message })) => {
+                            local_res.errors.push(format!("Peer {short}: {message}"));
+                        }
+                        Ok(Ok(_)) => {
+                            local_res.errors.push(format!("Peer {short}: unexpected sync response"));
+                        }
+                        Ok(Err(e)) => {
+                            local_res.errors.push(format!("Peer {short}: {e}"));
+                        }
+                        Err(_) => {
+                            local_res.errors.push(format!("Peer {short}: sync trigger task failed"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if local_res.errors.is_empty() {
+        engine.gc_share_databases(&app, &vault_path, &share_id).await;
+    }
+
+    let _ = app.emit("collab-sync-result", local_res.clone());
+    Ok(local_res)
 }

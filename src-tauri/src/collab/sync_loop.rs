@@ -104,6 +104,29 @@ impl CollabEngine {
             }
         }
         let sync_status = self.inner.sync_status.lock().await.clone();
+        let sync_state = load_docs_sync_state(vault_path);
+        let rejected_deletes = sync_state
+            .local_delete_tombstones
+            .into_iter()
+            .filter(|t| t.status == DeleteTombstoneStatus::Rejected)
+            .map(|t| {
+                let share_name = state
+                    .shares
+                    .iter()
+                    .find(|s| s.id == t.share_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                RejectedDeleteNotice {
+                    op_id: t.op_id,
+                    share_id: t.share_id,
+                    share_name,
+                    rel_path: t.rel_path,
+                    is_dir: t.is_dir,
+                    rejected_by: t.rejected_peers,
+                    created_at: t.created_at,
+                }
+            })
+            .collect();
         Ok(CollabStateResponse {
             local_node_id: local_node_id.to_string(),
             shares: state.shares,
@@ -112,6 +135,7 @@ impl CollabEngine {
             trusted_devices: state.trusted_devices,
             incoming_offers: state.incoming_offers,
             incoming_deletes: state.incoming_deletes,
+            rejected_deletes,
             peer_statuses,
             sync_status,
         })
@@ -529,9 +553,9 @@ impl CollabEngine {
         result
     }
 
-    /// Explicit user-triggered sync: clears stale text-hash caches, detects any
-    /// locally deleted files that missed `notify_local_deletes`, pushes any
-    /// un-synced `.rdb` ops, and runs a full `sync_share_internal`.
+    /// Explicit user-triggered sync: clears stale text-hash caches so missing
+    /// files without tombstones are shared freshly, pushes any un-synced `.rdb`
+    /// ops, and runs a full `sync_share_internal`.
     pub(super) async fn rescan_and_sync_share(
         &self,
         app: &AppHandle,
@@ -539,90 +563,14 @@ impl CollabEngine {
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
         let node = self.ensure_node(app).await?;
-        let mut prev_text_rels: Vec<String> = Vec::new();
         {
             let mut hashes = self.inner.last_disk_text_hashes.lock().await;
-            for (vp, sid, rel) in hashes.keys() {
-                if vp == vault_path && sid == share_id {
-                    prev_text_rels.push(rel.clone());
-                }
-            }
             hashes.retain(|(vp, sid, _), _| vp != vault_path || sid != share_id);
         }
 
         if let Ok(state) = load_collab_file(vault_path) {
             if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
                 if let Ok(base) = share_base_dir(vault_path, share, &node.node_id_str) {
-                    let excluded = excluded_nested_prefixes(vault_path, share, &node.node_id_str);
-                    let mut sync_state = load_docs_sync_state(vault_path);
-                    let prefix = format!("{share_id}|");
-                    let mut missing_rels: Vec<String> = Vec::new();
-                    for rel in prev_text_rels
-                        .iter()
-                        .map(|s| s.as_str())
-                        .chain(
-                            sync_state
-                                .applied_crdt_hashes
-                                .keys()
-                                .filter_map(|k| k.strip_prefix(&prefix).and_then(|rest| rest.split_once('|').map(|(_, r)| r))),
-                        )
-                        .chain(sync_state.applied_blob_hashes.keys().filter_map(|k| k.strip_prefix(&prefix)))
-                    {
-                        let clean = clean_rel(rel);
-                        if !clean.is_empty()
-                            && !is_excluded_nested(&clean, &excluded)
-                            && !base.join(&clean).exists()
-                            && !missing_rels.contains(&clean)
-                        {
-                            missing_rels.push(clean);
-                        }
-                    }
-
-                    let mut to_publish = Vec::new();
-                    let dev_name = self.inner.local_device_name.read().await.clone();
-                    let avatar_id = self.inner.local_avatar_id.read().await.clone();
-                    for rel in missing_rels {
-                        let already_tombstoned = sync_state
-                            .local_delete_tombstones
-                            .iter()
-                            .any(|t| t.share_id == share.id && t.rel_path == rel);
-                        let pending_incoming = state.incoming_deletes.iter().any(|d| {
-                            d.share_id == share.id && d.rel_path == rel && d.status == "pending"
-                        });
-                        if !already_tombstoned
-                            && !pending_incoming
-                            && is_authorized_for_path(share, &node.node_id_str, &rel, true)
-                        {
-                            let op_id = next_op_id("del");
-                            let created_at = now_unix_secs();
-                            sync_state.seen_delete_ids.push(op_id.clone());
-                            super::docs_sync::add_local_delete_tombstone(
-                                &mut sync_state,
-                                &share.id,
-                                &rel,
-                                false,
-                                created_at,
-                            );
-                            self.forget_local_deleted_paths(vault_path, &share.id, &rel, false)
-                                .await;
-                            to_publish.push(DocDeleteOp {
-                                id: op_id,
-                                rel_path: rel,
-                                is_dir: false,
-                                sender_node_id: node.node_id_str.clone(),
-                                sender_name: dev_name.clone(),
-                                sender_avatar_id: avatar_id.clone(),
-                                created_at,
-                            });
-                        }
-                    }
-                    if !to_publish.is_empty() {
-                        save_docs_sync_state(vault_path, &sync_state);
-                        for op in to_publish {
-                            self.publish_delete_op(app, vault_path, share, &op).await;
-                        }
-                    }
-
                     // Ensure any local `.rdb` ops created while offline are pushed to `dbops:`.
                     if let Ok(local_files) =
                         collect_share_files(vault_path, share, &node.node_id_str, None)

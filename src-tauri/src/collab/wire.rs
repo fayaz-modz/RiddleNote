@@ -23,7 +23,9 @@ use super::crdt::{
     apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
     new_device_doc, seed_client_id, seed_doc_if_empty,
 };
-use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
+use super::docs_sync::{
+    add_local_delete_tombstone, apply_delete_ack_to_tombstones, DeleteAckOutcome, PREFIX_CRDT,
+};
 use super::paths::*;
 use super::crdt;
 use super::store::*;
@@ -467,6 +469,41 @@ impl CollabEngine {
                     node_avatar_id,
                     scoped_open_files: scoped,
                     share_tickets: out_tickets,
+                }
+            }
+            SyncWireRequest::DeleteAck { ack } => {
+                if ack.peer_node_id == remote_peer {
+                    if let Some(ref vp) = vault_opt {
+                        let mut sync_state = load_docs_sync_state(vp);
+                        let outcome = apply_delete_ack_to_tombstones(&mut sync_state, &ack);
+                        if outcome != DeleteAckOutcome::NotFound {
+                            save_docs_sync_state(vp, &sync_state);
+                            if outcome == DeleteAckOutcome::GcDeleted && !ack.op_id.is_empty() {
+                                self.erase_own_delete_op(app, vp, &ack.share_id, &ack.op_id)
+                                    .await;
+                            }
+                            self.emit_state(app, vp).await;
+                        }
+                    }
+                }
+                SyncWireResponse::DeleteAckOk
+            }
+            SyncWireRequest::SyncTrigger { share_id } => {
+                let Some(vp) = vault_opt else {
+                    return SyncWireResponse::SyncAck {
+                        ok: false,
+                        errors: vec!["No active vault".to_string()],
+                    };
+                };
+                match self.rescan_and_sync_share(app, &vp, &share_id).await {
+                    Ok(res) => SyncWireResponse::SyncAck {
+                        ok: res.errors.is_empty(),
+                        errors: res.errors,
+                    },
+                    Err(e) => SyncWireResponse::SyncAck {
+                        ok: false,
+                        errors: vec![e],
+                    },
                 }
             }
         }

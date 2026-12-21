@@ -27,9 +27,10 @@ use super::store::{
     now_unix_secs, save_collab_file, save_docs_sync_state, share_peer_set,
 };
 use super::types::{
-    CollabFileState, CollabSyncResult, DocDeleteOp, DocMembersManifest, DocRenameOp,
-    DocsSyncLocalState, IncomingDeleteNotice, LocalDeleteTombstone, ShareEntry,
-    SharePeerPermission, ShareScope, SignedAuthorClaim, TrustedDevice,
+    CollabFileState, CollabSyncResult, DeleteTombstoneStatus, DocDeleteAck, DocDeleteOp,
+    DocMembersManifest, DocRenameOp, DocsSyncLocalState, IncomingDeleteNotice,
+    LocalDeleteTombstone, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
+    SyncWireRequest, TrustedDevice,
 };
 use super::is_share_pending_mount;
 use super::CollabEngine;
@@ -39,6 +40,7 @@ pub(super) const PREFIX_AUTHOR: &str = "__meta__/author/";
 pub(crate) const PREFIX_CRDT: &str = "crdt/";
 pub(super) const PREFIX_BLOB: &str = "blob/";
 pub(super) const PREFIX_DELETE: &str = "del/";
+pub(super) const PREFIX_DELETE_ACK: &str = "del-ack/";
 pub(super) const PREFIX_RENAME: &str = "ren/";
 
 fn author_claim_message(share_id: &str, node_id: &str, author_id: &str) -> String {
@@ -79,9 +81,7 @@ pub(crate) fn verify_author_claim(share_id: &str, claim: &SignedAuthorClaim) -> 
     pk.verify(msg.as_bytes(), &sig).is_ok()
 }
 
-pub(super) fn path_matches_delete(rel_path: &str, del_path: &str, is_dir: bool) -> bool {
-    rel_path == del_path || (is_dir && rel_path.starts_with(&format!("{del_path}/")))
-}
+pub(super) use super::tombstones::path_matches_delete;
 
 pub(super) fn is_delete_pending(state: &CollabFileState, share_id: &str, rel_path: &str) -> bool {
     state.incoming_deletes.iter().any(|d| {
@@ -97,43 +97,10 @@ pub(super) fn is_locally_deleted(sync_state: &DocsSyncLocalState, share_id: &str
     })
 }
 
-fn rel_matches_key(key: &str, share_id: &str, rel_path: &str, is_dir: bool) -> bool {
-    // Keys here are "{share}|{rel}".
-    let Some((sid, rel)) = key.split_once('|') else {
-        return false;
-    };
-    sid == share_id && path_matches_delete(rel, rel_path, is_dir)
-}
-
-pub(crate) fn add_local_delete_tombstone(
-    sync_state: &mut DocsSyncLocalState,
-    share_id: &str,
-    rel_path: &str,
-    is_dir: bool,
-    created_at: u64,
-) {
-    sync_state
-        .local_delete_tombstones
-        .retain(|t| !(t.share_id == share_id && t.rel_path == rel_path));
-    sync_state.local_delete_tombstones.push(LocalDeleteTombstone {
-        share_id: share_id.to_string(),
-        rel_path: rel_path.to_string(),
-        is_dir,
-        created_at,
-    });
-    // Force a fresh publish if this path is recreated later.
-    let keys_to_drop: Vec<String> = sync_state
-        .published_crdt_hashes
-        .keys()
-        .chain(sync_state.published_blob_hashes.keys())
-        .filter(|k| rel_matches_key(k, share_id, rel_path, is_dir))
-        .cloned()
-        .collect();
-    for k in keys_to_drop {
-        sync_state.published_crdt_hashes.remove(&k);
-        sync_state.published_blob_hashes.remove(&k);
-    }
-}
+pub(crate) use super::tombstones::{
+    add_local_delete_tombstone, add_local_delete_tombstone_tracked, apply_delete_ack_to_tombstones,
+    gc_tombstones_for_removed_peers, DeleteAckOutcome,
+};
 
 pub(super) fn all_member_addrs(share: &ShareEntry, local_node_id: &str) -> Vec<EndpointAddr> {
     let mut addrs = Vec::new();
@@ -740,6 +707,53 @@ impl CollabEngine {
         let _ = self
             .erase_own_path_entries_for_doc(&doc, node.my_author, rel_path, is_dir)
             .await;
+    }
+
+    pub(crate) async fn publish_delete_ack(
+        &self,
+        app: &AppHandle,
+        vault_path: &str,
+        share: &ShareEntry,
+        sender_node_id: &str,
+        ack: &DocDeleteAck,
+    ) {
+        let Ok(node) = self.ensure_node(app).await else {
+            return;
+        };
+        if let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, &share.id).await {
+            if let Ok(bytes) = serde_json::to_vec(ack) {
+                let key = format!("{PREFIX_DELETE_ACK}{}/{}", ack.op_id, ack.peer_node_id);
+                let _ = doc.set_bytes(node.my_author, key.into_bytes(), bytes).await;
+            }
+            let addrs = all_member_addrs(share, &node.node_id_str);
+            if !addrs.is_empty() {
+                let _ = doc.start_sync(addrs).await;
+            }
+        }
+        if let Ok(peer_ep) = sender_node_id.parse::<EndpointId>() {
+            let req = SyncWireRequest::DeleteAck { ack: ack.clone() };
+            let _ = CollabEngine::send_request_with_timeout(&node, peer_ep, &req, 5_000).await;
+        }
+    }
+
+    pub(crate) async fn erase_own_delete_op(
+        &self,
+        app: &AppHandle,
+        vault_path: &str,
+        share_id: &str,
+        op_id: &str,
+    ) {
+        if op_id.is_empty() {
+            return;
+        }
+        let Ok(node) = self.ensure_node(app).await else {
+            return;
+        };
+        let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, share_id).await else {
+            return;
+        };
+        let key = format!("{PREFIX_DELETE}{op_id}");
+        let _ = doc.del(node.my_author, key.into_bytes()).await;
     }
 
     pub(crate) async fn publish_rename_op(

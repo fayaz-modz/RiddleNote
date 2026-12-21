@@ -53,24 +53,16 @@ pub fn conflict_duplicate_rel_path(rel_path: &str, base: &Path) -> String {
     let p = Path::new(rel_path);
     let parent = p.parent().unwrap_or(Path::new(""));
     let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let candidate = parent.join(format!(".conflict.{file_name}"));
-    let cand_str = candidate.to_string_lossy().replace('\\', "/");
-    if !base.join(&candidate).exists() {
-        return cand_str;
-    }
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-    for i in 2..=999 {
-        let numbered = parent.join(format!(".conflict.{stem}.{i}{ext}"));
-        if !base.join(&numbered).exists() {
-            return numbered.to_string_lossy().replace('\\', "/");
+    for i in 1..=999 {
+        let candidate = parent.join(format!("conflict-{i}.{file_name}"));
+        if !base.join(&candidate).exists() {
+            return candidate.to_string_lossy().replace('\\', "/");
         }
     }
-    cand_str
+    parent
+        .join(format!("conflict-1.{file_name}"))
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 pub fn deterministic_topic_hex(seed: &str) -> String {

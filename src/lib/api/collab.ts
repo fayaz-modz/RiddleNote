@@ -197,3 +197,15 @@ export async function collabRespondDeleteNotice(
     accept,
   });
 }
+
+export async function collabRestoreRejectedDelete(
+  vaultPath: string,
+  shareId: string,
+  relPath: string
+) {
+  return invoke<CollabStateResponse>("collab_restore_rejected_delete", {
+    vaultPath,
+    shareId,
+    relPath,
+  });
+}

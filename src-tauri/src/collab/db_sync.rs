@@ -89,6 +89,40 @@ pub fn notify_db_ops(app: &AppHandle, abs_db_path: &str, ops: Vec<Op>) {
 }
 
 impl CollabEngine {
+    pub(crate) async fn gc_share_databases(&self, app: &AppHandle, vault_path: &str, share_id: &str) {
+        let local_id = {
+            let guard = self.inner.node.lock().await;
+            guard
+                .as_ref()
+                .map(|n| n.node_id_str.clone())
+                .unwrap_or_default()
+        };
+        let Ok(state) = load_collab_file(vault_path) else {
+            return;
+        };
+        let Some(share) = state.shares.iter().find(|s| s.id == share_id) else {
+            return;
+        };
+        let Ok(base) = share_base_dir(vault_path, share, &local_id) else {
+            return;
+        };
+        let Ok(files) = super::store::collect_share_files(vault_path, share, &local_id, None) else {
+            return;
+        };
+        let pool = app.state::<DatabasePool>();
+        for rel in files {
+            if !rel.to_lowercase().ends_with(".rdb") {
+                continue;
+            }
+            let abs_str = base.join(&rel).to_string_lossy().to_string();
+            let _ = pool.with_db(&abs_str, &local_id, |db| {
+                let _ = db.gc_tombstones();
+                let _ = db.gc_changed_index();
+                Ok(())
+            });
+        }
+    }
+
     pub(crate) async fn publish_db_ops(
         &self,
         app: &AppHandle,

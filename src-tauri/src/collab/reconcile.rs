@@ -25,10 +25,10 @@ use super::store::{
     collect_share_files, conflict_duplicate_rel_path, excluded_nested_prefixes,
     is_authorized_for_path, is_excluded_nested, is_text_rel_path, load_collab_file,
     load_docs_sync_state, merge_json_settings, now_unix_secs, save_collab_file,
-    save_docs_sync_state,
+    save_docs_sync_state, share_peer_set,
 };
 use super::types::{
-    CollabFileState, CollabSyncResult, DocDeleteOp, DocMembersManifest, DocRenameOp,
+    CollabFileState, CollabSyncResult, DocDeleteAck, DocDeleteOp, DocMembersManifest, DocRenameOp,
     DocsSyncLocalState, IncomingDeleteNotice, LocalDeleteTombstone, ShareEntry,
     SharePeerPermission, ShareScope, SignedAuthorClaim, TrustedDevice,
 };
@@ -37,8 +37,10 @@ use super::CollabEngine;
 
 
 use super::docs_sync::{
-    all_member_addrs, is_delete_pending, is_locally_deleted, path_matches_delete,
-    add_local_delete_tombstone, verify_author_claim, KEY_MEMBERS, PREFIX_AUTHOR, PREFIX_BLOB, PREFIX_CRDT, PREFIX_DELETE, PREFIX_RENAME,
+    all_member_addrs, apply_delete_ack_to_tombstones, gc_tombstones_for_removed_peers,
+    is_delete_pending, is_locally_deleted, path_matches_delete, add_local_delete_tombstone,
+    verify_author_claim, DeleteAckOutcome, KEY_MEMBERS, PREFIX_AUTHOR, PREFIX_BLOB, PREFIX_CRDT,
+    PREFIX_DELETE, PREFIX_DELETE_ACK, PREFIX_RENAME,
 };
 
 impl CollabEngine {
@@ -226,10 +228,20 @@ impl CollabEngine {
         let excluded_nested = excluded_nested_prefixes(vault_path, &share, &local_id);
 
         let mut local_sync_state = load_docs_sync_state(vault_path);
+        let mut gc_tombstone_keys: HashSet<(String, String)> = HashSet::new();
         // A tombstoned path that exists on disk again was recreated locally; drop the tombstone.
         local_sync_state.local_delete_tombstones.retain(|t| {
-            t.share_id != share.id || !base.join(&t.rel_path).exists()
+            let keep = t.share_id != share.id || !base.join(&t.rel_path).exists();
+            if !keep {
+                gc_tombstone_keys.insert((t.share_id.clone(), t.rel_path.clone()));
+            }
+            keep
         });
+        let valid_peers = share_peer_set(&share, &local_id);
+        for key in gc_tombstones_for_removed_peers(&mut local_sync_state, &share.id, &valid_peers) {
+            gc_tombstone_keys.insert(key);
+            collab_state_changed = true;
+        }
         let mut seen_renames: HashSet<String> = local_sync_state.seen_rename_ids.iter().cloned().collect();
         let mut seen_deletes: HashSet<String> = local_sync_state.seen_delete_ids.iter().cloned().collect();
 
@@ -358,6 +370,40 @@ impl CollabEngine {
                         op.created_at,
                     );
                 }
+            }
+        }
+
+        // 4b. Apply durable Delete Acks (`del-ack/*`) from authorized share peers.
+        let ack_entries = self.read_entries_with_prefix(&doc, PREFIX_DELETE_ACK).await;
+        for entry in ack_entries {
+            let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                continue;
+            };
+            if sender_node == &local_id {
+                continue;
+            }
+            let Some(bytes) = self.read_entry_bytes_with_host(host, &entry).await else {
+                continue;
+            };
+            let Ok(ack) = serde_json::from_slice::<DocDeleteAck>(&bytes) else {
+                continue;
+            };
+            if ack.share_id != share.id || ack.peer_node_id != *sender_node {
+                continue;
+            }
+            match apply_delete_ack_to_tombstones(&mut local_sync_state, &ack) {
+                DeleteAckOutcome::GcDeleted => {
+                    gc_tombstone_keys.insert((ack.share_id.clone(), ack.rel_path.clone()));
+                    if !ack.op_id.is_empty() {
+                        let key = format!("{PREFIX_DELETE}{}", ack.op_id);
+                        let _ = doc.del(my_author, key.into_bytes()).await;
+                    }
+                    collab_state_changed = true;
+                }
+                DeleteAckOutcome::MarkedRejected | DeleteAckOutcome::Updated => {
+                    collab_state_changed = true;
+                }
+                DeleteAckOutcome::NotFound => {}
             }
         }
 
@@ -742,6 +788,7 @@ impl CollabEngine {
         let disk_sync_state = load_docs_sync_state(vault_path);
         for t in disk_sync_state.local_delete_tombstones {
             if !base.join(&t.rel_path).exists()
+                && !gc_tombstone_keys.contains(&(t.share_id.clone(), t.rel_path.clone()))
                 && !local_sync_state
                     .local_delete_tombstones
                     .iter()

@@ -5,6 +5,7 @@ pub(crate) mod host;
 pub mod paths;
 pub mod reconcile;
 pub mod store;
+pub(crate) mod tombstones;
 pub mod types;
 mod commands;
 mod commands_peers;

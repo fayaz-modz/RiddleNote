@@ -7,6 +7,7 @@ import {
   collabRemoveTrustedDevice,
   collabRequestJoin,
   collabRespondDeleteNotice,
+  collabRestoreRejectedDelete,
   collabRespondJoin,
   collabRespondShareOffer,
   collabSaveShare,
@@ -19,6 +20,7 @@ import type {
   CollabStateResponse,
   DirectShareOffer,
   IncomingDeleteNotice,
+  RejectedDeleteNotice,
   OutgoingJoin,
   PairingRequest,
   PeerStatus,
@@ -62,6 +64,7 @@ export const collabStore = $state<{
   trustedDevices: TrustedDevice[];
   incomingOffers: DirectShareOffer[];
   incomingDeletes: IncomingDeleteNotice[];
+  rejectedDeletes: RejectedDeleteNotice[];
   peerStatuses: PeerStatus[];
   presence: CollabPresence[];
   peerAliases: Record<string, string>;
@@ -77,6 +80,7 @@ export const collabStore = $state<{
   trustedDevices: [],
   incomingOffers: [],
   incomingDeletes: [],
+  rejectedDeletes: [],
   peerStatuses: [],
   presence: [],
   peerAliases: loadPeerAliases(),
@@ -108,6 +112,7 @@ function applyState(res: CollabStateResponse) {
   collabStore.trustedDevices = res.trustedDevices ?? [];
   collabStore.incomingOffers = res.incomingOffers ?? [];
   collabStore.incomingDeletes = res.incomingDeletes ?? [];
+  collabStore.rejectedDeletes = res.rejectedDeletes ?? [];
   collabStore.peerStatuses = res.peerStatuses ?? [];
   if (res.syncStatus && res.syncStatus.state) {
     setSyncStatus(res.syncStatus);
@@ -124,6 +129,16 @@ export async function respondDeleteNotice(
   accept: boolean
 ) {
   const res = await collabRespondDeleteNotice(vaultPath, noticeId, accept);
+  applyState(res);
+  return res;
+}
+
+export async function restoreRejectedDelete(
+  vaultPath: string,
+  shareId: string,
+  relPath: string
+) {
+  const res = await collabRestoreRejectedDelete(vaultPath, shareId, relPath);
   applyState(res);
   return res;
 }

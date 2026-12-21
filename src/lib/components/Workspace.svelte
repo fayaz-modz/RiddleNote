@@ -112,6 +112,7 @@
     refreshCollabState,
     respondCollabJoin,
     respondDeleteNotice,
+    restoreRejectedDelete,
     respondShareOffer,
     setOpenCollabFile,
     setSyncStatus,
@@ -498,8 +499,12 @@
   let pendingDeleteNotices = $derived(
     collabStore.incomingDeletes.filter((d) => d.status === "pending")
   );
+  let pendingRejectedDeletes = $derived(collabStore.rejectedDeletes);
   let notificationCount = $derived(
-    pendingShareOffers.length + pendingPairRequests.length + pendingDeleteNotices.length
+    pendingShareOffers.length +
+      pendingPairRequests.length +
+      pendingDeleteNotices.length +
+      pendingRejectedDeletes.length
   );
 
   let pushedDepth = 0;
@@ -3598,7 +3603,10 @@
                 type="button"
                 class="rn-sel-btn"
                 aria-label="Clear selection"
-                onclick={() => (selectedPaths = [])}
+                onclick={() => {
+                  multiSelectMode = false;
+                  selectedPaths = [];
+                }}
               >
                 <X size={12} />
               </button>
@@ -5294,6 +5302,31 @@
                 onclick={() => void respondDeleteNotice(vaultPath, notice.id, false)}
               >
                 Cancel
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    {/each}
+
+    {#each pendingRejectedDeletes as rej (`${rej.shareId}:${rej.relPath}`)}
+      {@const rejectors = rej.rejectedBy.map((id) => getPeerDisplayName(id, "")).join(", ")}
+      <div class="rn-notif-card">
+        <div class="rn-row" style="gap: 0.5rem; align-items: flex-start;">
+          <div style="min-width: 0; flex: 1;">
+            <div class="rn-sync-member-name">
+              Delete rejected for {rej.isDir ? "folder" : "file"} "{rej.relPath}"
+            </div>
+            <div class="rn-note-path">
+              In {rej.shareName || "shared space"}{rejectors ? ` • Kept by ${rejectors}` : ""}
+            </div>
+            <div class="rn-row" style="margin-top: 0.4rem; gap: 0.35rem;">
+              <Button
+                class="rn-btn-done"
+                data-rn-variant="neutral"
+                onclick={() => void restoreRejectedDelete(vaultPath, rej.shareId, rej.relPath)}
+              >
+                Restore {rej.isDir ? "folder" : "file"}
               </Button>
             </div>
           </div>
