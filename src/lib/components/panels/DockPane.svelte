@@ -98,6 +98,7 @@
   const rawCode = $derived(rawCodeTabId === activeTab?.id);
   const focused = $derived(ctx.layout.focusedPaneId === pane.id);
   const isSidebarPane = $derived(ctx.sidebarPaneId === pane.id);
+  const compactTabs = $derived(isSidebarPane || !!pane.sidebar);
   const availableViews = $derived(
     isSidebarPane ? SIDEBAR_VIEWS : DOCK_VIEWS
   );
@@ -710,7 +711,7 @@
                 class="rn-tab"
                 draggable="true"
                 data-rn-kind={tab.kind}
-                data-rn-icon-only={tab.kind === "view" || isSidebarPane}
+                data-rn-icon-only={compactTabs}
                 data-rn-active={pane.activeTabId === tab.id}
                 title={tabLabel(tab)}
                 ondragstart={(event) => handleTabDragStart(event, tab)}
@@ -721,11 +722,14 @@
                   ctx.showTabMenu(event, pane.id, tab.id);
                 }}
               >
-                {#if tab.kind === "view" && tab.view}
-                  <span class="rn-tab-view-icon">{@render viewIcon(tab.view)}</span>
-                {:else if isSidebarPane}
-                  <span class="rn-tab-view-icon">{@render noteIcon(tab)}</span>
-                {:else}
+                <span class="rn-tab-view-icon">
+                  {#if tab.kind === "view" && tab.view}
+                    {@render viewIcon(tab.view)}
+                  {:else}
+                    {@render noteIcon(tab)}
+                  {/if}
+                </span>
+                {#if !compactTabs}
                   <span class="rn-tab-label">{tabLabel(tab)}</span>
                 {/if}
                 {#if tabDirty(tab)}

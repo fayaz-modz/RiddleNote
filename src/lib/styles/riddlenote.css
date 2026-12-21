@@ -691,22 +691,31 @@
     font-size: 0.82rem;
     text-align: left;
     width: 100%;
+    user-select: none;
+    -webkit-user-select: none;
   }
 
-  /* Per-row overflow (three-dot) button — mobile drawer rows; opens the
-     same bottom-sheet context menu as long-press, without relying on it. */
+  /* Per-row overflow (three-dot) button — desktop and mobile rows; opens the
+     same context menu / bottom sheet as right-click or long-press. */
   .rn-tree-overflow {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
     margin-left: auto;
-    padding: 0.35rem 0.4rem;
+    padding: 0.25rem 0.35rem;
     border: 0;
     border-radius: 6px;
     background: transparent;
     color: var(--ui-muted-foreground);
     cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    .rn-tree-overflow:hover {
+      background: var(--ui-background);
+      color: var(--ui-foreground);
+    }
   }
 
   .rn-tree-overflow:active {
@@ -795,12 +804,27 @@
     flex-shrink: 0;
   }
 
+  .rn-tree-svg-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+  }
+
+  .rn-tree-svg-icon :global(svg) {
+    width: 100%;
+    height: 100%;
+  }
+
   .rn-tree-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     flex: 1;
     min-width: 0;
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   .rn-inline-input {
@@ -808,6 +832,8 @@
     min-width: 0;
     box-sizing: border-box;
     font: inherit;
+    user-select: text;
+    -webkit-user-select: text;
     color: var(--ui-foreground);
     background: var(--ui-background);
     border: var(--rn-hairline);
@@ -5518,7 +5544,8 @@
   .rn-tab-view-icon {
     display: inline-flex;
     align-items: center;
-    font-size: 1.05rem;
+    flex-shrink: 0;
+    font-size: 0.95rem;
   }
 
   .rn-force-host {
@@ -6117,6 +6144,49 @@
     padding-left: 1rem;
     display: flex;
     flex-direction: column;
+  }
+
+  .rn-drawer-bottom-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: stretch;
+    border-top: var(--rn-hairline);
+    background: var(--rn-surface-sunken);
+    flex-shrink: 0;
+  }
+
+  .rn-drawer-tab {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    width: 100%;
+    height: 100%;
+    min-height: 2.9rem;
+    margin: 0;
+    padding: 0.45rem 0.25rem;
+    border: 0;
+    border-radius: 0;
+    border-top: 2px solid transparent;
+    background: transparent;
+    color: var(--rn-muted-fg);
+    font: inherit;
+    font-size: 0.68rem;
+    font-weight: 500;
+    line-height: 1.1;
+    box-sizing: border-box;
+    cursor: pointer;
+    align-self: stretch;
+  }
+
+  .rn-drawer-tab[data-rn-active="true"] {
+    color: var(--rn-accent);
+    border-top-color: var(--rn-accent);
+  }
+
+  .rn-drawer-tab:active {
+    background: var(--rn-hover-bg);
   }
 
   .rn-mobile-tools-wrap {
