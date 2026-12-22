@@ -39,7 +39,32 @@ pub fn is_text_rel_path(rel_path: &str) -> bool {
     matches!(ext.as_str(), "md" | "markdown" | "typ")
 }
 
+pub fn is_excluded_plugin_local_or_cache(rel: &str) -> bool {
+    let lower = rel.to_lowercase();
+    if lower.ends_with(".local.db")
+        || lower.ends_with(".local.db-wal")
+        || lower.ends_with(".local.db-shm")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix(".riddlenote/plugins/") {
+        if let Some((_, sub)) = rest.split_once('/') {
+            if sub == "local"
+                || sub.starts_with("local/")
+                || sub == "cache"
+                || sub.starts_with("cache/")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_allowed_riddlenote_rel(rel: &str) -> bool {
+    if is_excluded_plugin_local_or_cache(rel) {
+        return false;
+    }
     rel == ".riddlenote/settings.json"
         || rel == ".riddlenote/pinned-tags.json"
         || rel.starts_with(".riddlenote/plugins/")
@@ -272,6 +297,7 @@ pub fn collect_share_files(
         });
     }
 
+    out.retain(|p| !is_excluded_plugin_local_or_cache(p));
     out.sort();
     out.dedup();
     Ok(out)
@@ -473,6 +499,16 @@ mod tests {
         assert_eq!(val["theme"], "dark");
         assert_eq!(val["fontSize"], 18);
         assert_eq!(val["tabSize"], 4);
+    }
+
+    #[test]
+    fn excludes_plugin_local_db_and_cache_from_sync() {
+        assert!(is_excluded_plugin_local_or_cache(".riddlenote/plugins/excalidraw/local/data.local.db"));
+        assert!(is_excluded_plugin_local_or_cache(".riddlenote/plugins/excalidraw/local/data.local.db-wal"));
+        assert!(is_excluded_plugin_local_or_cache(".riddlenote/plugins/excalidraw/cache/abc.svg"));
+        assert!(!is_allowed_riddlenote_rel(".riddlenote/plugins/excalidraw/local/data.local.db"));
+        assert!(!is_allowed_riddlenote_rel(".riddlenote/plugins/excalidraw/cache/abc.svg"));
+        assert!(is_allowed_riddlenote_rel(".riddlenote/plugins/excalidraw/settings.json"));
     }
 
     #[test]

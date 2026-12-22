@@ -31,6 +31,20 @@ export function makeViewTab(view: DockViewKind): DockTab {
   return { id: makeId("view"), kind: "view", view };
 }
 
+export function makePluginViewTab(
+  pluginId: string,
+  pluginViewId: string,
+  pluginViewTitle?: string
+): DockTab {
+  return {
+    id: makeId("pview"),
+    kind: "plugin-view",
+    pluginId,
+    pluginViewId,
+    pluginViewTitle,
+  };
+}
+
 export function defaultSidebarPane(): PaneNode {
   const tabs = SIDEBAR_VIEWS.map((view) => makeViewTab(view));
   const pane = makePane(tabs, tabs.find((tab) => tab.view === "links")?.id ?? tabs[0]?.id);

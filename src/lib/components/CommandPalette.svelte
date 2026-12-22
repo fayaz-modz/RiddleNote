@@ -18,6 +18,14 @@
   } from "@ui-sdk/svelte/dialog";
   import { MagnifyingGlass } from "phosphor-svelte";
   import { noteLabel } from "$lib/markdown/links";
+  import {
+    getPluginCommands,
+    getPluginViews,
+    matchPluginSearchProviders,
+    runPluginSearchSelect,
+    type PluginSearchResultEntry,
+  } from "$lib/plugins/contributions";
+  import { pluginManager } from "$lib/plugins/manager.svelte";
 
   interface Props {
     open?: boolean;
@@ -48,8 +56,85 @@
     { value: "action:save-layout-preset", label: "Save current layout as preset…", shortcut: "" },
     { value: "action:reset-layout", label: "Reset layout to default", shortcut: "" },
   ];
+  let searchQuery = $state("");
+  let pluginResults = $state<PluginSearchResultEntry[]>([]);
+  let exclusiveSearch = $state(false);
+  let searchAbort: AbortController | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const pluginCommands = $derived(open ? getPluginCommands() : []);
+  const pluginViews = $derived(open ? getPluginViews() : []);
+  const pluginResultMap = $derived(
+    new Map(pluginResults.map((r) => [`plugin-search:${r.pluginId}:${r.providerId}:${r.id}`, r]))
+  );
+
+  $effect(() => {
+    if (!open) {
+      if (searchTimer) clearTimeout(searchTimer);
+      searchAbort?.abort();
+      searchQuery = "";
+      pluginResults = [];
+      exclusiveSearch = false;
+      return;
+    }
+    const q = searchQuery;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchAbort?.abort();
+
+    const { exclusive, matches } = matchPluginSearchProviders(q);
+    exclusiveSearch = exclusive;
+    if (matches.length === 0) {
+      pluginResults = [];
+      return;
+    }
+
+    const controller = new AbortController();
+    searchAbort = controller;
+    searchTimer = setTimeout(() => {
+      void (async () => {
+        const collected: PluginSearchResultEntry[] = [];
+        await Promise.allSettled(
+          matches.map(async ({ entry, query }) => {
+            const lease = await pluginManager.acquire(entry.pluginId);
+            if (!lease || controller.signal.aborted) {
+              lease?.release();
+              return;
+            }
+            try {
+              const items = await lease.module.search?.(
+                query,
+                entry.id,
+                lease.ctx,
+                controller.signal
+              );
+              if (controller.signal.aborted || !Array.isArray(items)) return;
+              for (const item of items) {
+                collected.push({
+                  ...item,
+                  pluginId: entry.pluginId,
+                  pluginName: entry.pluginName,
+                  providerId: entry.id,
+                });
+              }
+            } finally {
+              lease.release();
+            }
+          })
+        );
+        if (!controller.signal.aborted) {
+          pluginResults = collected;
+        }
+      })();
+    }, 90);
+  });
 
   function run(value: string) {
+    const searchItem = pluginResultMap.get(value);
+    if (searchItem) {
+      void runPluginSearchSelect(searchItem);
+      open = false;
+      return;
+    }
     onAction(value);
     open = false;
   }
@@ -65,10 +150,34 @@
         <CommandInput
           aria-label="Search notes and commands"
           placeholder="Search notes or run a command…"
+          oninput={(e) => {
+            searchQuery = (e.currentTarget as HTMLInputElement).value;
+          }}
         />
       </div>
       <CommandEmpty>No results.</CommandEmpty>
       <CommandList>
+        {#if pluginResults.length > 0}
+          <CommandGroup>
+            <CommandGroupLabel>Quick results</CommandGroupLabel>
+            {#each pluginResults as item (`ps:${item.pluginId}:${item.providerId}:${item.id}`)}
+              <CommandItem
+                value={`plugin-search:${item.pluginId}:${item.providerId}:${item.id}`}
+              >
+                <span>{item.title}</span>
+                {#if item.shortcut}
+                  <CommandShortcut keys={item.shortcut} />
+                {:else}
+                  <span class="rn-command-hint">{item.subtitle ?? item.group ?? item.pluginName}</span>
+                {/if}
+              </CommandItem>
+            {/each}
+          </CommandGroup>
+          {#if !exclusiveSearch}
+            <CommandSeparator />
+          {/if}
+        {/if}
+        {#if !exclusiveSearch}
         <CommandGroup>
           <CommandGroupLabel>Notes</CommandGroupLabel>
           {#each notes as note (note)}
@@ -78,6 +187,32 @@
             </CommandItem>
           {/each}
         </CommandGroup>
+        {#if pluginCommands.length > 0 || pluginViews.length > 0}
+          <CommandSeparator />
+          <CommandGroup>
+            <CommandGroupLabel>Plugins</CommandGroupLabel>
+            {#each pluginViews as view (`pv:${view.pluginId}:${view.id}`)}
+              <CommandItem value={`plugin-view:${view.pluginId}:${view.id}`}>
+                <span>{view.title}</span>
+                {#if view.shortcut}
+                  <CommandShortcut keys={view.shortcut} />
+                {:else}
+                  <span class="rn-command-hint">{view.pluginName}</span>
+                {/if}
+              </CommandItem>
+            {/each}
+            {#each pluginCommands as cmd (`${cmd.pluginId}:${cmd.id}`)}
+              <CommandItem value={`plugin:${cmd.pluginId}:${cmd.id}`}>
+                <span>{cmd.label}</span>
+                {#if cmd.shortcut}
+                  <CommandShortcut keys={cmd.shortcut} />
+                {:else}
+                  <span class="rn-command-hint">{cmd.pluginName}</span>
+                {/if}
+              </CommandItem>
+            {/each}
+          </CommandGroup>
+        {/if}
         {#if presets.length > 0}
           <CommandSeparator />
           <CommandGroup>
@@ -101,6 +236,7 @@
             </CommandItem>
           {/each}
         </CommandGroup>
+        {/if}
       </CommandList>
     </Command>
   </DialogContent>

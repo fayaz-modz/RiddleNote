@@ -10,9 +10,12 @@ export type DockViewKind =
 
 export interface DockTab {
   id: string;
-  kind: "note" | "view";
+  kind: "note" | "view" | "plugin-view";
   relPath?: string;
   view?: DockViewKind;
+  pluginId?: string;
+  pluginViewId?: string;
+  pluginViewTitle?: string;
 }
 
 export interface PaneNode {

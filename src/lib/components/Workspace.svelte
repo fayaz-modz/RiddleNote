@@ -99,6 +99,20 @@
   import { avatarDataUrl } from "$lib/collab/avatars";
   import { resolveFileIcon } from "$lib/explorer/fileIcons";
   import {
+    pluginManager,
+    installPluginRuntimeHost,
+    findPluginForExtension,
+    getPluginExplorerMenus,
+    getPluginSidebarMenus,
+    findPluginView,
+    runPluginCommand,
+    runPluginSidebarMenu,
+    emitPluginEvent,
+    registerPluginNavigator,
+    pluginNotifications,
+    dismissPluginNotification,
+  } from "$lib/plugins";
+  import {
     applyCollabState,
     beginCollabScan,
     clearPresence,
@@ -179,6 +193,7 @@
     makeId,
     makeNoteTab,
     makePane,
+    makePluginViewTab,
     makeViewTab,
     type SerializedLayout,
   } from "$lib/panels/layout.svelte";
@@ -243,6 +258,45 @@
     })()
   );
   let leftResizing = $state(false);
+  let rightSidebarWidth = $state(
+    (() => {
+      try {
+        const saved = Number(localStorage.getItem("rn:right-sidebar-w"));
+        return Number.isFinite(saved) && saved >= 200 && saved <= 520 ? saved : 280;
+      } catch {
+        return 280;
+      }
+    })()
+  );
+  let rightResizing = $state(false);
+
+  function startRightResize(event: PointerEvent) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startW = rightSidebarWidth;
+    rightResizing = true;
+    const target = event.currentTarget as HTMLElement;
+    target.setPointerCapture(event.pointerId);
+
+    const onMove = (e: PointerEvent) => {
+      const next = Math.min(520, Math.max(200, startW - (e.clientX - startX)));
+      rightSidebarWidth = next;
+    };
+    const onUp = () => {
+      rightResizing = false;
+      try {
+        localStorage.setItem("rn:right-sidebar-w", String(Math.round(rightSidebarWidth)));
+      } catch {
+        // ignore storage errors
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
 
   function startLeftResize(event: PointerEvent) {
     event.preventDefault();
@@ -337,6 +391,8 @@
   let deleteTargets = $state<VaultEntry[]>([]);
   let deleteDialogOpen = $state(false);
   let settingsOpen = $state(false);
+  let requestedSettingsSection = $state<string | null>(null);
+  let requestedPluginSettingsId = $state<string | null>(null);
   let settingsSection = $state<string | null>(null);
   let vaultMenuOpen = $state(false);
   let vaultManagerOpen = $state(false);
@@ -813,9 +869,10 @@
   });
 
   let mobileRoot = $derived(
-    isMobile
-      ? (filterLayout(layout.root, (pane) => !pane.sidebar) ?? emptyMobilePane)
-      : layout.root
+    filterLayout(layout.root, (pane) => !pane.sidebar) ?? emptyMobilePane
+  );
+  let desktopSidebarRoot = $derived(
+    filterLayout(layout.root, (pane) => !!pane.sidebar)
   );
 
   let mobileSidebarRoot = $derived(
@@ -1855,18 +1912,45 @@
     return main?.id ?? paneId;
   }
 
+  $effect(() => {
+    const cleanup = installPluginRuntimeHost();
+    const unregisterNav = registerPluginNavigator({
+      openNote: (relPath) => void openFile(relPath),
+      openPluginView: (pluginId, viewId) => openPluginView(pluginId, viewId),
+      openSettings: (sectionId) => {
+        requestedSettingsSection = sectionId ?? null;
+        requestedPluginSettingsId = null;
+        settingsOpen = true;
+      },
+      openPluginSettings: (pluginId) => {
+        requestedPluginSettingsId = pluginId;
+        requestedSettingsSection = "community-plugins";
+        settingsOpen = true;
+      },
+    });
+    if (vaultPath) {
+      void pluginManager.initVault(vaultPath, settingsDevice);
+    }
+    return () => {
+      unregisterNav();
+      cleanup();
+    };
+  });
+
   async function openFile(relPath: string, paneId = layout.focusedPaneId) {
+    void emitPluginEvent("note:opened", { vaultPath, relPath });
     paneId = mainTargetPaneId(paneId);
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
     const textExts = ["md", "typ", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
     const isPdf = ext === "pdf";
     const isDb = ext === "rdb";
+    const isPluginFile = Boolean(findPluginForExtension(ext));
     const isMedia = [
       "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
       "mp4", "webm", "mov", "m4v", "ogv",
       "mp3", "wav", "ogg", "m4a", "flac", "aac",
     ].includes(ext);
-    if (!textExts.includes(ext) && !isPdf && !isDb && !isMedia) {
+    if (!textExts.includes(ext) && !isPdf && !isDb && !isMedia && !isPluginFile) {
       statusMsg = `Binary asset: ${relPath} (embed via ![[${relPath}]])`;
       return;
     }
@@ -2100,6 +2184,36 @@
     if (target) layout.addTab(target, makeViewTab(view));
   }
 
+  function openPluginView(pluginId: string, viewId: string) {
+    const view = findPluginView(pluginId, viewId);
+    if (!view) return;
+    const isSingleton = view.singleton !== false;
+    if (isSingleton) {
+      for (const pane of layout.panes()) {
+        const existing = pane.tabs.find(
+          (tab) =>
+            tab.kind === "plugin-view" &&
+            tab.pluginId === pluginId &&
+            tab.pluginViewId === viewId
+        );
+        if (existing) {
+          layout.setActive(pane.id, existing.id);
+          if (isMobile) {
+            leftDrawerOpen = false;
+            rightDrawerOpen = false;
+          }
+          return;
+        }
+      }
+    }
+    const target = mainTargetPaneId(layout.focusedPaneId);
+    layout.addTab(target, makePluginViewTab(pluginId, viewId, view.title));
+    if (isMobile) {
+      leftDrawerOpen = false;
+      rightDrawerOpen = false;
+    }
+  }
+
   function openView(view: DockViewKind) {
     if (view === "global-graph") {
       openViewInMain(view);
@@ -2142,6 +2256,22 @@
   function runPaletteAction(value: string) {
     if (value.startsWith("note:")) {
       void openFile(value.slice(5));
+      return;
+    }
+    if (value.startsWith("plugin-view:")) {
+      const rest = value.slice("plugin-view:".length);
+      const sep = rest.indexOf(":");
+      if (sep > 0) {
+        openPluginView(rest.slice(0, sep), rest.slice(sep + 1));
+      }
+      return;
+    }
+    if (value.startsWith("plugin:")) {
+      const rest = value.slice("plugin:".length);
+      const sep = rest.indexOf(":");
+      if (sep > 0) {
+        void runPluginCommand(rest.slice(0, sep), rest.slice(sep + 1));
+      }
       return;
     }
     if (value.startsWith("preset:")) {
@@ -2232,6 +2362,31 @@
       idx += 1;
     }
     return `${base} (${idx}).md`;
+  }
+
+  async function runPluginExplorerMenu(
+    pluginId: string,
+    menuId: string,
+    targetDir: string,
+    entry?: VaultEntry
+  ) {
+    const lease = await pluginManager.acquire(pluginId);
+    if (!lease) return;
+    try {
+      await lease.module.onExplorerMenu?.(
+        menuId,
+        {
+          vaultPath,
+          entry,
+          targetDir,
+          openFile: (rel) => void openFile(rel, layout.focusedPaneId),
+          refreshTree,
+        },
+        lease.ctx
+      );
+    } finally {
+      lease.release();
+    }
   }
 
   async function createDatabase(parentDir = "") {
@@ -3325,7 +3480,8 @@
     {@const depth = newItemParent ? newItemParent.split("/").length : 0}
     <div
       class="rn-tree-item rn-tree-draft"
-      style={`padding-left: ${0.45 + depth * 0.85}rem`}
+      data-rn-depth={depth}
+      style={`--rn-depth: ${depth}; padding-left: ${0.45 + depth * 0.85}rem`}
     >
       <span class="rn-tree-icon">
         {#if newItemMode === "folder"}
@@ -3766,7 +3922,8 @@
               data-rn-selected={isSelected}
               data-rn-drop-target={entry.isDir && dropTarget === entry.relPath}
               data-rn-drop-dir={itemDropDir}
-              style={`padding-left: ${0.45 + depth * 0.85}rem`}
+              data-rn-depth={depth}
+              style={`--rn-depth: ${depth}; padding-left: ${0.45 + depth * 0.85}rem`}
               role="treeitem"
               aria-selected={isSelected || activeNotePath === entry.relPath}
               aria-expanded={entry.isDir ? isExpanded : undefined}
@@ -3918,6 +4075,37 @@
       />
     </div>
   </main>
+
+  {#if !isMobile}
+    {#if rightSidebarOpen}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="rn-shell-resizer"
+        role="separator"
+        tabindex="-1"
+        aria-orientation="vertical"
+        aria-label="Resize right sidebar"
+        data-dragging={rightResizing}
+        onpointerdown={startRightResize}
+      ></div>
+    {/if}
+    <aside
+      class="rn-shell-right"
+      data-open={rightSidebarOpen}
+      data-dragging={rightResizing}
+      style={`--rn-right-w: ${rightSidebarWidth}px;`}
+      aria-label="Right sidebar"
+      aria-hidden={!rightSidebarOpen}
+      inert={!rightSidebarOpen}
+    >
+      <div class="rn-shell-right-inner">
+        {#if desktopSidebarRoot}
+          <DockNode node={desktopSidebarRoot} />
+        {/if}
+      </div>
+    </aside>
+  {/if}
 </div>
 
 {#if isMobile && quickMenuPull > 0}
@@ -4102,7 +4290,8 @@
           aria-expanded={entry.isDir ? !!expandedDirs[entry.relPath] : undefined}
           data-rn-active={activeNotePath === entry.relPath}
           data-rn-selected={isSelected}
-          style={`padding-left: ${0.45 + depth * 0.85}rem`}
+          data-rn-depth={depth}
+          style={`--rn-depth: ${depth}; padding-left: ${0.45 + depth * 0.85}rem`}
           onclick={(e) => {
             if (multiSelectMode) {
               handleTreeItemClick(e, entry);
@@ -4443,6 +4632,41 @@
   </PopoverContent>
 </Popover>
 
+{#if pluginNotifications.length > 0}
+  <div class="rn-pairing-toast" role="status" aria-live="polite" style="bottom: 1rem;">
+    {#each pluginNotifications as n (n.id)}
+      <div class="rn-pairing-toast-row">
+        <div class="rn-collab-request-info">
+          {#if n.title}<strong>{n.title}</strong>{/if}
+          <span class="rn-note-path">{n.message}</span>
+        </div>
+        <div class="rn-row" style="gap: 0.35rem;">
+          {#if n.actionLabel && n.onAction}
+            <Button
+              size="sm"
+              class="rn-button-accent"
+              onclick={() => {
+                n.onAction?.();
+                dismissPluginNotification(n.id);
+              }}
+            >
+              {n.actionLabel}
+            </Button>
+          {/if}
+          <Button
+            size="sm"
+            variant="ghost"
+            onclick={() => dismissPluginNotification(n.id)}
+            aria-label="Dismiss notification"
+          >
+            <X size={14} />
+          </Button>
+        </div>
+      </div>
+    {/each}
+  </div>
+{/if}
+
 {#if collabStore.pendingRequests.some((r) => r.status === "pending")}
   <div class="rn-pairing-toast" role="alert">
     {#each collabStore.pendingRequests.filter((r) => r.status === "pending") as req (req.id)}
@@ -4627,6 +4851,21 @@
                 <FileCode size={15} />
                 <span>Typst file</span>
               </button>
+              {#each getPluginExplorerMenus(item.isDir ? "folder" : "file", item.ext).filter((m) => m.section === "new") as pm (`${pm.pluginId}:${pm.id}`)}
+                <button
+                  type="button"
+                  class="rn-ctx-item"
+                  style="padding-left: 2rem;"
+                  onclick={() => {
+                    void runPluginExplorerMenu(pm.pluginId, pm.id, targetDir, item);
+                    fileCtxMenu = null;
+                    mobileNewOpen = false;
+                  }}
+                >
+                  <FileCode size={15} />
+                  <span>{pm.label}</span>
+                </button>
+              {/each}
             {/if}
             <button
               type="button"
@@ -4814,6 +5053,15 @@
               <FileCode size={15} />
               <span>Typst file</span>
             </MenuItem>
+            {#each getPluginExplorerMenus(item.isDir ? "folder" : "file", item.ext).filter((m) => m.section === "new") as pm (`${pm.pluginId}:${pm.id}`)}
+              <MenuItem
+                class="rn-ctx-item"
+                onSelect={() => void runPluginExplorerMenu(pm.pluginId, pm.id, targetDir, item)}
+              >
+                <FileCode size={15} />
+                <span>{pm.label}</span>
+              </MenuItem>
+            {/each}
           </MenuSubContent>
         </MenuSub>
         <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("folder", targetDir)}>
@@ -4920,6 +5168,26 @@
         <LinkSimple size={15} />
         <span>Move to sidebar</span>
       </MenuItem>
+      {#if layout.pane(tm.paneId)?.sidebar}
+        {@const sidebarPluginItems = getPluginSidebarMenus("right-sidebar")}
+        {#if sidebarPluginItems.length > 0}
+          <MenuSeparator class="rn-ctx-sep" />
+          {#each sidebarPluginItems as item (`rs:${item.pluginId}:${item.id}`)}
+            <MenuItem
+              class="rn-ctx-item"
+              onSelect={() => {
+                const tab = layout.tab(tm.tabId);
+                void runPluginSidebarMenu(item.pluginId, item.id, {
+                  placement: "right-sidebar",
+                  target: tab?.view ?? tab?.pluginViewId ?? tab?.relPath,
+                });
+              }}
+            >
+              <span>{item.label}</span>
+            </MenuItem>
+          {/each}
+        {/if}
+      {/if}
       <MenuSeparator class="rn-ctx-sep" />
       <MenuItem
         class="rn-ctx-item rn-ctx-danger"
@@ -4963,6 +5231,15 @@
             <FileCode size={15} />
             <span>Typst file</span>
           </MenuItem>
+          {#each getPluginExplorerMenus("empty").filter((m) => m.section === "new") as pm (`${pm.pluginId}:${pm.id}`)}
+            <MenuItem
+              class="rn-ctx-item"
+              onSelect={() => void runPluginExplorerMenu(pm.pluginId, pm.id, "")}
+            >
+              <FileCode size={15} />
+              <span>{pm.label}</span>
+            </MenuItem>
+          {/each}
         </MenuSubContent>
       </MenuSub>
       <MenuItem class="rn-ctx-item" onSelect={() => startCreateEntry("folder")}>
@@ -5167,6 +5444,12 @@
   settingsDevice={settingsDevice}
   mobileSection={settingsSection}
   onMobileSectionChange={(section) => (settingsSection = section)}
+  requestedSection={requestedSettingsSection}
+  requestedPluginId={requestedPluginSettingsId}
+  onClearNavRequest={() => {
+    requestedSettingsSection = null;
+    requestedPluginSettingsId = null;
+  }}
 />
 
 <Dialog bind:open={vaultManagerOpen}>

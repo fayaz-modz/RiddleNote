@@ -777,9 +777,20 @@ impl CollabEngine {
                         let _ = fs::create_dir_all(parent);
                     }
                     if fs::write(&conflict_abs, &bytes).is_ok() {
-                        local_sync_state.applied_blob_hashes.insert(app_key, remote_hash);
+                        local_sync_state.applied_blob_hashes.insert(app_key, remote_hash.clone());
                         disk_changed = true;
-                        conflict_files.push(conflict_rel);
+                        conflict_files.push(conflict_rel.clone());
+                        host.emit_event(
+                            "plugin-sync-conflict",
+                            serde_json::json!({
+                                "vaultPath": vault_path,
+                                "shareId": share.id,
+                                "relPath": rel,
+                                "conflictRel": conflict_rel,
+                                "localHash": local_hash,
+                                "remoteHash": remote_hash,
+                            }),
+                        );
                     }
                 }
             }

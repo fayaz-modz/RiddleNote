@@ -15,6 +15,8 @@ import { EditorView, keymap } from "@codemirror/view";
 import { readVaultFile } from "$lib/api/vault";
 import { extractBlocks } from "$lib/markdown/links";
 import type { VaultEntry } from "$lib/types";
+import { getPluginSlashCommands } from "$lib/plugins/contributions";
+import { pluginManager } from "$lib/plugins/manager.svelte";
 
 interface MathSymbolSpec {
   label: string;
@@ -563,14 +565,34 @@ export async function riddlenoteCompletionSource(
     const slashMatch = context.matchBefore(/(?:^|\s|>)(\/[a-zA-Z0-9_-]*)$/);
     if (slashMatch) {
       const slashIdx = slashMatch.text.lastIndexOf("/");
+      const inTable = isInTableRow(context.state, slashMatch.from);
+      const pluginSlash: Completion[] = getPluginSlashCommands()
+        .filter((s) => !inTable || s.inline)
+        .map((s) => ({
+          label: s.label.startsWith("/") ? s.label : `/${s.label}`,
+          detail: s.detail ?? s.pluginId,
+          type: "slash-component",
+          apply: (view, _completion, from, to) => {
+            if (s.template) {
+              view.dispatch({ changes: { from, to, insert: s.template } });
+              return;
+            }
+            view.dispatch({ changes: { from, to, insert: "" } });
+            void pluginManager.acquire(s.pluginId).then((lease) => {
+              if (!lease) return;
+              Promise.resolve(lease.module.onSlash?.(s.label, view, from, from, lease.ctx)).finally(
+                () => lease.release()
+              );
+            });
+          },
+        }));
+      const base = inTable
+        ? SLASH_COMPLETIONS.filter((c) => SLASH_INLINE_LABELS.has(c.label as string))
+        : SLASH_COMPLETIONS;
       return {
         from: slashMatch.from + slashIdx,
         validFor: /^\/[a-zA-Z0-9_-]*$/,
-        options: isInTableRow(context.state, slashMatch.from)
-          ? SLASH_COMPLETIONS.filter((c) =>
-              SLASH_INLINE_LABELS.has(c.label as string)
-            )
-          : SLASH_COMPLETIONS,
+        options: [...base, ...pluginSlash],
       };
     }
   }

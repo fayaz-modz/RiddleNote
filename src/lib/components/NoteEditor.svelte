@@ -99,6 +99,10 @@
     type EditorMenuItem,
   } from "$lib/editor/contextMenu";
   import {
+    getPluginEditorMenus,
+    runPluginEditorMenu,
+  } from "$lib/plugins/contributions";
+  import {
     attachCodeCopyButtons,
     resolveDomVaultAssets,
   } from "$lib/markdown/htmlUtils";
@@ -1262,12 +1266,24 @@
   const pluginMenuItems = $derived.by(() => {
     const view = cmView;
     if (!ctxMenu || !view) return [];
-    return collectEditorMenuItems({
+    const hasSelection = !view.state.selection.main.empty;
+    const runtimeItems = collectEditorMenuItems({
       view,
       vaultPath,
       relPath,
-      hasSelection: !view.state.selection.main.empty,
+      hasSelection,
     });
+    const manifestItems: EditorMenuItem[] = getPluginEditorMenus(hasSelection).map(
+      (item) => ({
+        id: `manifest:${item.pluginId}:${item.id}`,
+        label: item.label,
+        section: item.section,
+        onSelect: (menuCtx) => {
+          void runPluginEditorMenu(item.pluginId, item.id, menuCtx);
+        },
+      })
+    );
+    return [...runtimeItems, ...manifestItems];
   });
 
   function runPluginItem(item: EditorMenuItem) {

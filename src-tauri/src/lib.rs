@@ -1,6 +1,8 @@
 mod android_storage;
 pub mod database;
 mod pdf;
+mod plugin_db;
+mod plugins;
 mod status_bar;
 mod tag_index;
 mod collab;
@@ -53,6 +55,7 @@ pub fn run() {
         .manage(vault::VaultWatcher::default())
         .manage(collab::CollabEngine::default())
         .manage(database::DatabasePool::default())
+        .manage(plugin_db::PluginDbPool::default())
         .plugin(android_storage::init())
         .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
@@ -141,6 +144,12 @@ pub fn run() {
             database::db_exec,
             database::db_list_rows,
             database::vault_query,
+            plugin_db::plugin_local_db_query,
+            plugin_db::plugin_local_db_exec,
+            plugin_db::plugin_local_db_batch,
+            plugins::list_plugin_manifests,
+            plugins::import_plugin_folder,
+            plugins::remove_plugin_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

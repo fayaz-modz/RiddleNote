@@ -1,7 +1,8 @@
 pub mod crdt;
 pub mod db_sync;
 pub mod docs_sync;
-pub(crate) mod host;
+pub mod host;
+pub mod json_crdt;
 pub mod paths;
 pub mod reconcile;
 pub mod store;

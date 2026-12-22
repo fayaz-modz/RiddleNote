@@ -68,6 +68,9 @@
   } from "$lib/panels/types";
   import NoteEditor from "../NoteEditor.svelte";
   import DatabaseGrid from "../DatabaseGrid.svelte";
+  import PluginFileHost from "../PluginFileHost.svelte";
+  import PluginViewHost from "../PluginViewHost.svelte";
+  import { findPluginForExtension, findPluginView } from "$lib/plugins/contributions";
   import MediaViewer from "../MediaViewer.svelte";
   import SidebarView from "./views/SidebarView.svelte";
 
@@ -118,6 +121,13 @@
 
   function tabLabel(tab: DockTab): string {
     if (tab.kind === "view" && tab.view) return VIEW_LABELS[tab.view];
+    if (tab.kind === "plugin-view" && tab.pluginId && tab.pluginViewId) {
+      return (
+        tab.pluginViewTitle ??
+        findPluginView(tab.pluginId, tab.pluginViewId)?.title ??
+        tab.pluginViewId
+      );
+    }
     const doc = ctx.documents.find((entry) => entry.relPath === tab.relPath);
     return doc?.name ?? tab.relPath?.split("/").pop() ?? "Note";
   }
@@ -752,6 +762,8 @@
                 <span class="rn-tab-view-icon">
                   {#if tab.kind === "view" && tab.view}
                     {@render viewIcon(tab.view)}
+                  {:else if tab.kind === "plugin-view"}
+                    <CirclesThreePlus size={13} aria-hidden="true" />
                   {:else}
                     {@render noteIcon(tab)}
                   {/if}
@@ -1015,6 +1027,19 @@
         <DatabaseGrid vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
       {:else if /\.(png|jpe?g|gif|webp|avif|bmp|ico|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|aac)$/i.test(activeDocRelPath)}
         <MediaViewer vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
+      {:else if activeDocument && !rawCode && findPluginForExtension(activeDocRelPath.split(".").pop()?.toLowerCase() ?? "")}
+        {@const pluginMatch = findPluginForExtension(activeDocRelPath.split(".").pop()?.toLowerCase() ?? "")!}
+        {#key activeTab?.id ?? activeDocRelPath}
+          <PluginFileHost
+            pluginId={pluginMatch.manifest.id}
+            vaultPath={ctx.vaultPath}
+            relPath={activeDocRelPath}
+            content={activeDocument.content}
+            colorScheme={ctx.colorScheme}
+            onChange={(next) => ctx.updateContent(activeDocRelPath, next)}
+            onSave={() => ctx.saveTab(activeDocRelPath)}
+          />
+        {/key}
       {:else if activeDocument}
       {#key activeTab?.id ?? activeDocRelPath}
         <NoteEditor
@@ -1050,6 +1075,22 @@
   {:else if activeTab?.kind === "view" && activeTab.view}
     <div class="rn-pane-body">
       <SidebarView view={activeTab.view} />
+    </div>
+  {:else if activeTab?.kind === "plugin-view" && activeTab.pluginId && activeTab.pluginViewId}
+    {@const pvTab = activeTab}
+    <div class="rn-pane-body">
+      {#key `${pvTab.id}:${pvTab.pluginId}:${pvTab.pluginViewId}`}
+        <PluginViewHost
+          pluginId={pvTab.pluginId!}
+          viewId={pvTab.pluginViewId!}
+          vaultPath={ctx.vaultPath}
+          colorScheme={ctx.colorScheme}
+          openFile={(relPath) => ctx.openNote(relPath, pane.id)}
+          onTitleChange={(title) => {
+            pvTab.pluginViewTitle = title;
+          }}
+        />
+      {/key}
     </div>
   {:else}
     <div class="rn-pane-body">

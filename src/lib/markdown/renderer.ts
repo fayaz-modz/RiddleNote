@@ -16,6 +16,7 @@ import {
 import { escapeHtml } from "./escapeHtml";
 import { classifyEmbed } from "./embedKind";
 import { extractFrontmatter } from "./frontmatter";
+import { findPluginForCodeBlock } from "$lib/plugins/contributions";
 
 export type CustomComponentHandler = (
   name: string,
@@ -43,6 +44,10 @@ registerCustomComponent("callout-card", (_name, props, rawBody) => {
 });
 
 export function renderCustomComponentBlock(name: string, rawBody: string): string {
+  const pluginManifest = findPluginForCodeBlock(name);
+  if (pluginManifest) {
+    return `<div class="rn-plugin-block" data-rn-plugin-id="${escapeHtml(pluginManifest.id)}" data-rn-plugin-lang="${escapeHtml(name)}" data-rn-raw-body="${escapeHtml(rawBody)}"><div class="rn-custom-element-header"><strong>${escapeHtml(pluginManifest.name)}</strong><span class="rn-custom-element-badge">${escapeHtml(name)}</span></div><pre><code>${escapeHtml(rawBody.trim())}</code></pre></div>`;
+  }
   const handler = componentRegistry.get(name);
   if (handler) {
     const props = parseKeyValueProps(rawBody);

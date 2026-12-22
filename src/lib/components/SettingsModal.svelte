@@ -61,7 +61,11 @@
     type VaultTheme,
   } from "$lib/styles/vaultThemes";
   import SharePanel from "./SharePanel.svelte";
+  import PluginSettingsHost from "./PluginSettingsHost.svelte";
+  import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { loadPluginSettings, savePluginSettings, getPluginSettingsRegistrations, type PluginSettingsRegistration } from "$lib/settings/pluginSettings";
+  import { pluginManager } from "$lib/plugins/manager.svelte";
+  import { importPluginFolder, removePluginFolder } from "$lib/plugins/diskLoader";
   import type { SettingsDeviceId } from "$lib/settings/layeredSettings";
   import type {
     AppConfig,
@@ -93,6 +97,9 @@
     settingsDevice?: SettingsDeviceId;
     mobileSection?: string | null;
     onMobileSectionChange?: (section: string | null) => void;
+    requestedSection?: string | null;
+    requestedPluginId?: string | null;
+    onClearNavRequest?: () => void;
   }
 
   let {
@@ -117,6 +124,9 @@
     settingsDevice = "desktop",
     mobileSection = null,
     onMobileSectionChange,
+    requestedSection = null,
+    requestedPluginId = null,
+    onClearNavRequest,
   }: Props = $props();
 
   let nodeIdCopied = $state(false);
@@ -128,6 +138,7 @@
     | "layout"
     | "security"
     | "sync"
+    | "core-plugins"
     | "community-plugins";
   let activeSection = $state<SectionId>("appearance");
   let searchQuery = $state("");
@@ -147,6 +158,24 @@
   // which previously made the first mobile back tap look like a no-op.
   $effect(() => {
     if (open) {
+      if (requestedPluginId) {
+        const isCore = pluginManager.getManifest(requestedPluginId)?.tier === "core";
+        const targetSec = isCore ? "core-plugins" : "community-plugins";
+        activeSection = targetSec;
+        activePage = `plugin:${requestedPluginId}`;
+        pendingPage = null;
+        if (mobile && onMobileSectionChange) onMobileSectionChange(targetSec);
+        onClearNavRequest?.();
+        return;
+      }
+      if (requestedSection) {
+        activeSection = requestedSection as SectionId;
+        activePage = null;
+        pendingPage = null;
+        if (mobile && onMobileSectionChange) onMobileSectionChange(requestedSection);
+        onClearNavRequest?.();
+        return;
+      }
       activePage = null;
       pendingPage = null;
     }
@@ -156,6 +185,33 @@
     accentPickerValue = settings.accentColor || "#2563eb";
   });
   let presetName = $state("");
+  let pluginImportError = $state<string | null>(null);
+  const corePlugins = $derived(pluginManager.manifests.filter((m) => m.tier === "core"));
+  const communityPlugins = $derived(pluginManager.manifests.filter((m) => m.tier !== "core"));
+
+  async function handleImportPlugin() {
+    pluginImportError = null;
+    try {
+      const selected = await openDialog({ directory: true, multiple: false, title: "Select plugin folder (containing manifest.json)" });
+      if (!selected || typeof selected !== "string") return;
+      const manifest = await importPluginFolder(vaultPath, selected);
+      pluginManager.registerManifest(manifest);
+      await pluginManager.setEnabled(manifest.id, true);
+    } catch (err) {
+      pluginImportError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleRemovePlugin(pluginId: string) {
+    pluginImportError = null;
+    try {
+      await pluginManager.unregisterPlugin(pluginId);
+      await removePluginFolder(vaultPath, pluginId);
+    } catch (err) {
+      pluginImportError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   const layoutPresets = $derived(settings.layoutPresets ?? []);
 
   let deviceName = $state("");
@@ -244,15 +300,16 @@
 
   const sections = $derived<SettingsSectionDef[]>([
     ...BASE_SECTIONS,
-    ...(pluginRegistrations.length > 0
-      ? [
-          {
-            id: "community-plugins" as SectionId,
-            label: "Community plugins",
-            keywords: "plugins community extensions third-party",
-          },
-        ]
-      : []),
+    {
+      id: "core-plugins" as SectionId,
+      label: "Core plugins",
+      keywords: "core main built-in plugins typst",
+    },
+    {
+      id: "community-plugins" as SectionId,
+      label: "Community plugins",
+      keywords: "plugins community extensions third-party import",
+    },
   ]);
 
   const displaySection = $derived<SectionId>(
@@ -684,6 +741,8 @@
     <SquaresFour size={15} />
   {:else if id === "security"}
     <ShieldCheck size={15} />
+  {:else if id === "core-plugins"}
+    <SquaresFour size={15} />
   {:else if id === "community-plugins"}
     <PuzzlePiece size={15} />
   {:else}
@@ -832,8 +891,8 @@
             {@render searchResultsList(true)}
           {:else}
             {#each sections as sec (sec.id)}
-              {#if sec.id === "community-plugins"}
-                <div class="rn-settings-nav-group">Community plugins</div>
+              {#if sec.id === "core-plugins"}
+                <div class="rn-settings-nav-group">Plugins</div>
               {/if}
               <button
                 type="button"
@@ -874,8 +933,8 @@
 
         <div class="rn-settings-nav-group">Options</div>
         {#each sections as sec (sec.id)}
-          {#if sec.id === "community-plugins"}
-            <div class="rn-settings-nav-group">Community plugins</div>
+          {#if sec.id === "core-plugins"}
+            <div class="rn-settings-nav-group">Plugins</div>
           {/if}
           <button
             type="button"
@@ -1704,9 +1763,11 @@
                 </Switch>
               </div>
             </div>
-          {:else if displaySection === "community-plugins"}
+          {:else if displaySection === "core-plugins"}
             {#if activePage?.startsWith("plugin:")}
-              {@const reg = pluginRegistrations.find((r) => r.id === activePage!.slice("plugin:".length))}
+              {@const pid = activePage!.slice("plugin:".length)}
+              {@const reg = pluginRegistrations.find((r) => r.id === pid)}
+              {@const manifest = pluginManager.getManifest(pid)}
               <div class="rn-settings-group">
                 <div class="rn-setting-row rn-setting-col">
                   {#if reg?.component}
@@ -1721,6 +1782,66 @@
                           savePluginSettings(vaultPath, reg.id, settingsDevice, partial),
                       }}
                     />
+                  {:else if manifest?.hasSettings}
+                    <PluginSettingsHost pluginId={manifest.id} />
+                  {:else}
+                    <p class="rn-setting-desc">No extra settings available.</p>
+                  {/if}
+                </div>
+              </div>
+            {:else}
+              <div class="rn-settings-group">
+                {#each corePlugins as manifest (manifest.id)}
+                  <div class="rn-setting-row">
+                    <div class="rn-setting-info">
+                      <div class="rn-setting-label">
+                        {manifest.name}
+                        <span class="rn-setting-desc" style="margin-left: 0.4rem;">v{manifest.version}</span>
+                      </div>
+                      {#if manifest.description}
+                        <div class="rn-setting-desc">{manifest.description}</div>
+                      {/if}
+                    </div>
+                    <div class="rn-row" style="gap: 0.4rem; align-items: center;">
+                      {#if manifest.hasSettings && pluginManager.isEnabled(manifest.id)}
+                        <Button size="sm" variant="outline" onclick={() => { activePage = `plugin:${manifest.id}`; }}>
+                          Settings
+                        </Button>
+                      {/if}
+                      <Switch
+                        checked={pluginManager.isEnabled(manifest.id)}
+                        onCheckedChange={(checked) => {
+                          void pluginManager.setEnabled(manifest.id, checked);
+                        }}
+                      >
+                        <SwitchThumb />
+                      </Switch>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {:else if displaySection === "community-plugins"}
+            {#if activePage?.startsWith("plugin:")}
+              {@const pid = activePage!.slice("plugin:".length)}
+              {@const reg = pluginRegistrations.find((r) => r.id === pid)}
+              {@const manifest = pluginManager.getManifest(pid)}
+              <div class="rn-settings-group">
+                <div class="rn-setting-row rn-setting-col">
+                  {#if reg?.component}
+                    {@const PluginSettingsComponent = reg.component}
+                    <PluginSettingsComponent
+                      vaultPath={vaultPath}
+                      device={settingsDevice}
+                      pluginId={reg.id}
+                      storage={{
+                        load: () => loadPluginSettings(vaultPath, reg.id, settingsDevice),
+                        save: (partial: Record<string, unknown>) =>
+                          savePluginSettings(vaultPath, reg.id, settingsDevice, partial),
+                      }}
+                    />
+                  {:else if manifest?.hasSettings}
+                    <PluginSettingsHost pluginId={manifest.id} />
                   {:else if reg}
                     <p class="rn-setting-desc">{reg.name} has no settings UI.</p>
                   {:else}
@@ -1730,10 +1851,74 @@
               </div>
             {:else}
               <div class="rn-settings-group">
-                {#each pluginRegistrations as reg (reg.id)}
-                  {@render settingsNavRow(reg.name, reg.description ?? "Plugin settings", "", `plugin:${reg.id}`)}
-                {/each}
+                <div class="rn-setting-row">
+                  <div class="rn-setting-info">
+                    <div class="rn-setting-label">Install from folder</div>
+                    <div class="rn-setting-desc">Import a plugin folder containing manifest.json into .riddlenote/plugins/.</div>
+                    {#if pluginImportError}
+                      <div class="rn-setting-desc" style="color: var(--ui-destructive, #dc2626);">{pluginImportError}</div>
+                    {/if}
+                  </div>
+                  <Button size="sm" variant="outline" onclick={() => void handleImportPlugin()}>
+                    <UploadSimple size={14} />
+                    <span>Import plugin</span>
+                  </Button>
+                </div>
               </div>
+              {#if communityPlugins.length > 0}
+                <div class="rn-settings-group">
+                  <div class="rn-settings-group-label" style="padding: 0.4rem 0.75rem 0; font-size: 0.75rem; opacity: 0.7;">Community plugins</div>
+                  {#each communityPlugins as manifest (manifest.id)}
+                    <div class="rn-setting-row">
+                      <div class="rn-setting-info">
+                        <div class="rn-setting-label">
+                          {manifest.name}
+                          <span class="rn-setting-desc" style="margin-left: 0.4rem;">v{manifest.version}</span>
+                        </div>
+                        {#if manifest.description}
+                          <div class="rn-setting-desc">{manifest.description}</div>
+                        {/if}
+                      </div>
+                      <div class="rn-row" style="gap: 0.4rem; align-items: center;">
+                        {#if manifest.hasSettings && pluginManager.isEnabled(manifest.id)}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onclick={() => {
+                              activePage = `plugin:${manifest.id}`;
+                            }}
+                          >
+                            Settings
+                          </Button>
+                        {/if}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Remove ${manifest.name}`}
+                          onclick={() => void handleRemovePlugin(manifest.id)}
+                        >
+                          <Trash size={14} />
+                        </Button>
+                        <Switch
+                          checked={pluginManager.isEnabled(manifest.id)}
+                          onCheckedChange={(checked) => {
+                            void pluginManager.setEnabled(manifest.id, checked);
+                          }}
+                        >
+                          <SwitchThumb />
+                        </Switch>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if pluginRegistrations.length > 0}
+                <div class="rn-settings-group">
+                  {#each pluginRegistrations as reg (reg.id)}
+                    {@render settingsNavRow(reg.name, reg.description ?? "Plugin settings", "", `plugin:${reg.id}`)}
+                  {/each}
+                </div>
+              {/if}
             {/if}
           {:else}
             <div class="rn-settings-group">

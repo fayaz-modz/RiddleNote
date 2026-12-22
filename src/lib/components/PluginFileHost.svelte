@@ -1,0 +1,124 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import { pluginManager } from "$lib/plugins/manager.svelte";
+  import type { PluginContext, PluginModule } from "$lib/plugins/types";
+
+  interface Props {
+    pluginId: string;
+    vaultPath: string;
+    relPath: string;
+    content: string;
+    colorScheme: "light" | "dark";
+    onChange: (next: string) => void;
+    onSave: () => void;
+  }
+
+  let { pluginId, vaultPath, relPath, content, colorScheme, onChange, onSave }: Props = $props();
+
+  let loadedModule = $state<PluginModule | null>(null);
+  let loadedCtx = $state<PluginContext | null>(null);
+  let errorMsg = $state<string | null>(null);
+  let loading = $state(true);
+  let webHostEl = $state<HTMLDivElement | null>(null);
+  let releaseLease: (() => void) | null = null;
+  let customEl: HTMLElement | null = null;
+
+  function unmountCustomEl() {
+    if (customEl) {
+      customEl.remove();
+      customEl = null;
+    }
+  }
+
+  onMount(() => {
+    let cancelled = false;
+    void (async () => {
+      const lease = await pluginManager.acquire(pluginId);
+      if (cancelled) {
+        lease?.release();
+        return;
+      }
+      if (!lease) {
+        errorMsg = `Plugin "${pluginId}" is disabled or failed to load.`;
+        loading = false;
+        return;
+      }
+      releaseLease = () => pluginManager.release(pluginId, true);
+      loadedModule = lease.module;
+      loadedCtx = lease.ctx;
+      loading = false;
+    })();
+
+    return () => {
+      cancelled = true;
+      unmountCustomEl();
+      releaseLease?.();
+      releaseLease = null;
+    };
+  });
+
+  $effect(() => {
+    const mod = loadedModule;
+    const ctx = loadedCtx;
+    const host = webHostEl;
+    if (!mod?.editorWebComponent || !ctx || !host) return;
+    unmountCustomEl();
+    const el = document.createElement(mod.editorWebComponent) as HTMLElement & {
+      rnContext?: unknown;
+    };
+    el.rnContext = {
+      vaultPath,
+      relPath,
+      content,
+      theme: colorScheme,
+      plugin: ctx,
+      onChange,
+      onSave,
+    };
+    const onSaveEv = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ content?: string }>).detail;
+      if (typeof detail?.content === "string") onChange(detail.content);
+      onSave();
+    };
+    const onChangeEv = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ content?: string }>).detail;
+      if (typeof detail?.content === "string") onChange(detail.content);
+    };
+    el.addEventListener("rn-save", onSaveEv);
+    el.addEventListener("rn-change", onChangeEv);
+    host.appendChild(el);
+    customEl = el;
+    return () => {
+      el.removeEventListener("rn-save", onSaveEv);
+      el.removeEventListener("rn-change", onChangeEv);
+      unmountCustomEl();
+    };
+  });
+
+  onDestroy(() => {
+    unmountCustomEl();
+    releaseLease?.();
+    releaseLease = null;
+  });
+</script>
+
+{#if loading}
+  <div class="rn-pane-empty">Loading plugin…</div>
+{:else if errorMsg}
+  <div class="rn-pane-empty">{errorMsg}</div>
+{:else if loadedModule?.editorComponent && loadedCtx}
+  {@const EditorComp = loadedModule.editorComponent}
+  <EditorComp
+    {vaultPath}
+    {relPath}
+    {content}
+    {colorScheme}
+    plugin={loadedCtx}
+    {onChange}
+    {onSave}
+  />
+{:else if loadedModule?.editorWebComponent}
+  <div bind:this={webHostEl} class="rn-plugin-web-host"></div>
+{:else}
+  <div class="rn-pane-empty">Plugin "{pluginId}" has no file editor registered.</div>
+{/if}

@@ -1,0 +1,27 @@
+# RiddleNote Plugin API (llms.txt)
+
+> Lazy-loaded, framework-agnostic plugin system for RiddleNote vaults. Plugins live in `.riddlenote/plugins/<id>/` with `manifest.json` + ESM `main.js`. Zero startup JS execution; zero Rust changes needed.
+
+## Core docs
+- README.md: 5-minute quickstart and folder layout.
+- API.md: Complete v1 API reference (`PluginManifest`, `PluginModule`, `PluginContext`).
+- AGENTS.md: Rules and verification checklist for coding agents.
+- manifest.schema.json: JSON Schema for `manifest.json`.
+
+## Key hooks
+- Custom virtual pages (no file on disk): `views` + `mountView(container, ctx)` or `viewWebComponent`.
+- Custom file editors: `fileHandlers` + `editorComponent` or `editorWebComponent`.
+- Raycast-style quick search (`Ctrl+P`): `searchProviders` (`prefix`, `exclusive`, `minChars`) + `search(query, providerId, ctx, signal)` + `onSearchSelect`.
+- Context menus: `explorerMenus` (left sidebar), `sidebarMenus` (right sidebar), `editorMenus` (`when: "selection" | "no-selection" | "always"`).
+- Settings inside Community plugins: `hasSettings: true` + `mountSettings(container, ctx)`.
+- Navigation: `ctx.nav.{openNote, openPluginView, openSettings, openPluginSettings}`.
+- Notifications: `ctx.notify.{info, success, warning, error, dismiss}`.
+- Databases: `ctx.db.shared(relPath)` (synced `.rdb`) vs `ctx.db.local(name)` (unsynced `.local.db`).
+- Sync / CRDT: `ctx.sync`, `ctx.crdt`, `onConflict(localBytes, remoteBytes, ctx)`.
+- Lazy events: `events` + `onEvent(event, payload, ctx)`.
+- Lazy cron/interval jobs: `schedules` + `onSchedule(jobId, ctx)`.
+
+## Key constraints
+- Never execute code at startup unless `activatesOn` includes `"startup"`.
+- Always return cleanup functions from `mountView` / `mountSettings`.
+- Use RiddleNote CSS variables (`--ui-background`, `--ui-foreground`, `--ui-border`, `--rn-accent`).
