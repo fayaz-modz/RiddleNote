@@ -119,12 +119,12 @@
     /* Active / selection neutrals */
     --rn-active-bg: var(--ui-muted);
     --rn-active-border: var(--ui-input);
-    --rn-selection-bg: color-mix(in srgb, var(--rn-blue) 22%, transparent);
+    --rn-selection-bg: color-mix(in srgb, var(--rn-accent) 22%, transparent);
     --rn-caret-color: var(--rn-accent);
 
     /* Element-specific tokens */
-    --rn-link-color: var(--rn-blue);
-    --rn-link-hover: light-dark(#1d4ed8, #93c5fd);
+    --rn-link-color: var(--rn-accent);
+    --rn-link-hover: color-mix(in srgb, var(--rn-accent) 82%, var(--ui-foreground));
     --rn-link-external-color: var(--rn-link-color);
     --rn-highlight-bg: color-mix(in srgb, var(--rn-yellow) 34%, transparent);
     --rn-checkbox-checked: var(--rn-green);
@@ -155,7 +155,7 @@
     --rn-callout-quote: var(--rn-gray);
 
     /* Graph tokens */
-    --rn-graph-center: var(--rn-blue);
+    --rn-graph-center: var(--rn-accent);
     --rn-graph-note: var(--ui-muted-foreground);
     --rn-graph-tag: var(--rn-green);
     --rn-graph-attachment: var(--rn-orange);
@@ -4910,8 +4910,8 @@
     position: absolute;
     z-index: 20;
     pointer-events: none;
-    background: color-mix(in srgb, var(--rn-blue) 12%, transparent);
-    border: 1px solid var(--rn-blue);
+    background: color-mix(in srgb, var(--rn-accent) 12%, transparent);
+    border: 1px solid var(--rn-accent);
     border-radius: 6px;
     transition:
       inset 180ms ease,
@@ -5140,7 +5140,7 @@
   }
 
   .rn-tab-card[data-rn-drop-before="true"] {
-    box-shadow: 0 -2px 0 0 var(--rn-blue);
+    box-shadow: 0 -2px 0 0 var(--rn-accent);
   }
 
   .rn-tab-card[data-rn-dragging="true"] {
@@ -5207,8 +5207,8 @@
     position: fixed;
     z-index: 1350;
     border-radius: 6px;
-    background: color-mix(in srgb, var(--rn-blue) 12%, transparent);
-    box-shadow: inset 0 0 0 2px var(--rn-blue);
+    background: color-mix(in srgb, var(--rn-accent) 12%, transparent);
+    box-shadow: inset 0 0 0 2px var(--rn-accent);
     pointer-events: none;
     transition:
       left 180ms ease,

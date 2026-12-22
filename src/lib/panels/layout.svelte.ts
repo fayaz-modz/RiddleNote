@@ -163,18 +163,40 @@ function findParentSplit(
   return null;
 }
 
+function containsNonSidebarPane(node: LayoutNode): boolean {
+  if (node.type === "pane") return !node.sidebar;
+  return node.children.some(containsNonSidebarPane);
+}
+
 function removeNode(node: LayoutNode, targetId: string): LayoutNode | null {
   if (node.id === targetId) return null;
   if (node.type === "pane") return node;
   const children: LayoutNode[] = [];
   const sizes: number[] = [];
+  let freedSize = 0;
   node.children.forEach((child, index) => {
+    const childSize = node.sizes[index] ?? 100 / node.children.length;
     const next = removeNode(child, targetId);
     if (next) {
       children.push(next);
-      sizes.push(node.sizes[index] ?? 100 / node.children.length);
+      sizes.push(childSize);
+    } else {
+      freedSize += childSize;
     }
   });
+  if (freedSize > 0 && children.length > 0) {
+    // Preserve sidebar width: return freed split space to remaining non-sidebar siblings.
+    const mainIndices = children
+      .map((child, idx) => (containsNonSidebarPane(child) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    if (mainIndices.length > 0) {
+      const mainTotal = mainIndices.reduce((acc, idx) => acc + sizes[idx], 0) || mainIndices.length;
+      for (const idx of mainIndices) {
+        const share = mainTotal > 0 ? sizes[idx] / mainTotal : 1 / mainIndices.length;
+        sizes[idx] += freedSize * share;
+      }
+    }
+  }
   node.children = children;
   node.sizes = sizes;
   return node;
