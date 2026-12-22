@@ -50,11 +50,6 @@
   } from "@ui-sdk/svelte/popover";
   import { Input } from "@ui-sdk/svelte/input";
   import {
-    Resizable,
-    ResizableHandle,
-    ResizablePanel,
-  } from "@ui-sdk/svelte/resizable";
-  import {
     SegmentedControl,
     SegmentedControlIndicator,
     SegmentedControlItem,
@@ -237,6 +232,45 @@
   let activeNotePath = $state<string | null>(null);
   let viewMode = $state<EditorViewMode>("edit");
   let sidebarOpen = $state(true);
+  let leftSidebarWidth = $state(
+    (() => {
+      try {
+        const saved = Number(localStorage.getItem("rn:left-sidebar-w"));
+        return Number.isFinite(saved) && saved >= 180 && saved <= 520 ? saved : 260;
+      } catch {
+        return 260;
+      }
+    })()
+  );
+  let leftResizing = $state(false);
+
+  function startLeftResize(event: PointerEvent) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startW = leftSidebarWidth;
+    leftResizing = true;
+    const target = event.currentTarget as HTMLElement;
+    target.setPointerCapture(event.pointerId);
+
+    const onMove = (e: PointerEvent) => {
+      const next = Math.min(520, Math.max(180, startW + (e.clientX - startX)));
+      leftSidebarWidth = next;
+    };
+    const onUp = () => {
+      leftResizing = false;
+      try {
+        localStorage.setItem("rn:left-sidebar-w", String(Math.round(leftSidebarWidth)));
+      } catch {
+        // ignore storage errors
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
   let colorScheme = $state<"light" | "dark">("dark");
 
   let newItemMode = $state<"note" | "typst" | "folder" | null>(null);
@@ -794,8 +828,28 @@
       .map((entry) => entry.relPath)
   );
 
+  function findTopRightMainPaneId(node: LayoutNode, sidebarId: string | null): string | null {
+    if (node.type === "pane") {
+      return node.sidebar || node.id === sidebarId ? null : node.id;
+    }
+    const order = node.orientation === "horizontal"
+      ? [...node.children].reverse()
+      : node.children;
+    for (const child of order) {
+      const found = findTopRightMainPaneId(child, sidebarId);
+      if (found) return found;
+    }
+    return null;
+  }
+
   const shellPaneId = $derived(
     collectPanes(isMobile ? mobileRoot : layout.root)[0]?.id ?? null
+  );
+  const trailPaneId = $derived(
+    findTopRightMainPaneId(
+      isMobile ? mobileRoot : layout.root,
+      sidebarPane?.id ?? null
+    ) ?? shellPaneId
   );
   const rightSidebarOpen = $derived(
     isMobile ? rightDrawerOpen : sidebarPane !== null
@@ -1792,7 +1846,17 @@
     activeNotePath = anyNote?.relPath ?? null;
   }
 
+  function mainTargetPaneId(paneId: string): string {
+    const pane = layout.pane(paneId);
+    if (!pane || (!pane.sidebar && pane.id !== sidebarPane?.id)) {
+      return paneId;
+    }
+    const main = layout.panes().find((p) => !p.sidebar && p.id !== sidebarPane?.id);
+    return main?.id ?? paneId;
+  }
+
   async function openFile(relPath: string, paneId = layout.focusedPaneId) {
+    paneId = mainTargetPaneId(paneId);
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
     const textExts = ["md", "typ", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
     const isPdf = ext === "pdf";
@@ -2207,6 +2271,7 @@
   }
 
   async function createNote(paneId: string) {
+    paneId = mainTargetPaneId(paneId);
     layout.setFocused(paneId);
     const rel = nextAvailableNotebookPath();
     try {
@@ -2275,6 +2340,8 @@
       void persistTab(relPath);
     },
     createNote,
+    createDatabase,
+    openCommandPalette: () => (paletteOpen = true),
     closeTab,
     showTabMenu,
     renameFile: requestRenameFile,
@@ -3338,20 +3405,18 @@
 />
 
 {#snippet shellHeaderLead(paneId: string)}
-  {#if paneId === shellPaneId}
-    {#if isMobile}
-      <button
-        type="button"
-        class="rn-icon-btn"
-        data-rn-active={leftDrawerOpen}
-        aria-label="Toggle files panel"
-        aria-pressed={leftDrawerOpen}
-        title="Toggle files panel"
-        onclick={() => (leftDrawerOpen = !leftDrawerOpen)}
-      >
-        <SidebarSimple size="1em" />
-      </button>
-    {/if}
+  {#if paneId === shellPaneId && isMobile}
+    <button
+      type="button"
+      class="rn-icon-btn"
+      data-rn-active={leftDrawerOpen}
+      aria-label="Toggle files panel"
+      aria-pressed={leftDrawerOpen}
+      title="Toggle files panel"
+      onclick={() => (leftDrawerOpen = !leftDrawerOpen)}
+    >
+      <SidebarSimple size="1em" />
+    </button>
     <button
       type="button"
       class="rn-icon-btn"
@@ -3365,7 +3430,7 @@
 {/snippet}
 
 {#snippet shellHeaderTrail(paneId: string)}
-  {#if paneId === shellPaneId}
+  {#if paneId === trailPaneId}
     <button
       bind:this={notifBellEl}
       type="button"
@@ -3448,116 +3513,114 @@
   </div>
 {/snippet}
 
+{#snippet ribbonIcons()}
+  <div class="rn-ribbon-group">
+    <button
+      type="button"
+      class="rn-icon-btn"
+      title="Open today's daily note"
+      aria-label="Open today's daily note"
+      onclick={() => void openDailyNote()}
+    >
+      <CalendarBlank size="1em" />
+    </button>
+    <button
+      type="button"
+      class="rn-icon-btn"
+      title="Search (Ctrl P)"
+      aria-label="Search"
+      onclick={() => (paletteOpen = true)}
+    >
+      <MagnifyingGlass size="1em" />
+    </button>
+    <button
+      type="button"
+      class="rn-icon-btn"
+      title="Global graph"
+      aria-label="Global graph"
+      onclick={() => openView("global-graph")}
+    >
+      <CirclesThreePlus size="1em" />
+    </button>
+  </div>
+  <div class="rn-ribbon-group" style="margin-top: auto;">
+    <button
+      type="button"
+      class="rn-icon-btn"
+      title="Settings"
+      aria-label="Settings"
+      onclick={() => {
+        settingsSection = null;
+        settingsOpen = true;
+      }}
+    >
+      <Gear size="1em" />
+    </button>
+  </div>
+{/snippet}
+
 <div
   id="rn-workspace"
   data-rn-chrome-hidden={mobileChromeHidden}
   data-rn-mobile={isMobile ? "true" : "false"}
 >
-
-  <aside id="rn-ribbon" data-rn-region="ribbon" aria-label="Tools">
-    <div class="rn-ribbon-group">
-      <button
-        type="button"
-        class="rn-icon-btn"
-        data-rn-active={sidebarOpen}
-        aria-label="Toggle left sidebar"
-        aria-pressed={sidebarOpen}
-        title="Toggle left sidebar"
-        onclick={() => (sidebarOpen = !sidebarOpen)}
-      >
-        <SidebarSimple size="1em" />
-      </button>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        data-rn-active={sidebarOpen && leftExplorerMode === "files"}
-        title="File Explorer"
-        aria-label="File Explorer"
-        onclick={() => {
-          if (sidebarOpen && leftExplorerMode === "files") {
-            sidebarOpen = false;
-          } else {
-            leftExplorerMode = "files";
-            sidebarOpen = true;
-          }
-        }}
-      >
-        <Folder size="1em" />
-      </button>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        title="Open today's daily note"
-        aria-label="Open today's daily note"
-        onclick={() => void openDailyNote()}
-      >
-        <CalendarBlank size="1em" />
-      </button>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        title="Search (Ctrl P)"
-        aria-label="Search"
-        onclick={() => (paletteOpen = true)}
-      >
-        <MagnifyingGlass size="1em" />
-      </button>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        title="Global graph"
-        aria-label="Global graph"
-        onclick={() => openView("global-graph")}
-      >
-        <CirclesThreePlus size="1em" />
-      </button>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        data-rn-active={leftExplorerMode === "collab"}
-        title="Collab (Shared folders)"
-        aria-label="Collab"
-        onclick={() => {
-          leftExplorerMode = leftExplorerMode === "collab" ? "files" : "collab";
-          sidebarOpen = true;
-        }}
-      >
-        <UsersThree size="1em" />
-      </button>
-      <button
-        type="button"
-        class="rn-icon-btn"
-        data-rn-active={leftExplorerMode === "tags"}
-        title="Tags"
-        aria-label="Tags"
-        onclick={() => {
-          leftExplorerMode = leftExplorerMode === "tags" ? "files" : "tags";
-          sidebarOpen = true;
-        }}
-      >
-        <Tag size="1em" />
-      </button>
-    </div>
-    <div class="rn-ribbon-group" style="margin-top: auto;">
-      <button
-        type="button"
-        class="rn-icon-btn"
-        title="Settings"
-        aria-label="Settings"
-        onclick={() => {
-          settingsSection = null;
-          settingsOpen = true;
-        }}
-      >
-        <Gear size="1em" />
-      </button>
-    </div>
-  </aside>
-
-  <Resizable class="rn-resizable-root">
-    {#if sidebarOpen && !isMobile}
-      <ResizablePanel defaultSize={22} minSize={15} maxSize={45} id="rn-sidebar-left">
-        <div class="rn-sidebar-header">
+  {#if !isMobile}
+    <div
+      class="rn-shell-left"
+      data-open={sidebarOpen}
+      data-dragging={leftResizing}
+      style={`--rn-left-w: ${leftSidebarWidth}px;`}
+    >
+      <div class="rn-sidebar-topbar">
+        <button
+          type="button"
+          class="rn-icon-btn"
+          aria-label="Toggle left sidebar"
+          aria-pressed={sidebarOpen}
+          title="Toggle left sidebar"
+          onclick={() => (sidebarOpen = !sidebarOpen)}
+        >
+          <SidebarSimple size="1em" />
+        </button>
+        <div class="rn-sidebar-topbar-modes">
+          <button
+            type="button"
+            class="rn-icon-btn"
+            data-rn-active={leftExplorerMode === "files"}
+            title="Files"
+            aria-label="Files"
+            onclick={() => (leftExplorerMode = "files")}
+          >
+            <Folder size="1em" />
+          </button>
+          <button
+            type="button"
+            class="rn-icon-btn"
+            data-rn-active={leftExplorerMode === "collab"}
+            title="Collab"
+            aria-label="Collab"
+            onclick={() => (leftExplorerMode = "collab")}
+          >
+            <UsersThree size="1em" />
+          </button>
+          <button
+            type="button"
+            class="rn-icon-btn"
+            data-rn-active={leftExplorerMode === "tags"}
+            title="Tags"
+            aria-label="Tags"
+            onclick={() => (leftExplorerMode = "tags")}
+          >
+            <Tag size="1em" />
+          </button>
+        </div>
+      </div>
+      <div class="rn-sidebar-split">
+        <aside id="rn-ribbon" data-rn-region="ribbon" aria-label="Tools">
+          {@render ribbonIcons()}
+        </aside>
+        <div class="rn-sidebar-content">
+          <div class="rn-sidebar-header">
           <div class="rn-row">
             {#if leftExplorerMode === "files"}
               <button
@@ -3611,15 +3674,6 @@
               <span class="rn-sidebar-title">Tags</span>
             {/if}
           </div>
-          <button
-            type="button"
-            class="rn-icon-btn"
-            title="Collapse sidebar"
-            aria-label="Collapse sidebar"
-            onclick={() => (sidebarOpen = false)}
-          >
-            <SidebarSimple size="1em" />
-          </button>
         </div>
 
         {#if selectedPaths.length > 1}
@@ -3837,21 +3891,33 @@
           {/if}
         </div>
         {@render sidebarFooter()}
-      </ResizablePanel>
-
-      <ResizableHandle aria-label="Resize vault sidebar" />
-    {/if}
-
-    <ResizablePanel defaultSize={sidebarOpen && !isMobile ? 78 : 100} minSize={40} id="rn-main-pane">
-      <div class="rn-dock">
-        <DockNode
-          node={mobileRoot}
-          headerLead={shellHeaderLead}
-          headerTrail={shellHeaderTrail}
-        />
+        </div>
       </div>
-    </ResizablePanel>
-  </Resizable>
+    </div>
+    {#if sidebarOpen}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="rn-shell-resizer"
+        role="separator"
+        tabindex="-1"
+        aria-orientation="vertical"
+        aria-label="Resize vault sidebar"
+        data-dragging={leftResizing}
+        onpointerdown={startLeftResize}
+      ></div>
+    {/if}
+  {/if}
+
+  <main class="rn-shell-main" id="rn-main-pane">
+    <div class="rn-dock">
+      <DockNode
+        node={mobileRoot}
+        headerLead={shellHeaderLead}
+        headerTrail={shellHeaderTrail}
+      />
+    </div>
+  </main>
 </div>
 
 {#if isMobile && quickMenuPull > 0}

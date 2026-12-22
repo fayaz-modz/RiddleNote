@@ -37,6 +37,7 @@
     Image,
     LinkSimple,
     LockKey,
+    MagnifyingGlass,
     Note,
     NotePencil,
     PencilSimple,
@@ -134,8 +135,23 @@
     );
   }
 
+  let closingTabIds = $state<Set<string>>(new Set());
+
   function closeTab(tab: DockTab) {
-    ctx.closeTab(tab);
+    if (closingTabIds.has(tab.id)) return;
+    if (compactTabs || isMobile) {
+      ctx.closeTab(tab);
+      return;
+    }
+    const next = new Set(closingTabIds);
+    next.add(tab.id);
+    closingTabIds = next;
+    setTimeout(() => {
+      const cleaned = new Set(closingTabIds);
+      cleaned.delete(tab.id);
+      closingTabIds = cleaned;
+      ctx.closeTab(tab);
+    }, 160);
   }
 
   function zoneFor(event: DragEvent): DropZone {
@@ -694,6 +710,16 @@
       }}
     >
       <TabsList aria-label="Open notes and panels" class="rn-pane-tabbar">
+        {#if pane.tabs.length === 0 && !compactTabs}
+          <div
+            class="rn-tab"
+            data-rn-active="true"
+            data-rn-icon-only="false"
+            aria-current="page"
+          >
+            <span class="rn-tab-label">New tab</span>
+          </div>
+        {/if}
         {#each pane.tabs as tab, index (tab.id)}
           {#if drop?.tabIndex === index}
             <div
@@ -713,6 +739,7 @@
                 data-rn-kind={tab.kind}
                 data-rn-icon-only={compactTabs}
                 data-rn-active={pane.activeTabId === tab.id}
+                data-rn-closing={closingTabIds.has(tab.id)}
                 title={tabLabel(tab)}
                 ondragstart={(event) => handleTabDragStart(event, tab)}
                 ondragend={clearTabDrag}
@@ -760,38 +787,68 @@
             aria-hidden="true"
           ></div>
         {/if}
+        <div class="rn-pane-add-wrap">
+          <Menu bind:open={addMenuOpen}>
+            <MenuTrigger
+              class="rn-icon-btn rn-pane-add"
+              title="Add note or panel"
+              aria-label="Add note or panel"
+            >
+              <Plus size="1em" />
+            </MenuTrigger>
+            <MenuContent class="rn-add-menu">
+              <MenuItem class="rn-ctx-item" onSelect={() => ctx.createNote(pane.id)}>
+                <NotePencil size={14} />
+                <span>New note</span>
+              </MenuItem>
+              {#if missingViews.length > 0}
+                <MenuSeparator class="rn-ctx-sep" />
+              {/if}
+              {#each missingViews as view (view)}
+                <MenuItem
+                  class="rn-ctx-item"
+                  onSelect={() => ctx.layout.addTab(pane.id, makeViewTab(view))}
+                >
+                  <span>{VIEW_LABELS[view]}</span>
+                </MenuItem>
+              {/each}
+            </MenuContent>
+          </Menu>
+        </div>
       </TabsList>
     </Tabs>
     {/if}
 
-    <div class="rn-pane-add-wrap">
-      <Menu bind:open={addMenuOpen}>
-        <MenuTrigger
-          class="rn-icon-btn rn-pane-add"
-          title="Add note or panel"
-          aria-label="Add note or panel"
-        >
-          <Plus size="1em" />
-        </MenuTrigger>
-        <MenuContent class="rn-add-menu">
-          <MenuItem class="rn-ctx-item" onSelect={() => ctx.createNote(pane.id)}>
-            <NotePencil size={14} />
-            <span>New note</span>
-          </MenuItem>
-          {#if missingViews.length > 0}
-            <MenuSeparator class="rn-ctx-sep" />
-          {/if}
-          {#each missingViews as view (view)}
-            <MenuItem
-              class="rn-ctx-item"
-              onSelect={() => ctx.layout.addTab(pane.id, makeViewTab(view))}
-            >
-              <span>{VIEW_LABELS[view]}</span>
+    {#if isMobile && !pane.sidebar}
+      <div class="rn-pane-add-wrap">
+        <Menu bind:open={addMenuOpen}>
+          <MenuTrigger
+            class="rn-icon-btn rn-pane-add"
+            title="Add note or panel"
+            aria-label="Add note or panel"
+          >
+            <Plus size="1em" />
+          </MenuTrigger>
+          <MenuContent class="rn-add-menu">
+            <MenuItem class="rn-ctx-item" onSelect={() => ctx.createNote(pane.id)}>
+              <NotePencil size={14} />
+              <span>New note</span>
             </MenuItem>
-          {/each}
-        </MenuContent>
-      </Menu>
-    </div>
+            {#if missingViews.length > 0}
+              <MenuSeparator class="rn-ctx-sep" />
+            {/if}
+            {#each missingViews as view (view)}
+              <MenuItem
+                class="rn-ctx-item"
+                onSelect={() => ctx.layout.addTab(pane.id, makeViewTab(view))}
+              >
+                <span>{VIEW_LABELS[view]}</span>
+              </MenuItem>
+            {/each}
+          </MenuContent>
+        </Menu>
+      </div>
+    {/if}
     {#if headerTrail}
       <div class="rn-pane-header-controls">
         {@render headerTrail(pane.id)}
@@ -996,12 +1053,47 @@
     </div>
   {:else}
     <div class="rn-pane-body">
-      <div class="rn-pane-empty">
-        <p>Drop a note or panel here.</p>
-        <button type="button" class="rn-sel-btn" onclick={() => ctx.createNote(pane.id)}>
-          <NotePencil size={14} />
-          <span>New note</span>
-        </button>
+      <div class="rn-newtab-page">
+        <div class="rn-newtab-actions">
+          <button
+            type="button"
+            class="rn-newtab-btn"
+            onclick={() => ctx.createNote(pane.id)}
+          >
+            <NotePencil size={16} />
+            <span>New note</span>
+            <kbd class="rn-newtab-kbd">Ctrl + N</kbd>
+          </button>
+          {#if ctx.createDatabase}
+            <button
+              type="button"
+              class="rn-newtab-btn"
+              onclick={() => ctx.createDatabase?.("")}
+            >
+              <Database size={16} />
+              <span>New database</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="rn-newtab-btn"
+            onclick={() => ctx.layout.addTab(pane.id, makeViewTab("global-graph"))}
+          >
+            <CirclesThreePlus size={16} />
+            <span>Open global graph</span>
+          </button>
+          {#if ctx.openCommandPalette}
+            <button
+              type="button"
+              class="rn-newtab-btn"
+              onclick={() => ctx.openCommandPalette?.()}
+            >
+              <MagnifyingGlass size={16} />
+              <span>Go to file</span>
+              <kbd class="rn-newtab-kbd">Ctrl + P</kbd>
+            </button>
+          {/if}
+        </div>
       </div>
     </div>
   {/if}

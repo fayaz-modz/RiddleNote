@@ -38,6 +38,8 @@ export interface DockContext {
   registerEditorFlush: (relPath: string, flush: () => void) => () => void;
   saveTab: (relPath: string) => void;
   createNote: (paneId: string) => void;
+  createDatabase?: (parentDir?: string) => void;
+  openCommandPalette?: () => void;
   closeTab: (tab: DockTab) => void;
   showTabMenu: (event: MouseEvent, paneId: string, tabId: string) => void;
   renameFile: (relPath: string) => void;
