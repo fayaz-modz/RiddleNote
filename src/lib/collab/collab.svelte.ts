@@ -58,6 +58,7 @@ function loadPeerAliases(): Record<string, string> {
 
 export const collabStore = $state<{
   localNodeId: string;
+  localDeviceName: string;
   shares: ShareEntry[];
   pendingRequests: PairingRequest[];
   outgoingJoins: OutgoingJoin[];
@@ -74,6 +75,7 @@ export const collabStore = $state<{
   dialogRequest: ShareDialogRequest | null;
 }>({
   localNodeId: "",
+  localDeviceName: "",
   shares: [],
   pendingRequests: [],
   outgoingJoins: [],
@@ -212,6 +214,7 @@ export async function refreshCollabState(
   avatarId?: string
 ): Promise<boolean> {
   if (!vaultPath) return false;
+  if (deviceName?.trim()) collabStore.localDeviceName = deviceName.trim();
   try {
     const res = await collabGetState(vaultPath, deviceName, avatarId);
     applyState(res);

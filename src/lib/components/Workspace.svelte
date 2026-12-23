@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
+  import { pushState } from "$app/navigation";
   import { MediaQuery } from "svelte/reactivity";
   import { exit, onBackButtonPress } from "@tauri-apps/api/app";
   import {
@@ -139,6 +140,7 @@
     totalKnownPeers,
     upsertPresence,
   } from "$lib/collab/collab.svelte";
+  import { collabAckDiskSaved } from "$lib/api/collab";
   import { TabSaveState } from "$lib/workspace/tabSaveState";
   import ShareModal from "./ShareModal.svelte";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
@@ -714,7 +716,7 @@
     while (pushedDepth < target) {
       pushedDepth += 1;
       try {
-        history.pushState({ rnStack: pushedDepth }, "");
+        pushState("", { rnStack: pushedDepth });
       } catch {
         pushedDepth -= 1;
         break;
@@ -1830,13 +1832,8 @@
     }
     tabReloadRunning = true;
     try {
-      const candidates = tabs.filter(
-        (tab) =>
-          !tab.dirty &&
-          !tabSave.isPending(tab.relPath) &&
-          !tabSave.isInFlight(tab.relPath) &&
-          !tabSave.wasRecentlyWritten(tab.relPath, 3000) &&
-          !tab.relPath.toLowerCase().endsWith(".pdf")
+      const candidates = tabs.filter((tab) =>
+        tabSave.canReloadTab(tab.relPath, tab.dirty, 3000)
       );
       for (const candidate of candidates) {
         const share = findShareForPath(candidate.relPath);
@@ -2181,48 +2178,38 @@
     };
   });
 
-  async function persistTab(relPath: string) {
-    if (relPath.toLowerCase().endsWith(".pdf")) return;
-    tabSave.cancelTimer(relPath);
-    tabSave.flushEditors(relPath);
-    if (tabSave.isInFlight(relPath)) {
-      tabSave.queueWhileInFlight(relPath);
-      return;
-    }
-    const target = tabs.find((tab) => tab.relPath === relPath);
-    if (!target || !vaultPath || !target.dirty) return;
-    const contentToSave = target.content;
-    tabSave.beginSave(relPath);
-    try {
-      await writeVaultFile(vaultPath, relPath, contentToSave);
-      void emitPluginEvent("file:modified", { vaultPath, relPath });
+  const tabSaveAdapters = {
+    getVaultPath: () => vaultPath,
+    getTab: (relPath: string) => tabs.find((tab) => tab.relPath === relPath),
+    writeFile: (vp: string, relPath: string, content: string) =>
+      writeVaultFile(vp, relPath, content),
+    ackCollabDiskSaved: (vp: string, relPath: string, content: string) => {
+      const share = findShareForPath(relPath);
+      if (!share) return;
+      const shareRel = shareRelativePath(share, relPath);
+      void collabAckDiskSaved(vp, share.id, shareRel, content).catch(() => {});
+    },
+    onSaved: (vp: string, relPath: string, contentToSave: string) => {
+      void emitPluginEvent("file:modified", { vaultPath: vp, relPath });
       if (relPath.toLowerCase().endsWith(".md")) {
-        void vaultIndexUpdateFile(vaultPath, relPath, contentToSave).catch(() => {});
+        void vaultIndexUpdateFile(vp, relPath, contentToSave).catch(() => {});
       }
-      tabSave.recordWrite(relPath);
       tabs = tabs.map((tab) => {
         if (tab.relPath !== relPath) return tab;
         const dirty = tab.content !== contentToSave || tabSave.isPending(relPath);
         return { ...tab, savedContent: contentToSave, dirty };
       });
-    } catch (err) {
+    },
+    onError: (_relPath: string, err: unknown) => {
       statusMsg = `Save failed: ${String(err)}`;
-    } finally {
-      tabSave.endSave(relPath);
-    }
-    const needImmediateResave = tabSave.takeQueuedResave(relPath);
-    tabSave.flushEditors(relPath);
-    const current = tabs.find((tab) => tab.relPath === relPath);
-    const stillDirty = Boolean(current?.dirty || tabSave.isPending(relPath));
-    if (stillDirty && !tabSave.hasTimer(relPath)) {
-      if (needImmediateResave) {
-        void persistTab(relPath);
-      } else {
-        tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
-      }
-    } else if (!stillDirty) {
-      statusMsg = `Saved ${relPath}`;
-    }
+    },
+    onStatus: (msg: string) => {
+      statusMsg = msg;
+    },
+  };
+
+  async function persistTab(relPath: string) {
+    await tabSave.saveTab(relPath, tabSaveAdapters);
   }
 
   function updateContent(relPath: string, next: string) {

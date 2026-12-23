@@ -122,6 +122,16 @@
     )
   );
 
+  function createDocHandlers(targetPath: string) {
+    return {
+      onChange: (next: string) => ctx.updateContent(targetPath, next),
+      onPendingEdit: (pending: boolean) => ctx.setTabPendingEdit(targetPath, pending),
+      registerFlush: (flush: () => void) => ctx.registerEditorFlush(targetPath, flush),
+      onSave: () => ctx.saveTab(targetPath),
+      onRename: (nextTitle: string) => ctx.renameNoteTitle(targetPath, nextTitle),
+    };
+  }
+
   function tabLabel(tab: DockTab): string {
     if (tab.kind === "view" && tab.view) return VIEW_LABELS[tab.view];
     if (tab.kind === "plugin-view" && tab.pluginId && tab.pluginViewId) {
@@ -1057,21 +1067,25 @@
       {:else if activeDocument && !rawCode && activeFileSupport?.kind === "plugin"}
         {@const pluginMatch = activeFileSupport}
         {#key activeTab?.id ?? activeDocRelPath}
+          {@const docPath = activeDocRelPath}
+          {@const docHandlers = createDocHandlers(docPath)}
           <PluginFileHost
             pluginId={pluginMatch.manifest.id}
             vaultPath={ctx.vaultPath}
-            relPath={activeDocRelPath}
+            relPath={docPath}
             content={activeDocument.content}
             colorScheme={ctx.colorScheme}
-            onChange={(next) => ctx.updateContent(activeDocRelPath, next)}
-            onSave={() => ctx.saveTab(activeDocRelPath)}
+            onChange={docHandlers.onChange}
+            onSave={docHandlers.onSave}
           />
         {/key}
       {:else if activeDocument}
       {#key activeTab?.id ?? activeDocRelPath}
+        {@const docPath = activeDocRelPath}
+        {@const docHandlers = createDocHandlers(docPath)}
         <NoteEditor
           vaultPath={ctx.vaultPath}
-          relPath={activeDocRelPath}
+          relPath={docPath}
           content={activeDocument.content}
           externalVersion={activeDocument.externalVersion ?? 0}
           viewMode={ctx.viewMode}
@@ -1086,12 +1100,12 @@
           vaultIndex={ctx.index}
           headingTarget={ctx.headingTarget}
           rawCode={rawCode}
-          onChange={(next) => ctx.updateContent(activeDocRelPath, next)}
-          onPendingEdit={(pending) => ctx.setTabPendingEdit(activeDocRelPath, pending)}
-          registerFlush={(flush) => ctx.registerEditorFlush(activeDocRelPath, flush)}
-          onSave={() => ctx.saveTab(activeDocRelPath)}
+          onChange={docHandlers.onChange}
+          onPendingEdit={docHandlers.onPendingEdit}
+          registerFlush={docHandlers.registerFlush}
+          onSave={docHandlers.onSave}
           onOpenWikilink={(target) => ctx.openWikilink(target, pane.id)}
-          onRename={(nextTitle) => ctx.renameNoteTitle(activeDocRelPath, nextTitle)}
+          onRename={docHandlers.onRename}
           onToggleViewMode={() =>
             ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
         />

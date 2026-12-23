@@ -1,0 +1,244 @@
+use std::collections::HashMap;
+
+use super::crdt::{apply_updates, doc_full_state, new_device_doc};
+use super::tombstones::path_matches_delete;
+
+pub type DocKey = (String, String, String);
+
+struct DocEntry {
+    doc: yrs::Doc,
+    dirty: bool,
+    remote_only: bool,
+    last_disk_hash: Option<String>,
+    last_flush_at: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct CrdtDocRegistry {
+    entries: HashMap<DocKey, DocEntry>,
+}
+
+impl CrdtDocRegistry {
+    fn entry_mut(&mut self, key: &DocKey, local_node_id: &str) -> &mut DocEntry {
+        self.entries.entry(key.clone()).or_insert_with(|| DocEntry {
+            doc: new_device_doc(local_node_id, &key.1, &key.2),
+            dirty: false,
+            remote_only: false,
+            last_disk_hash: None,
+            last_flush_at: 0,
+        })
+    }
+
+    pub fn open_or_create(&mut self, key: &DocKey, local_node_id: &str) -> yrs::Doc {
+        self.entry_mut(key, local_node_id).doc.clone()
+    }
+
+    pub fn get(&self, key: &DocKey) -> Option<yrs::Doc> {
+        self.entries.get(key).map(|e| e.doc.clone())
+    }
+
+    pub fn has(&self, key: &DocKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn is_dirty(&self, key: &DocKey) -> bool {
+        self.entries.get(key).map(|e| e.dirty).unwrap_or(false)
+    }
+
+    pub fn is_remote_only(&self, key: &DocKey) -> bool {
+        self.entries.get(key).map(|e| e.remote_only).unwrap_or(false)
+    }
+
+    pub fn mark_dirty(&mut self, key: &DocKey, local_node_id: &str) {
+        let entry = self.entry_mut(key, local_node_id);
+        entry.dirty = true;
+        entry.remote_only = false;
+    }
+
+    pub fn apply_local_updates(
+        &mut self,
+        key: &DocKey,
+        local_node_id: &str,
+        updates: &[Vec<u8>],
+    ) -> (bool, Vec<u8>, String) {
+        let entry = self.entry_mut(key, local_node_id);
+        let res = apply_updates(&entry.doc, updates);
+        // Only mark dirty when the update actually introduces new state so
+        // reconnect resyncs and no-op echoes never trigger "1 up" pushes.
+        if res.0 {
+            entry.dirty = true;
+            entry.remote_only = false;
+        }
+        res
+    }
+
+    /// Apply remote peer updates without marking `dirty`: the authoring peer
+    /// publishes its own checkpoint to `iroh-docs`, preventing `"1 up"` echo loops.
+    pub fn apply_remote_updates(
+        &mut self,
+        key: &DocKey,
+        local_node_id: &str,
+        updates: &[Vec<u8>],
+    ) -> (bool, Vec<u8>, String) {
+        let is_new = !self.entries.contains_key(key);
+        let entry = self.entry_mut(key, local_node_id);
+        let res = apply_updates(&entry.doc, updates);
+        if is_new && res.0 {
+            entry.remote_only = true;
+        }
+        res
+    }
+
+    pub fn last_disk_hash(&self, key: &DocKey) -> Option<String> {
+        self.entries.get(key).and_then(|e| e.last_disk_hash.clone())
+    }
+
+    pub fn ack_disk_hash(&mut self, key: &DocKey, local_node_id: &str, hash: String) {
+        self.entry_mut(key, local_node_id).last_disk_hash = Some(hash);
+    }
+
+    pub fn clear_share_hashes(&mut self, vault_path: &str, share_id: &str) {
+        for (k, entry) in self.entries.iter_mut() {
+            if k.0 == vault_path && k.1 == share_id {
+                entry.last_disk_hash = None;
+            }
+        }
+    }
+
+    pub fn claim_due_flushes<F>(&mut self, now: u64, interval_for: F) -> Vec<(DocKey, yrs::Doc)>
+    where
+        F: Fn(&DocKey) -> u64,
+    {
+        let mut ready = Vec::new();
+        for (key, entry) in self.entries.iter_mut() {
+            if !entry.dirty {
+                continue;
+            }
+            let interval = interval_for(key);
+            if now.saturating_sub(entry.last_flush_at) < interval {
+                continue;
+            }
+            entry.dirty = false;
+            entry.last_flush_at = now;
+            ready.push((key.clone(), entry.doc.clone()));
+        }
+        ready
+    }
+
+    pub fn move_paths(
+        &mut self,
+        vault_path: &str,
+        share_id: &str,
+        old_rel: &str,
+        new_rel: &str,
+        is_dir: bool,
+    ) {
+        let prefix = format!("{old_rel}/");
+        let map_rel = |rel: &str| -> Option<String> {
+            if rel == old_rel {
+                Some(new_rel.to_string())
+            } else if is_dir {
+                rel.strip_prefix(&prefix)
+                    .map(|rest| format!("{new_rel}/{rest}"))
+            } else {
+                None
+            }
+        };
+        let keys: Vec<DocKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.0 == vault_path && k.1 == share_id && map_rel(&k.2).is_some())
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(new_r) = map_rel(&key.2) {
+                if let Some(entry) = self.entries.remove(&key) {
+                    self.entries.insert((key.0, key.1, new_r), entry);
+                }
+            }
+        }
+    }
+
+    pub fn forget_paths(&mut self, vault_path: &str, share_id: &str, rel_path: &str, is_dir: bool) {
+        self.entries.retain(|k, _| {
+            !(k.0 == vault_path && k.1 == share_id && path_matches_delete(&k.2, rel_path, is_dir))
+        });
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize, usize, String) {
+        let docs_count = self.entries.len();
+        let mut dirty_count = 0usize;
+        let mut total_bytes = 0usize;
+        let mut largest_bytes = 0usize;
+        let mut largest_key = String::new();
+        for (k, entry) in &self.entries {
+            if entry.dirty {
+                dirty_count += 1;
+            }
+            let sz = doc_full_state(&entry.doc).len();
+            total_bytes += sz;
+            if sz > largest_bytes {
+                largest_bytes = sz;
+                largest_key = k.2.clone();
+            }
+        }
+        (dirty_count, docs_count, total_bytes, largest_bytes, largest_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::crdt::{apply_text_diff, doc_full_state, seed_doc_if_empty};
+
+    #[test]
+    fn remote_updates_never_mark_dirty_and_rename_moves_all_state() {
+        let mut reg = CrdtDocRegistry::default();
+        let key = ("v".to_string(), "s".to_string(), "old.md".to_string());
+
+        let peer = new_device_doc("peer-1", "s", "old.md");
+        assert!(seed_doc_if_empty(&peer, "s", "old.md", "hello"));
+        let (changed, _, _) = reg.apply_remote_updates(&key, "me", &[doc_full_state(&peer)]);
+        assert!(changed);
+        assert!(!reg.is_dirty(&key), "remote update must never mark dirty");
+        assert!(reg.is_remote_only(&key), "first remote update must mark remote_only");
+
+        reg.ack_disk_hash(&key, "me", "h1".to_string());
+        assert_eq!(reg.last_disk_hash(&key).as_deref(), Some("h1"));
+
+        // Re-applying an already-known state (e.g. reconnect resync) must NOT mark dirty.
+        let (noop_changed, _, _) =
+            reg.apply_local_updates(&key, "me", &[doc_full_state(&peer)]);
+        assert!(!noop_changed);
+        assert!(!reg.is_dirty(&key), "no-op local resync must not mark dirty");
+
+        let local_author = new_device_doc("me-js", "s", "old.md");
+        apply_updates(&local_author, &[doc_full_state(&peer)]);
+        assert!(apply_text_diff(&local_author, "hello world"));
+        let (local_changed, _, _) =
+            reg.apply_local_updates(&key, "me", &[doc_full_state(&local_author)]);
+        assert!(local_changed);
+        assert!(reg.is_dirty(&key));
+        assert!(!reg.is_remote_only(&key));
+        let due = reg.claim_due_flushes(100, |_| 15);
+        assert_eq!(due.len(), 1);
+        assert!(!reg.is_dirty(&key));
+
+        // Renaming preserves doc, disk hash, and flush timestamp together.
+        reg.move_paths("v", "s", "old.md", "new.md", false);
+        let new_key = ("v".to_string(), "s".to_string(), "new.md".to_string());
+        assert!(!reg.has(&key));
+        assert!(reg.has(&new_key));
+        assert_eq!(reg.last_disk_hash(&new_key).as_deref(), Some("h1"));
+
+        reg.mark_dirty(&new_key, "me");
+        assert!(
+            reg.claim_due_flushes(105, |_| 15).is_empty(),
+            "last_flush_at must survive rename"
+        );
+        assert_eq!(reg.claim_due_flushes(120, |_| 15).len(), 1);
+
+        reg.forget_paths("v", "s", "new.md", false);
+        assert!(!reg.has(&new_key));
+    }
+}

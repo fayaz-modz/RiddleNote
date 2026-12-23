@@ -260,6 +260,12 @@ pub(crate) enum GossipMessage {
         sender_id: String,
         update_b64: String,
     },
+    LivePreview {
+        share_id: String,
+        rel_path: String,
+        sender_id: String,
+        payload_json: String,
+    },
     Presence {
         share_id: String,
         rel_path: String,

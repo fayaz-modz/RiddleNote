@@ -14,6 +14,7 @@ use iroh_docs::engine::LiveEvent;
 use iroh_docs::store::{DownloadPolicy, Query};
 use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use tauri::AppHandle;
+use yrs::{ReadTxn as _, Transact as _};
 use super::host::{CollabHost, TauriCollabHost};
 
 use super::json_crdt::{
@@ -516,12 +517,8 @@ impl CollabEngine {
                 let pres = self.inner.presence.lock().await;
                 pres.get(&share.id).map(|p| p.as_str()) == Some(rel.as_str())
             };
-            let is_dirty_crdt = self
-                .inner
-                .dirty_crdt_docs
-                .lock()
-                .await
-                .contains(&(vault_path.to_string(), share.id.clone(), rel.clone()));
+            let doc_key = (vault_path.to_string(), share.id.clone(), rel.clone());
+            let is_dirty_crdt = self.inner.doc_registry.lock().await.is_dirty(&doc_key);
             let disk_str_opt = fs::read_to_string(&abs).ok();
             let mut local_disk_changed_crdt = false;
 
@@ -547,7 +544,6 @@ impl CollabEngine {
                         } else if doc_is_empty_sv(&ydoc) && !disk_str.is_empty() {
                             local_disk_changed_crdt |= if is_json_rel_path(&rel) {
                                 seed_json_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
-                                    || seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
                             } else {
                                 seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
                             };
@@ -556,56 +552,63 @@ impl CollabEngine {
                         if remote_entries_count == 0 {
                             local_disk_changed_crdt |= if is_json_rel_path(&rel) {
                                 seed_json_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
-                                    || seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
                             } else {
                                 seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
                             };
                         }
                     } else if is_authorized_for_path(&share, &local_id, &rel, true) {
-                        let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();
-                        let last_disk_key = (vault_path.to_string(), share.id.clone(), rel.clone());
-                        let prev_disk_hash = self
-                            .inner
-                            .last_disk_text_hashes
-                            .lock()
-                            .await
-                            .get(&last_disk_key)
-                            .cloned();
-                        // Only treat disk differences as new local edits if disk actually differs from our
-                        // own last-written/last-synced text snapshot.
-                        let disk_edited_locally = prev_disk_hash
-                            .as_ref()
-                            .map(|h| h != &disk_hash)
-                            .unwrap_or(!remote_changed);
-                        if disk_edited_locally {
-                            local_disk_changed_crdt |= if is_json_rel_path(&rel) {
-                                apply_json_diff(&ydoc, disk_str)
-                                    || apply_text_diff(&ydoc, disk_str)
-                            } else {
-                                apply_text_diff(&ydoc, disk_str)
-                            };
+                        // Skip root/content disk diffs for live plugin Y.Map docs (e.g. Excalidraw's
+                        // `excalidraw-elements`), which don't store data in `root` or `content`.
+                        let is_plugin_map_doc = is_json_rel_path(&rel)
+                            && !doc_is_empty_sv(&ydoc)
+                            && ydoc.transact().get_map("root").is_none();
+                        if !is_plugin_map_doc {
+                            let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();
+                            let prev_disk_hash = self
+                                .inner
+                                .doc_registry
+                                .lock()
+                                .await
+                                .last_disk_hash(&doc_key);
+                            // Only treat disk differences as new local edits if disk actually differs from our
+                            // own last-written/last-synced text snapshot.
+                            let disk_edited_locally = prev_disk_hash
+                                .as_ref()
+                                .map(|h| h != &disk_hash)
+                                .unwrap_or(!remote_changed);
+                            if disk_edited_locally {
+                                local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                    apply_json_diff(&ydoc, disk_str)
+                                } else {
+                                    apply_text_diff(&ydoc, disk_str)
+                                };
+                            }
                         }
                     }
                 }
             }
 
-            let merged_text = if is_json_rel_path(&rel) {
-                json_doc_to_string(&ydoc).unwrap_or_else(|| doc_text(&ydoc))
+            let merged_text_opt = if is_json_rel_path(&rel) {
+                json_doc_to_string(&ydoc)
             } else {
-                doc_text(&ydoc)
+                Some(doc_text(&ydoc))
             };
             let should_write_disk = !is_open_locally
                 && !doc_is_empty_sv(&ydoc)
-                && match &disk_str_opt {
-                    None => remote_entries_count > 0,
-                    Some(d) => d != &merged_text && (remote_changed || !local_disk_changed_crdt),
+                && match (&merged_text_opt, &disk_str_opt) {
+                    (None, _) => false,
+                    (Some(_), None) => remote_entries_count > 0,
+                    (Some(m), Some(d)) => d != m && (remote_changed || !local_disk_changed_crdt),
                 };
 
             if should_write_disk
                 && !host.is_recently_written_locally(&abs, Duration::from_secs(3))
                 && (abs.exists()
-                    || !is_locally_deleted(&load_docs_sync_state(vault_path), &share.id, &rel))
+                    || !is_locally_deleted(&local_sync_state, &share.id, &rel))
             {
+                let Some(ref merged_text) = merged_text_opt else {
+                    continue;
+                };
                 if let Some(parent) = abs.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -626,10 +629,11 @@ impl CollabEngine {
                     );
                     host.mark_recent_local_write(&abs);
                     let disk_hash = blake3::hash(merged_text.as_bytes()).to_hex().to_string();
-                    self.inner.last_disk_text_hashes.lock().await.insert(
-                        (vault_path.to_string(), share.id.clone(), rel.clone()),
-                        disk_hash,
-                    );
+                    self.inner
+                        .doc_registry
+                        .lock()
+                        .await
+                        .ack_disk_hash(&doc_key, &local_id, disk_hash);
                     disk_changed = true;
                     if remote_changed && local_disk_changed_crdt {
                         merged_files.push(rel.clone());
@@ -637,13 +641,16 @@ impl CollabEngine {
                         updated_files.push(rel.clone());
                     }
                 }
-            } else if let Some(ref disk_str) = disk_str_opt {
-                if disk_str == &merged_text {
+            } else if let (Some(merged_text), Some(disk_str)) =
+                (&merged_text_opt, &disk_str_opt)
+            {
+                if disk_str == merged_text {
                     let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();
-                    self.inner.last_disk_text_hashes.lock().await.insert(
-                        (vault_path.to_string(), share.id.clone(), rel.clone()),
-                        disk_hash,
-                    );
+                    self.inner
+                        .doc_registry
+                        .lock()
+                        .await
+                        .ack_disk_hash(&doc_key, &local_id, disk_hash);
                 }
             }
 
@@ -654,8 +661,15 @@ impl CollabEngine {
                 let state_bytes = doc_full_state(&ydoc);
                 let state_hash = blake3::hash(&state_bytes).to_hex().to_string();
                 let pub_key = format!("{}|{}", share.id, rel);
-                let locally_modified =
-                    local_disk_changed_crdt || is_dirty_crdt || remote_entries_count == 0;
+                let was_remote_only = self
+                    .inner
+                    .doc_registry
+                    .lock()
+                    .await
+                    .is_remote_only(&doc_key);
+                let locally_modified = local_disk_changed_crdt
+                    || is_dirty_crdt
+                    || (remote_entries_count == 0 && !was_remote_only);
                 if !locally_modified {
                     if local_sync_state.published_crdt_hashes.get(&pub_key) != Some(&state_hash) {
                         local_sync_state
@@ -774,7 +788,7 @@ impl CollabEngine {
                 };
                 let abs = base.join(&rel);
                 if !abs.exists()
-                    && is_locally_deleted(&load_docs_sync_state(vault_path), &share.id, &rel)
+                    && is_locally_deleted(&local_sync_state, &share.id, &rel)
                 {
                     continue;
                 }

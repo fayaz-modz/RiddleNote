@@ -496,27 +496,22 @@ impl CollabEngine {
         share_rel_path: &str,
         local_node_id: &str,
     ) -> yrs::Doc {
-        let mut docs = self.inner.yrs_docs.lock().await;
+        let mut reg = self.inner.doc_registry.lock().await;
         let key = (
             vault_path.to_string(),
             share_id.to_string(),
             share_rel_path.to_string(),
         );
-        docs.entry(key)
-            .or_insert_with(|| new_device_doc(local_node_id, share_id, share_rel_path))
-            .clone()
+        reg.open_or_create(&key, local_node_id)
     }
 
     /// Flush all open `yrs::Doc` states that have un-published edits into `iroh-docs`.
     pub(crate) async fn flush_dirty_crdt_docs(&self, app: &AppHandle) {
         let now = now_unix_secs();
         let presence_snapshot = self.inner.presence.lock().await.clone();
-        let dirty: Vec<(String, String, String)> = {
-            let mut set = self.inner.dirty_crdt_docs.lock().await;
-            let mut last_flush = self.inner.last_crdt_flush.lock().await;
-            let all: Vec<(String, String, String)> = set.drain().collect();
-            let mut ready = Vec::new();
-            for key in all {
+        let dirty: Vec<((String, String, String), yrs::Doc)> = {
+            let mut reg = self.inner.doc_registry.lock().await;
+            reg.claim_due_flushes(now, |key| {
                 // During active live collab (file open locally), peers already receive
                 // incremental Yjs deltas in real time. Checkpoint full Yjs state to
                 // iroh_docs only every 15s (vs 5s offline) to avoid full-file sync storms.
@@ -524,18 +519,10 @@ impl CollabEngine {
                     .get(&key.1)
                     .map(|open_rel| open_rel == &key.2)
                     .unwrap_or(false);
-                let interval_secs = if is_open_live { 15 } else { 5 };
-                let prev = last_flush.get(&key).copied().unwrap_or(0);
-                if now.saturating_sub(prev) < interval_secs {
-                    set.insert(key);
-                } else {
-                    last_flush.insert(key.clone(), now);
-                    ready.push(key);
-                }
-            }
-            ready
+                if is_open_live { 15 } else { 5 }
+            })
         };
-        for (vault_path, share_id, rel_path) in dirty {
+        for ((vault_path, share_id, rel_path), ydoc) in dirty {
             let Ok((doc, share)) = self.ensure_share_doc(app, &vault_path, &share_id).await else {
                 continue;
             };
@@ -546,9 +533,6 @@ impl CollabEngine {
             if !is_authorized_for_path(&share, &local_id, &rel_path, true) {
                 continue;
             }
-            let ydoc = self
-                .get_or_open_yrs_doc(&vault_path, &share_id, &rel_path, &local_id)
-                .await;
             {
                 let sync_state = load_docs_sync_state(&vault_path);
                 if is_locally_deleted(&sync_state, &share_id, &rel_path) {
@@ -592,56 +576,11 @@ impl CollabEngine {
         new_rel: &str,
         is_dir: bool,
     ) {
-        let prefix = format!("{old_rel}/");
-        let map_rel = |rel: &str| -> Option<String> {
-            if rel == old_rel {
-                Some(new_rel.to_string())
-            } else if is_dir {
-                rel.strip_prefix(&prefix)
-                    .map(|rest| format!("{new_rel}/{rest}"))
-            } else {
-                None
-            }
-        };
-        let key_matches = |k: &(String, String, String)| {
-            k.0 == vault_path && k.1 == share_id && map_rel(&k.2).is_some()
-        };
-
-        {
-            let mut docs = self.inner.yrs_docs.lock().await;
-            let keys: Vec<(String, String, String)> =
-                docs.keys().filter(|k| key_matches(k)).cloned().collect();
-            for k in keys {
-                if let Some(new_r) = map_rel(&k.2) {
-                    if let Some(v) = docs.remove(&k) {
-                        docs.insert((k.0.clone(), k.1.clone(), new_r), v);
-                    }
-                }
-            }
-        }
-        {
-            let mut dirty = self.inner.dirty_crdt_docs.lock().await;
-            let keys: Vec<(String, String, String)> =
-                dirty.iter().filter(|k| key_matches(k)).cloned().collect();
-            for k in keys {
-                dirty.remove(&k);
-                if let Some(new_r) = map_rel(&k.2) {
-                    dirty.insert((k.0.clone(), k.1.clone(), new_r));
-                }
-            }
-        }
-        {
-            let mut hashes = self.inner.last_disk_text_hashes.lock().await;
-            let keys: Vec<(String, String, String)> =
-                hashes.keys().filter(|k| key_matches(k)).cloned().collect();
-            for k in keys {
-                if let Some(new_r) = map_rel(&k.2) {
-                    if let Some(v) = hashes.remove(&k) {
-                        hashes.insert((k.0.clone(), k.1.clone(), new_r), v);
-                    }
-                }
-            }
-        }
+        self.inner
+            .doc_registry
+            .lock()
+            .await
+            .move_paths(vault_path, share_id, old_rel, new_rel, is_dir);
     }
 
     /// Drop in-memory per-path state after a local deletion so stale Yrs docs
@@ -653,18 +592,11 @@ impl CollabEngine {
         rel_path: &str,
         is_dir: bool,
     ) {
-        let matches = |key: &(String, String, String)| {
-            key.0 == vault_path
-                && key.1 == share_id
-                && path_matches_delete(&key.2, rel_path, is_dir)
-        };
-        self.inner.yrs_docs.lock().await.retain(|k, _| !matches(k));
-        self.inner.dirty_crdt_docs.lock().await.retain(|k| !matches(k));
         self.inner
-            .last_disk_text_hashes
+            .doc_registry
             .lock()
             .await
-            .retain(|k, _| !matches(k));
+            .forget_paths(vault_path, share_id, rel_path, is_dir);
     }
 
     pub(crate) async fn publish_delete_op(

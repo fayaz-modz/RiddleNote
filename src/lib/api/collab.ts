@@ -136,6 +136,20 @@ export async function collabSendAwareness(
   });
 }
 
+export async function collabSendLivePreview(
+  vaultPath: string,
+  relPath: string,
+  shareId: string,
+  payloadJson: string
+) {
+  return invoke<void>("collab_send_live_preview", {
+    vaultPath,
+    relPath,
+    shareId,
+    payloadJson,
+  });
+}
+
 export async function collabSendDbCursor(
   vaultPath: string,
   relPath: string,

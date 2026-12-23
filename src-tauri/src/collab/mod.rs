@@ -1,5 +1,6 @@
 pub mod crdt;
 pub mod db_sync;
+pub(crate) mod doc_registry;
 pub mod docs_sync;
 pub mod host;
 pub mod json_crdt;
@@ -70,6 +71,20 @@ impl std::fmt::Debug for CollabEngine {
     }
 }
 
+pub(crate) struct PreviewSlot {
+    pub pending: Mutex<Option<Vec<u8>>>,
+    pub sending: AtomicBool,
+}
+
+impl Default for PreviewSlot {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            sending: AtomicBool::new(false),
+        }
+    }
+}
+
 pub(crate) struct CollabEngineInner {
     pub node: Mutex<Option<Arc<IrohNode>>>,
     pub topics: Mutex<HashMap<String, Arc<Mutex<GossipSender>>>>,
@@ -78,13 +93,11 @@ pub(crate) struct CollabEngineInner {
     pub last_topic_rx: Mutex<HashMap<String, u64>>,
     pub sync_conns: Mutex<HashMap<EndpointId, Connection>>,
     pub cursor_conns: Mutex<HashMap<EndpointId, Connection>>,
-    pub last_crdt_flush: Mutex<HashMap<(String, String, String), u64>>,
+    pub preview_slots: Mutex<HashMap<EndpointId, Arc<PreviewSlot>>>,
     pub hot_collab_cache: Mutex<Option<(String, u64, CollabFileState)>>,
     pub iroh_docs: Mutex<HashMap<(String, String), iroh_docs::api::Doc>>,
     pub subscribed_docs: Mutex<HashSet<(String, String)>>,
-    pub yrs_docs: Mutex<HashMap<(String, String, String), yrs::Doc>>,
-    pub dirty_crdt_docs: Mutex<HashSet<(String, String, String)>>,
-    pub last_disk_text_hashes: Mutex<HashMap<(String, String, String), String>>,
+    pub doc_registry: Mutex<doc_registry::CrdtDocRegistry>,
     pub peer_statuses: Mutex<HashMap<String, PeerStatus>>,
     pub pending_outgoing_offers: Mutex<HashMap<(String, String, String), DirectShareOffer>>,
     pub share_sync_locks: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
@@ -106,13 +119,11 @@ impl Default for CollabEngineInner {
             last_topic_rx: Mutex::new(HashMap::new()),
             sync_conns: Mutex::new(HashMap::new()),
             cursor_conns: Mutex::new(HashMap::new()),
-            last_crdt_flush: Mutex::new(HashMap::new()),
+            preview_slots: Mutex::new(HashMap::new()),
             hot_collab_cache: Mutex::new(None),
             iroh_docs: Mutex::new(HashMap::new()),
             subscribed_docs: Mutex::new(HashSet::new()),
-            yrs_docs: Mutex::new(HashMap::new()),
-            dirty_crdt_docs: Mutex::new(HashSet::new()),
-            last_disk_text_hashes: Mutex::new(HashMap::new()),
+            doc_registry: Mutex::new(doc_registry::CrdtDocRegistry::default()),
             peer_statuses: Mutex::new(HashMap::new()),
             pending_outgoing_offers: Mutex::new(HashMap::new()),
             share_sync_locks: Mutex::new(HashMap::new()),
@@ -157,6 +168,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                     if let Ok(msg) = serde_json::from_slice::<GossipMessage>(&bytes) {
                         let sender_matches = match &msg {
                             GossipMessage::Awareness { sender_id, .. }
+                            | GossipMessage::LivePreview { sender_id, .. }
                             | GossipMessage::DbCursor { sender_id, .. } => sender_id == &remote_dg,
                             _ => false,
                         };
@@ -164,6 +176,34 @@ impl ProtocolHandler for SyncProtocolHandler {
                             engine_dg.handle_live_message(&app_dg, msg).await;
                         }
                     }
+                }
+            });
+        }
+
+        // Receive unbounded ephemeral LivePreview frames over uni-streams
+        // (exact Excalidraw/plugin elements — zero Y.Doc, zero dirty mark, zero MTU limit).
+        {
+            let conn_uni = connection.clone();
+            let app_uni = app.clone();
+            let engine_uni = self.engine.clone();
+            let remote_uni = remote_id.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(mut recv) = conn_uni.accept_uni().await {
+                    let app_c = app_uni.clone();
+                    let engine_c = engine_uni.clone();
+                    let remote_c = remote_uni.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let Ok(bytes) = recv.read_to_end(2 * 1024 * 1024).await else {
+                            return;
+                        };
+                        let Ok(msg) = serde_json::from_slice::<GossipMessage>(&bytes) else {
+                            return;
+                        };
+                        if matches!(&msg, GossipMessage::LivePreview { sender_id, .. } if sender_id == &remote_c)
+                        {
+                            engine_c.handle_live_message(&app_c, msg).await;
+                        }
+                    });
                 }
             });
         }

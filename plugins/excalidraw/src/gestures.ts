@@ -26,6 +26,8 @@ export interface GestureHandlers {
     oldElement?: ExcalidrawElementLike
   ) => void;
   onTapDotsRemoved?: (removedIds: string[]) => void;
+  onMultiTouchStart?: (removedIds: string[]) => void;
+  onMultiTouchEnd?: () => void;
 }
 
 const UI_EXCLUDE_SELECTOR =
@@ -73,8 +75,8 @@ function vibrate(ms: number) {
 
 function triggerUndo(hostEl: HTMLElement) {
   const btn = hostEl.querySelector<HTMLButtonElement>('[data-testid="button-undo"]');
-  if (btn && !btn.disabled) {
-    btn.click();
+  if (btn) {
+    if (!btn.disabled) btn.click();
     return;
   }
   const target = hostEl.querySelector<HTMLElement>(".excalidraw") ?? hostEl;
@@ -222,6 +224,8 @@ export function attachExcalidrawGestures({
   onShapePreviewStart,
   onShapeConverted,
   onTapDotsRemoved,
+  onMultiTouchStart,
+  onMultiTouchEnd,
 }: GestureHandlers): () => void {
   const startPoints = new Map<number, { x: number; y: number }>();
   let gestureStartAt = 0;
@@ -238,8 +242,10 @@ export function attachExcalidrawGestures({
   let primaryMultiTouch = false;
 
   let prevBeforeEraser: { type: string; locked?: boolean } = { type: "freedraw" };
+  let multiTouchActive = false;
 
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let undoTimer: ReturnType<typeof setTimeout> | null = null;
   let holdAnchor: { x: number; y: number } | null = null;
   let activeResize: ResizeState | null = null;
   let resizeRaf: number | null = null;
@@ -261,32 +267,41 @@ export function attachExcalidrawGestures({
     pendingResizePt = null;
   };
 
-  const cleanupStrayDots = (beforeIds: Set<string> | null) => {
+  const cleanupStrayDots = (beforeIds: Set<string> | null): string[] => {
     const api = getApi();
-    if (!api || !beforeIds) return;
-    if (readActiveTool(api).type !== "freedraw") return;
+    if (!api || !beforeIds) return [];
+    if (readActiveTool(api).type !== "freedraw") return [];
     const current = api.getSceneElementsIncludingDeleted?.() ?? [];
-    let cleaned = false;
-    const next = current.map((item) => {
-      if (
+    const removedIds: string[] = [];
+    const next = current.filter((item) => {
+      const isStray =
         !item.isDeleted &&
         !beforeIds.has(item.id) &&
         item.type === "freedraw" &&
         Array.isArray(item.points) &&
-        item.points.length <= 4
-      ) {
-        cleaned = true;
-        const v = typeof item.version === "number" ? item.version : 0;
-        return { ...item, isDeleted: true, version: v + 1 };
-      }
-      return item;
+        item.points.length < 10;
+      if (isStray) removedIds.push(item.id);
+      return !isStray;
     });
-    if (cleaned) {
+    const newEl = api.getAppState?.()?.newElement as ExcalidrawElementLike | null | undefined;
+    const clearNewEl = Boolean(
+      newEl &&
+        newEl.type === "freedraw" &&
+        !beforeIds.has(newEl.id) &&
+        Array.isArray(newEl.points) &&
+        newEl.points.length < 10
+    );
+    if (removedIds.length > 0 || clearNewEl) {
+      if (clearNewEl && newEl?.id && !removedIds.includes(newEl.id)) {
+        removedIds.push(newEl.id);
+      }
       api.updateScene({
         elements: next,
+        ...(clearNewEl ? { appState: { newElement: null } } : {}),
         captureUpdate: CaptureUpdateAction.NEVER,
       });
     }
+    return removedIds;
   };
 
   const tryQuickTapSelect = (clientX: number, clientY: number, beforeIds: Set<string> | null) => {
@@ -558,9 +573,12 @@ export function attachExcalidrawGestures({
     if (e.touches.length >= 2) {
       primaryMultiTouch = true;
       clearHoldTimer();
-      if (!activeResize) {
-        cleanupStrayDots(preTouchIds);
-        preTouchIds = null;
+      const wasActive = multiTouchActive;
+      multiTouchActive = true;
+      const removedIds = !activeResize ? cleanupStrayDots(preTouchIds) : [];
+      if (!activeResize) preTouchIds = null;
+      if (!wasActive || removedIds.length > 0) {
+        onMultiTouchStart?.(removedIds);
       }
     }
   };
@@ -583,6 +601,8 @@ export function attachExcalidrawGestures({
     }
     if (e.touches.length > 0) return;
 
+    const wasMultiTouch = multiTouchActive;
+    multiTouchActive = false;
     const duration = now - gestureStartAt;
     const touches = maxTouches;
     const moved = maxMove;
@@ -592,6 +612,9 @@ export function attachExcalidrawGestures({
     maxTouches = 0;
     maxMove = 0;
     ignoreGesture = false;
+    if (wasMultiTouch) {
+      onMultiTouchEnd?.();
+    }
     if (ignored || activeResize || snappedThisStroke) return;
 
     const api = getApi();
@@ -604,7 +627,14 @@ export function attachExcalidrawGestures({
     }
 
     if (touches === 2 && duration < MULTI_TAP_MAX_MS && moved < MULTI_TAP_MAX_MOVE_PX) {
-      triggerUndo(hostEl);
+      // Wait for Excalidraw's own touchend/pointerup handlers to clear in-flight
+      // state (`newElement`, `selectionElement`, `selectedElementsAreBeingDragged`),
+      // otherwise `executeHistoryAction` silently skips `history.undo()`.
+      if (undoTimer) clearTimeout(undoTimer);
+      undoTimer = setTimeout(() => {
+        undoTimer = null;
+        triggerUndo(hostEl);
+      }, 40);
       vibrate(10);
     }
   };
@@ -691,6 +721,10 @@ export function attachExcalidrawGestures({
 
   return () => {
     clearHoldTimer();
+    if (undoTimer) {
+      clearTimeout(undoTimer);
+      undoTimer = null;
+    }
     cancelResizeRaf();
     activeResize = null;
     hostEl.removeEventListener("touchstart", onTouchStart, { capture: true });

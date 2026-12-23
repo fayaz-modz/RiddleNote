@@ -59,18 +59,20 @@ pub fn apply_updates(doc: &Doc, updates: &[Vec<u8>]) -> (bool, Vec<u8>, String) 
         let txn = doc.transact();
         txn.state_vector()
     };
-    {
+    let (had_deletes, had_inserts) = {
         let mut txn = doc.transact_mut();
         for bytes in updates {
             if let Ok(u) = Update::decode_v1(bytes) {
                 let _ = txn.apply_update(u);
             }
         }
-    }
+        (!txn.delete_set().is_empty(), !txn.insert_set().is_empty())
+    };
     let (changed, delta, text) = {
         let txn = doc.transact();
         let after_sv = txn.state_vector();
-        let changed = after_sv != before_sv;
+        // Deletes (e.g. Backspace) do not advance the state vector, only the delete set.
+        let changed = after_sv != before_sv || had_deletes || had_inserts;
         let delta = if changed {
             txn.encode_state_as_update_v1(&before_sv)
         } else {
@@ -198,6 +200,36 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn delete_only_update_reports_changed_and_propagates_delta() {
+        let share = "share-del";
+        let path = "note.md";
+        let doc_a = new_device_doc("node-A", share, path);
+        let doc_b = new_device_doc("node-B", share, path);
+        let doc_c = new_device_doc("node-C", share, path);
+
+        assert!(seed_doc_if_empty(&doc_a, share, path, "hello world"));
+        let seed_state = doc_full_state(&doc_a);
+        apply_updates(&doc_b, &[seed_state.clone()]);
+        apply_updates(&doc_c, &[seed_state]);
+
+        let before_sv = doc_a.transact().state_vector();
+        assert!(apply_text_diff(&doc_a, "hello"));
+        let del_update = doc_a.transact().encode_state_as_update_v1(&before_sv);
+
+        let (changed_b, delta_b, text_b) = apply_updates(&doc_b, &[del_update.clone()]);
+        assert!(changed_b, "delete-only update must report changed");
+        assert_eq!(text_b, "hello");
+        assert!(!delta_b.is_empty());
+
+        let (changed_c, _, text_c) = apply_updates(&doc_c, &[delta_b]);
+        assert!(changed_c, "delete delta must propagate to third peer");
+        assert_eq!(text_c, "hello");
+
+        let (changed_again, _, _) = apply_updates(&doc_b, &[del_update]);
+        assert!(!changed_again, "re-applying same delete must be a no-op");
     }
 
     #[test]

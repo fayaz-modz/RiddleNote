@@ -23,6 +23,7 @@ use super::crdt::{
     apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
     new_device_doc, seed_client_id, seed_doc_if_empty,
 };
+use super::json_crdt::is_json_rel_path;
 use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
 use super::paths::*;
 use super::crdt;
@@ -616,17 +617,16 @@ pub async fn collab_open_doc(
 
         let peers = CollabEngine::peer_ids_for_share(s, &node.node_id_str);
         let my_sv = {
-            let docs = engine.inner.yrs_docs.lock().await;
+            use yrs::updates::encoder::Encode;
             let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
-            docs.get(&key)
-                .map(|d| {
-                    use yrs::updates::encoder::Encode;
-                    d.transact().state_vector().encode_v1()
-                })
-                .unwrap_or_else(|| {
-                    use yrs::updates::encoder::Encode;
-                    StateVector::default().encode_v1()
-                })
+            engine
+                .inner
+                .doc_registry
+                .lock()
+                .await
+                .get(&key)
+                .map(|d| d.transact().state_vector().encode_v1())
+                .unwrap_or_else(|| StateVector::default().encode_v1())
         };
         let req = SyncWireRequest::CollabDocSync {
             share_id: share_id.clone(),
@@ -651,11 +651,13 @@ pub async fn collab_open_doc(
     }
 
     let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
-    let is_dirty = engine.inner.dirty_crdt_docs.lock().await.contains(&key);
-    let has_local = engine.inner.yrs_docs.lock().await.contains_key(&key);
-    let doc = engine
-        .get_or_open_yrs_doc(&vault_path, &share_id, &clean_p, &node.node_id_str)
-        .await;
+    let (is_dirty, has_local, doc) = {
+        let mut reg = engine.inner.doc_registry.lock().await;
+        let is_dirty = reg.is_dirty(&key);
+        let has_local = reg.has(&key);
+        let doc = reg.open_or_create(&key, &node.node_id_str);
+        (is_dirty, has_local, doc)
+    };
 
     let mut applied_remote = false;
     if !iroh_doc_updates.is_empty() {
@@ -668,28 +670,23 @@ pub async fn collab_open_doc(
     }
 
     if !applied_remote && !peer_had_doc {
-        if crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() {
+        if crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() && !is_json_rel_path(&clean_p) {
             crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &seed_content);
-        } else if has_local && !is_dirty {
+        } else if has_local && !is_dirty && !is_json_rel_path(&clean_p) {
             let existing_str = crdt::doc_text(&doc);
             let disk_hash = hex::encode(blake3::hash(seed_content.as_bytes()).as_bytes());
             let prev_hash = engine
                 .inner
-                .last_disk_text_hashes
+                .doc_registry
                 .lock()
                 .await
-                .get(&key)
-                .cloned()
+                .last_disk_hash(&key)
                 .unwrap_or_default();
             if existing_str != seed_content && (prev_hash.is_empty() || prev_hash != disk_hash) {
                 crdt::apply_text_diff(&doc, &seed_content);
-                engine
-                    .inner
-                    .last_disk_text_hashes
-                    .lock()
-                    .await
-                    .insert(key.clone(), disk_hash);
-                engine.inner.dirty_crdt_docs.lock().await.insert(key);
+                let mut reg = engine.inner.doc_registry.lock().await;
+                reg.ack_disk_hash(&key, &node.node_id_str, disk_hash);
+                reg.mark_dirty(&key, &node.node_id_str);
             }
         }
     }
@@ -731,16 +728,13 @@ pub async fn collab_send_doc_update(
     let node = engine.ensure_node(&app).await?;
     match BASE64.decode(&update_b64) {
         Ok(bytes) => {
-            let doc = engine
-                .get_or_open_yrs_doc(&vault_path, &share_id, &clean_p, &node.node_id_str)
-                .await;
-            crdt::apply_updates(&doc, &[bytes]);
+            let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
             engine
                 .inner
-                .dirty_crdt_docs
+                .doc_registry
                 .lock()
                 .await
-                .insert((vault_path.clone(), share_id.clone(), clean_p.clone()));
+                .apply_local_updates(&key, &node.node_id_str, &[bytes]);
         }
         Err(e) => {
             eprintln!("[collab:tx] invalid DocUpdate base64 for {clean_p}: {e}");
@@ -764,6 +758,7 @@ pub async fn collab_send_doc_update(
 
 #[tauri::command]
 pub async fn collab_ack_disk_saved(
+    app: AppHandle,
     engine: State<'_, CollabEngine>,
     vault_path: String,
     share_id: String,
@@ -771,13 +766,17 @@ pub async fn collab_ack_disk_saved(
     content: String,
 ) -> Result<(), String> {
     let clean_p = clean_rel(&rel_path);
-    let disk_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-    engine
-        .inner
-        .last_disk_text_hashes
-        .lock()
+    let node_id = engine
+        .ensure_node(&app)
         .await
-        .insert((vault_path, share_id, clean_p), disk_hash);
+        .map(|n| n.node_id_str.clone())
+        .unwrap_or_default();
+    let disk_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+    engine.inner.doc_registry.lock().await.ack_disk_hash(
+        &(vault_path, share_id, clean_p),
+        &node_id,
+        disk_hash,
+    );
     Ok(())
 }
 
@@ -803,6 +802,31 @@ pub async fn collab_send_awareness(
         update_b64,
     };
     engine.broadcast_live_message(&app, share, msg).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn collab_send_live_preview(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    share_id: String,
+    payload_json: String,
+) -> Result<(), String> {
+    let clean_p = clean_rel(&rel_path);
+    let file_state = engine.load_collab_file_hot(&vault_path).await?;
+    let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
+        return Ok(());
+    };
+    let node = engine.ensure_node(&app).await?;
+    let msg = GossipMessage::LivePreview {
+        share_id,
+        rel_path: clean_p,
+        sender_id: node.node_id_str.clone(),
+        payload_json,
+    };
+    engine.send_live_preview(&app, share, msg).await;
     Ok(())
 }
 
@@ -855,23 +879,8 @@ pub async fn collab_debug_stats(
         .sum();
     let sync_conns_count = engine.inner.sync_conns.lock().await.len();
     let cursor_conns_count = engine.inner.cursor_conns.lock().await.len();
-    let dirty_count = engine.inner.dirty_crdt_docs.lock().await.len();
-    let mut total_yrs_bytes: usize = 0;
-    let docs_count;
-    let mut largest_doc_bytes: usize = 0;
-    let mut largest_doc_key = String::new();
-    {
-        let docs = engine.inner.yrs_docs.lock().await;
-        docs_count = docs.len();
-        for (k, d) in docs.iter() {
-            let sz = doc_full_state(d).len();
-            total_yrs_bytes += sz;
-            if sz > largest_doc_bytes {
-                largest_doc_bytes = sz;
-                largest_doc_key = k.2.clone();
-            }
-        }
-    }
+    let (dirty_count, docs_count, total_yrs_bytes, largest_doc_bytes, largest_doc_key) =
+        engine.inner.doc_registry.lock().await.stats();
     Ok(serde_json::json!({
         "topics": topics_count,
         "neighbors": neighbors_count,

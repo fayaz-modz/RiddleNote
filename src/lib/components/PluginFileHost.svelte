@@ -23,12 +23,20 @@
   let webHostEl = $state<HTMLDivElement | null>(null);
   let releaseLease: (() => void) | null = null;
   let customEl: HTMLElement | null = null;
+  let boundContext: {
+    vaultPath: string;
+    relPath: string;
+    plugin: PluginContext;
+    onChange: (next: string) => void;
+    onSave: () => void;
+  } | null = null;
 
   function unmountCustomEl() {
     if (customEl) {
       customEl.remove();
       customEl = null;
     }
+    boundContext = null;
   }
 
   onMount(() => {
@@ -67,23 +75,29 @@
     const el = document.createElement(mod.editorWebComponent) as HTMLElement & {
       rnContext?: unknown;
     };
-    el.rnContext = untrack(() => ({
+    // Freeze file path and save/change callbacks to this mounted editor instance so
+    // an async unmount (e.g. React root.unmount) can never write into a newly opened tab.
+    const frozen = untrack(() => ({
       vaultPath,
       relPath,
-      content,
-      theme: colorScheme,
       plugin: ctx,
       onChange,
       onSave,
     }));
+    boundContext = frozen;
+    el.rnContext = {
+      ...frozen,
+      content: untrack(() => content),
+      theme: untrack(() => colorScheme),
+    };
     const onSaveEv = (ev: Event) => {
       const detail = (ev as CustomEvent<{ content?: string }>).detail;
-      if (typeof detail?.content === "string") onChange(detail.content);
-      onSave();
+      if (typeof detail?.content === "string") frozen.onChange(detail.content);
+      frozen.onSave();
     };
     const onChangeEv = (ev: Event) => {
       const detail = (ev as CustomEvent<{ content?: string }>).detail;
-      if (typeof detail?.content === "string") onChange(detail.content);
+      if (typeof detail?.content === "string") frozen.onChange(detail.content);
     };
     const onFullscreenEv = (ev: Event) => {
       const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
@@ -105,19 +119,13 @@
 
   $effect(() => {
     const el = customEl as (HTMLElement & { rnContext?: unknown }) | null;
-    const ctx = loadedCtx;
     const theme = colorScheme;
-    const vp = vaultPath;
-    const rp = relPath;
-    if (!el || !ctx) return;
+    const frozen = boundContext;
+    if (!el || !frozen) return;
     el.rnContext = {
-      vaultPath: vp,
-      relPath: rp,
+      ...frozen,
       content: untrack(() => content),
       theme,
-      plugin: ctx,
-      onChange,
-      onSave,
     };
   });
 

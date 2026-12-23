@@ -610,10 +610,11 @@ impl CollabEngine {
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
         let node = self.ensure_node(app).await?;
-        {
-            let mut hashes = self.inner.last_disk_text_hashes.lock().await;
-            hashes.retain(|(vp, sid, _), _| vp != vault_path || sid != share_id);
-        }
+        self.inner
+            .doc_registry
+            .lock()
+            .await
+            .clear_share_hashes(vault_path, share_id);
 
         if let Ok(state) = load_collab_file(vault_path) {
             if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {

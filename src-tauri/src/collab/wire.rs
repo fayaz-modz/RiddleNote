@@ -72,10 +72,9 @@ impl CollabEngine {
                         }
                     }
                 }
-                let docs = self.inner.yrs_docs.lock().await;
                 let key = (vp, share_id, clean_p);
-                if let Some(doc) = docs.get(&key) {
-                    if !doc_is_empty_sv(doc) {
+                if let Some(doc) = self.inner.doc_registry.lock().await.get(&key) {
+                    if !doc_is_empty_sv(&doc) {
                         let remote_sv = BASE64
                             .decode(&state_vector_b64)
                             .ok()
@@ -104,6 +103,7 @@ impl CollabEngine {
                 let sender_matches = match &msg {
                     GossipMessage::DocUpdate { sender_id, .. }
                     | GossipMessage::Awareness { sender_id, .. }
+                    | GossipMessage::LivePreview { sender_id, .. }
                     | GossipMessage::Presence { sender_id, .. }
                     | GossipMessage::DbOps { sender_id, .. }
                     | GossipMessage::DbCursor { sender_id, .. } => sender_id == remote_peer,

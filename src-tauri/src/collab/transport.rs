@@ -235,6 +235,133 @@ impl CollabEngine {
         Ok(conn)
     }
 
+    pub(super) async fn send_live_preview(
+        &self,
+        app: &AppHandle,
+        share: &ShareEntry,
+        msg: GossipMessage,
+    ) {
+        let Ok(node) = self.ensure_node(app).await else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&msg) else {
+            return;
+        };
+        let peers = Self::peer_ids_for_share(share, &node.node_id_str);
+        for peer in peers {
+            let slot = self
+                .inner
+                .preview_slots
+                .lock()
+                .await
+                .entry(peer)
+                .or_default()
+                .clone();
+            *slot.pending.lock().await = Some(bytes.clone());
+            if slot
+                .sending
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let eng = self.clone();
+            let node_c = node.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let next = slot.pending.lock().await.take();
+                    let Some(frame) = next else {
+                        slot.sending
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        if slot.pending.lock().await.is_some()
+                            && slot
+                                .sending
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                )
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        break;
+                    };
+                    eng.send_preview_frame(&node_c, peer, frame).await;
+                }
+            });
+        }
+    }
+
+    async fn send_preview_frame(&self, node: &IrohNode, peer: EndpointId, frame: Vec<u8>) {
+        let conn = {
+            let cached = self
+                .inner
+                .cursor_conns
+                .lock()
+                .await
+                .get(&peer)
+                .filter(|c| c.close_reason().is_none())
+                .cloned();
+            if let Some(c) = cached {
+                c
+            } else {
+                let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
+                match tokio::time::timeout(Duration::from_millis(800), connect_fut).await {
+                    Ok(Ok(c)) => {
+                        self.inner.cursor_conns.lock().await.insert(peer, c.clone());
+                        c
+                    }
+                    _ => return,
+                }
+            }
+        };
+        if let Some(max_sz) = conn.max_datagram_size() {
+            if frame.len() <= max_sz {
+                if let Err(e) = conn.send_datagram(frame.into()) {
+                    log_rate_limited(
+                        "lp-dg-err",
+                        &format!("[collab:preview] datagram failed to {peer}: {e}"),
+                    );
+                    self.inner.cursor_conns.lock().await.remove(&peer);
+                }
+                return;
+            }
+        }
+        // Frame exceeds QUIC datagram MTU: send losslessly on a uni-stream
+        // inside the same pooled connection (zero head-of-line blocking, zero Y.Doc).
+        match tokio::time::timeout(Duration::from_millis(1200), conn.open_uni()).await {
+            Ok(Ok(mut send)) => {
+                let write_ok = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    send.write_all(&frame),
+                )
+                .await;
+                if matches!(write_ok, Ok(Ok(()))) {
+                    let _ = send.finish();
+                } else {
+                    log_rate_limited(
+                        "lp-uni-write",
+                        &format!("[collab:preview] uni write failed/timed out to {peer}"),
+                    );
+                }
+            }
+            _ => {
+                log_rate_limited(
+                    "lp-uni-open",
+                    &format!("[collab:preview] uni open failed/timed out to {peer}"),
+                );
+                self.inner.cursor_conns.lock().await.remove(&peer);
+            }
+        }
+    }
+
     pub(super) async fn send_cursor_datagram(
         &self,
         node: &IrohNode,
@@ -709,18 +836,13 @@ impl CollabEngine {
                     match BASE64.decode(&update_b64) {
                         Ok(bytes) => {
                             let key = (vp.clone(), share_id.clone(), clean_p.clone());
-                            let changed = {
-                                let mut docs = self.inner.yrs_docs.lock().await;
-                                let doc = docs
-                                    .entry(key.clone())
-                                    .or_insert_with(|| {
-                                        new_device_doc(&local_id, &share_id, &clean_p)
-                                    });
-                                crdt::apply_updates(doc, &[bytes]).0
-                            };
-                            did_change = changed;
-                            // Do NOT mark dirty_crdt_docs for incoming remote updates:
-                            // the authoring peer publishes its own checkpoint to iroh-docs.
+                            did_change = self
+                                .inner
+                                .doc_registry
+                                .lock()
+                                .await
+                                .apply_remote_updates(&key, &local_id, &[bytes])
+                                .0;
                         }
                         Err(e) => {
                             eprintln!(
@@ -778,6 +900,44 @@ impl CollabEngine {
                         "relPath": clean_p,
                         "senderId": sender_id,
                         "updateB64": update_b64,
+                    }),
+                );
+            }
+            GossipMessage::LivePreview {
+                share_id,
+                rel_path,
+                sender_id,
+                payload_json,
+            } => {
+                if sender_id == local_id {
+                    return;
+                }
+                if let Some(ref vp) = vault_path {
+                    if let Ok(state) = self.load_collab_file_hot(vp).await {
+                        if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
+                            let allowed = sender_id == share.owner_node_id
+                                || share.peers.iter().any(|p| p.node_id == sender_id);
+                            if !allowed {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let clean_p = clean_rel(&rel_path);
+                self.mark_peer_online(
+                    app,
+                    vault_path.as_deref(),
+                    &sender_id,
+                    Some((&share_id, &clean_p)),
+                )
+                .await;
+                let _ = app.emit(
+                    "collab-live-preview",
+                    serde_json::json!({
+                        "shareId": share_id,
+                        "relPath": clean_p,
+                        "senderId": sender_id,
+                        "payloadJson": payload_json,
                     }),
                 );
             }

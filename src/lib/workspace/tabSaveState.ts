@@ -1,19 +1,27 @@
-/**
- * The save state machine for open note tabs: debounce timers, in-flight and
- * queued saves, editor flushers, pending-edit bookkeeping, and the
- * self-write suppression window used to tell our own writes apart from
- * external filesystem changes.
- *
- * The module carries state only. The Workspace remains the caller that
- * performs the file IO (writeVaultFile / readVaultFile) and owns the tab
- * list; `persistTab` and `reloadCleanTabs` read and write this state, so
- * every ordering invariant (flush before write, never reload a dirty /
- * pending / in-flight tab) lives here rather than in each caller.
- */
-
 export const SAVE_DEBOUNCE_MS = 1000;
 export const SELF_WRITE_WINDOW_MS = 1500;
 
+export interface TabDocRecord {
+  relPath: string;
+  content: string;
+  savedContent: string;
+  dirty: boolean;
+}
+
+export interface TabSaveAdapters {
+  getVaultPath: () => string;
+  getTab: (relPath: string) => TabDocRecord | undefined;
+  writeFile: (vaultPath: string, relPath: string, content: string) => Promise<void>;
+  onSaved?: (vaultPath: string, relPath: string, content: string) => void;
+  onError?: (relPath: string, err: unknown) => void;
+  onStatus?: (message: string) => void;
+  ackCollabDiskSaved?: (vaultPath: string, relPath: string, content: string) => void;
+}
+
+/**
+ * Owns open-tab persistence concurrency invariants: debouncing, editor flushing,
+ * in-flight write queueing, self-write suppression, and collab disk-hash acks.
+ */
 export class TabSaveState {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly inFlight = new Set<string>();
@@ -22,7 +30,6 @@ export class TabSaveState {
   private readonly pending = new Set<string>();
   private readonly flushers = new Map<string, Set<() => void>>();
 
-  /** Register an editor flush callback for a path; returns its unregister. */
   registerFlush(relPath: string, flush: () => void): () => void {
     let set = this.flushers.get(relPath);
     if (!set) {
@@ -64,7 +71,6 @@ export class TabSaveState {
     return this.inFlight.has(relPath);
   }
 
-  /** Schedule `persistTab(relPath)` after `delay` ms unless already scheduled. */
   schedule(relPath: string, delayMs: number, persist: (relPath: string) => void): void {
     if (this.timers.has(relPath)) return;
     this.timers.set(
@@ -76,7 +82,6 @@ export class TabSaveState {
     );
   }
 
-  /** Cancel a scheduled save and return whether it was pending. */
   cancelTimer(relPath: string): boolean {
     const timer = this.timers.get(relPath);
     if (!timer) return false;
@@ -85,7 +90,6 @@ export class TabSaveState {
     return true;
   }
 
-  /** Cancel timers for paths matching `predicate` (deleted entries). */
   cancelTimersWhere(predicate: (relPath: string) => boolean): void {
     for (const [rel, timer] of this.timers.entries()) {
       if (predicate(rel)) {
@@ -95,18 +99,9 @@ export class TabSaveState {
     }
   }
 
-  /** Clear every timer (workspace destroy). */
   clearAllTimers(): void {
     for (const timer of this.timers.values()) clearTimeout(timer);
-  }
-
-  beginSave(relPath: string): void {
-    this.inFlight.add(relPath);
-    this.lastLocalWrites.set(relPath, Date.now());
-  }
-
-  recordWrite(relPath: string): void {
-    this.lastLocalWrites.set(relPath, Date.now());
+    this.timers.clear();
   }
 
   wasRecentlyWritten(relPath: string, windowMs = 3000): boolean {
@@ -114,19 +109,55 @@ export class TabSaveState {
     return Boolean(at && Date.now() - at < windowMs);
   }
 
-  endSave(relPath: string): void {
-    this.inFlight.delete(relPath);
+  /** Persist a dirty tab safely, coalescing edits that arrive mid-write and acking collab hashes. */
+  async saveTab(relPath: string, adapters: TabSaveAdapters): Promise<void> {
+    if (relPath.toLowerCase().endsWith(".pdf")) return;
+    this.cancelTimer(relPath);
+    this.flushEditors(relPath);
+    if (this.inFlight.has(relPath)) {
+      this.queued.add(relPath);
+      return;
+    }
+    const vaultPath = adapters.getVaultPath();
+    const target = adapters.getTab(relPath);
+    if (!target || !vaultPath || !target.dirty) return;
+
+    const contentToSave = target.content;
+    this.inFlight.add(relPath);
+    this.lastLocalWrites.set(relPath, Date.now());
+    try {
+      await adapters.writeFile(vaultPath, relPath, contentToSave);
+      this.lastLocalWrites.set(relPath, Date.now());
+      adapters.ackCollabDiskSaved?.(vaultPath, relPath, contentToSave);
+      adapters.onSaved?.(vaultPath, relPath, contentToSave);
+    } catch (err) {
+      adapters.onError?.(relPath, err);
+    } finally {
+      this.inFlight.delete(relPath);
+    }
+
+    const needImmediateResave = this.queued.delete(relPath);
+    this.flushEditors(relPath);
+    const current = adapters.getTab(relPath);
+    const stillDirty = Boolean(current?.dirty || this.pending.has(relPath));
+    if (stillDirty && !this.timers.has(relPath)) {
+      if (needImmediateResave) {
+        void this.saveTab(relPath, adapters);
+      } else {
+        this.schedule(relPath, SAVE_DEBOUNCE_MS, (rel) => void this.saveTab(rel, adapters));
+      }
+    } else if (!stillDirty) {
+      adapters.onStatus?.(`Saved ${relPath}`);
+    }
   }
 
-  queueWhileInFlight(relPath: string): void {
-    this.queued.add(relPath);
+  canReloadTab(relPath: string, dirty: boolean, windowMs = 3000): boolean {
+    if (dirty) return false;
+    if (this.pending.has(relPath) || this.inFlight.has(relPath)) return false;
+    if (this.wasRecentlyWritten(relPath, windowMs)) return false;
+    return !relPath.toLowerCase().endsWith(".pdf");
   }
 
-  takeQueuedResave(relPath: string): boolean {
-    return this.queued.delete(relPath);
-  }
-
-  /** Whether a filesystem change event looks like our own recent write. */
   isSelfOnlyFsChange(
     paths: string[],
     vaultPath: string,
