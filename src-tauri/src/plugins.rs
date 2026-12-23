@@ -137,6 +137,23 @@ pub fn import_plugin_folder(
 }
 
 #[tauri::command]
+pub fn read_plugin_file(
+    vault_path: String,
+    plugin_id: String,
+    rel_file: String,
+) -> Result<String, String> {
+    if !is_safe_plugin_id(&plugin_id) {
+        return Err(format!("Invalid plugin id \"{plugin_id}\""));
+    }
+    let clean = rel_file.trim_start_matches(['/', '\\']);
+    if clean.is_empty() || clean.contains("..") || clean.contains('\\') {
+        return Err(format!("Invalid plugin file path \"{rel_file}\""));
+    }
+    let abs = plugins_root(&vault_path).join(&plugin_id).join(clean);
+    fs::read_to_string(&abs).map_err(|e| format!("failed to read {}: {e}", abs.display()))
+}
+
+#[tauri::command]
 pub fn remove_plugin_folder(vault_path: String, plugin_id: String) -> Result<(), String> {
     if !is_safe_plugin_id(&plugin_id) {
         return Err(format!("Invalid plugin id \"{plugin_id}\""));

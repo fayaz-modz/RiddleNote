@@ -30,6 +30,7 @@ export function hydratePluginBlocks(
     const lang = node.dataset.rnPluginLang ?? "";
     const rawBody = node.dataset.rnRawBody ?? "";
     if (!pluginId || !pluginManager.isEnabled(pluginId)) continue;
+    node.dataset.rnHydrated = "true";
 
     void (async () => {
       const contentHash = hashContent(`${lang}\n${rawBody}`);

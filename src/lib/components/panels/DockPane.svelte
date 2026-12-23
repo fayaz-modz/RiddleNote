@@ -1,6 +1,6 @@
 <script lang="ts">
   import { save } from "@tauri-apps/plugin-dialog";
-  import { typstExportPdf, typstExportSvg, typstFormat } from "$lib/api/typst";
+  import { pluginManager } from "$lib/plugins/manager.svelte";
   import {
     getTypstPluginSettings,
     setTypstLiveSplitPreview,
@@ -934,6 +934,7 @@
                 class="rn-ctx-item"
                 onSelect={() => {
                   void (async () => {
+                    const { typstFormat } = await import("$lib/api/typst");
                     const formatted = await typstFormat(activeDocument.content);
                     if (formatted !== activeDocument.content) {
                       ctx.updateContent(activeDocRelPath, formatted);
@@ -955,6 +956,7 @@
                     });
                     if (!outPath) return;
                     const s = await getTypstPluginSettings(ctx.vaultPath);
+                    const { typstExportPdf } = await import("$lib/api/typst");
                     await typstExportPdf(
                       ctx.vaultPath,
                       activeDocRelPath,
@@ -979,6 +981,7 @@
                     });
                     if (!outPath) return;
                     const s = await getTypstPluginSettings(ctx.vaultPath);
+                    const { typstExportSvg } = await import("$lib/api/typst");
                     await typstExportSvg(
                       ctx.vaultPath,
                       activeDocRelPath,

@@ -272,6 +272,7 @@ export interface PluginManifest {
   schedules?: PluginScheduleManifest[];
   searchProviders?: PluginSearchProviderManifest[];
   hasSettings?: boolean;
+  styles?: string;
   fileHandlers?: PluginFileHandlerManifest[];
   codeBlocks?: string[];
   settingsPage?: Omit<PluginSettingsRegistration, "id" | "component">;

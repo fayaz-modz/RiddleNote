@@ -1,0 +1,7 @@
+.rn-excalidraw-host .excalidraw {
+  --sat: 0px;
+  --sab: 0px;
+  --sal: 0px;
+  --sar: 0px;
+  touch-action: none;
+}

@@ -149,6 +149,7 @@ pub fn run() {
             plugin_db::plugin_local_db_batch,
             plugins::list_plugin_manifests,
             plugins::import_plugin_folder,
+            plugins::read_plugin_file,
             plugins::remove_plugin_folder,
         ])
         .run(tauri::generate_context!())

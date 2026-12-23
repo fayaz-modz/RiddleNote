@@ -102,6 +102,7 @@
     getPluginEditorMenus,
     runPluginEditorMenu,
   } from "$lib/plugins/contributions";
+  import { hydratePluginBlocks } from "$lib/plugins/hydrate";
   import {
     attachCodeCopyButtons,
     resolveDomVaultAssets,
@@ -120,8 +121,10 @@
   import { openMermaidLightbox } from "$lib/markdown/mermaidUtils";
   import CollabAvatarStack from "./CollabAvatarStack.svelte";
   import DatabasePickerDialog from "./DatabasePickerDialog.svelte";
+  import { pluginManager } from "$lib/plugins/manager.svelte";
   import MarkdownPreview from "./MarkdownPreview.svelte";
-  import TypstPreview from "./TypstPreview.svelte";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let TypstPreviewComp = $state<any>(null);
   import {
     createTypstIdeExtension,
     setTypstDiagnosticsEffect,
@@ -191,7 +194,20 @@
 
   let ext = $derived(relPath.split(".").pop()?.toLowerCase() ?? "md");
   let isMarkdown = $derived(ext === "md");
-  let isTypst = $derived(ext === "typ");
+  let isTypst = $derived(ext === "typ" && pluginManager.isEnabled("typst"));
+  $effect(() => {
+    if (!isTypst) {
+      TypstPreviewComp = null;
+      return;
+    }
+    let cancelled = false;
+    void import("./TypstPreview.svelte").then((mod) => {
+      if (!cancelled) TypstPreviewComp = mod.default;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
   let usesCodeMirror = $derived(isMarkdown || isTypst);
   let isPdf = $derived(ext === "pdf");
   let isPreview = $derived(viewMode === "preview");
@@ -1263,6 +1279,40 @@
     });
   }
 
+  $effect(() => {
+    const shell = scrollShellEl;
+    if (!shell || isTypst) return;
+    const theme = colorScheme;
+    const vp = vaultPath;
+    const rp = relPath;
+    let disposeHydrate = hydratePluginBlocks(shell, {
+      vaultPath: vp,
+      relPath: rp,
+      theme,
+    });
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    const observer = new MutationObserver(() => {
+      if (pending) return;
+      pending = setTimeout(() => {
+        pending = null;
+        if (shell.querySelector(".rn-plugin-block[data-rn-plugin-id]:not([data-rn-hydrated])")) {
+          disposeHydrate();
+          disposeHydrate = hydratePluginBlocks(shell, {
+            vaultPath: vp,
+            relPath: rp,
+            theme,
+          });
+        }
+      }, 120);
+    });
+    observer.observe(shell, { childList: true, subtree: true });
+    return () => {
+      if (pending) clearTimeout(pending);
+      observer.disconnect();
+      disposeHydrate();
+    };
+  });
+
   const pluginMenuItems = $derived.by(() => {
     const view = cmView;
     if (!ctxMenu || !view) return [];
@@ -2223,13 +2273,17 @@
       ></textarea>
     </div>
   {:else if isTypst && isPreview}
-    <TypstPreview
-      {vaultPath}
-      {relPath}
-      source={typstLiveSource}
-      onJumpToLine={jumpToTypstLine}
-      onDiagnostics={applyTypstDiagnostics}
-    />
+    {#if TypstPreviewComp}
+      <TypstPreviewComp
+        {vaultPath}
+        {relPath}
+        source={typstLiveSource}
+        onJumpToLine={jumpToTypstLine}
+        onDiagnostics={applyTypstDiagnostics}
+      />
+    {:else}
+      <div class="rn-pane-empty">Loading Typst preview…</div>
+    {/if}
   {:else}
     <div
       bind:this={typstSplitEl}
@@ -2426,17 +2480,21 @@
         aria-label="Resize Typst preview"
         onpointerdown={startTypstSplitResize}
       ></div>
-      <TypstPreview
-        {vaultPath}
-        {relPath}
-        source={typstLiveSource}
-        onJumpToLine={jumpToTypstLine}
-        onDiagnostics={applyTypstDiagnostics}
-        onHidePreview={() => {
-          typstLiveSplit = false;
-          void setTypstLiveSplitPreview(vaultPath, false);
-        }}
-      />
+      {#if TypstPreviewComp}
+        <TypstPreviewComp
+          {vaultPath}
+          {relPath}
+          source={typstLiveSource}
+          onJumpToLine={jumpToTypstLine}
+          onDiagnostics={applyTypstDiagnostics}
+          onHidePreview={() => {
+            typstLiveSplit = false;
+            void setTypstLiveSplitPreview(vaultPath, false);
+          }}
+        />
+      {:else}
+        <div class="rn-pane-empty">Loading Typst preview…</div>
+      {/if}
     {:else if isTypst}
       <button
         type="button"

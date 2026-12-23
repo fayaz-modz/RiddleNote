@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { readVaultFile, writeVaultFile } from "$lib/api/vault";
 import { findPluginForExtension } from "./contributions";
+import { emitPluginEvent } from "./events";
 import { pluginManager } from "./manager.svelte";
 import type { PluginManifest } from "./types";
 
@@ -43,6 +44,7 @@ export function installPluginRuntimeHost(): () => void {
       conflictRel: string;
     }>("plugin-sync-conflict", async (ev) => {
       const { vaultPath, relPath, conflictRel } = ev.payload;
+      void emitPluginEvent("sync:conflict", ev.payload);
       const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
       const match = findPluginForExtension(ext);
       if (!match) return;

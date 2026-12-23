@@ -1,0 +1,23 @@
+{
+  "name": "riddlenote-excalidraw",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build && mkdir -p ../../static/plugins/excalidraw && cp dist/manifest.json dist/main.js dist/styles.css ../../static/plugins/excalidraw/",
+    "dev": "vite build --watch",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@excalidraw/excalidraw": "next",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0"
+  }
+}

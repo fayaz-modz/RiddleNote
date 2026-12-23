@@ -136,7 +136,6 @@
     totalKnownPeers,
     upsertPresence,
   } from "$lib/collab/collab.svelte";
-  import { typstInitTemplate } from "$lib/api/typst";
   import { TabSaveState } from "$lib/workspace/tabSaveState";
   import ShareModal from "./ShareModal.svelte";
   import { clampFixedMenu } from "$lib/utils/clampMenu";
@@ -351,6 +350,7 @@
     typstInitBusy = true;
     typstInitError = "";
     try {
+      const { typstInitTemplate } = await import("$lib/api/typst");
       const res = await typstInitTemplate(
         vaultPath,
         spec,
@@ -1584,7 +1584,8 @@
       }
     );
     unlistenCollabSync = await listen<{
-      shareName: string;
+      shareId?: string;
+      shareName?: string;
       updatedFiles: string[];
       mergedFiles: string[];
       pushedFiles?: string[];
@@ -1593,10 +1594,14 @@
       errors: string[];
     }>("collab-sync-result", (event) => {
       const r = event.payload;
+      const name =
+        r.shareName ||
+        collabStore.shares.find((s) => s.id === r.shareId)?.name ||
+        "share";
       if (r.errors.length > 0 && r.peersContacted === 0) {
-        statusMsg = `Sync ${r.shareName}: offline`;
+        statusMsg = `Sync ${name}: offline`;
       } else {
-        statusMsg = `Sync ${r.shareName}: ${r.updatedFiles.length} down, ${r.pushedFiles?.length ?? 0} up, ${r.mergedFiles.length} merged`;
+        statusMsg = `Sync ${name}: ${r.updatedFiles.length} down, ${r.pushedFiles?.length ?? 0} up, ${r.mergedFiles.length} merged`;
       }
     });
     unlistenCollabStatus = await listen<SyncStatusPayload>(
@@ -2036,6 +2041,7 @@
     tabSave.beginSave(relPath);
     try {
       await writeVaultFile(vaultPath, relPath, contentToSave);
+      void emitPluginEvent("file:modified", { vaultPath, relPath });
       if (relPath.toLowerCase().endsWith(".md")) {
         void vaultIndexUpdateFile(vaultPath, relPath, contentToSave).catch(() => {});
       }
@@ -3279,6 +3285,7 @@
     const newRel = parts.join("/");
     if (newRel !== oldRel) {
       await renameVaultEntry(vaultPath, oldRel, newRel);
+      void emitPluginEvent("file:renamed", { vaultPath, oldRel, newRel });
       applyPathRemapping([{ oldRel, newRel }]);
       await refreshTree();
       statusMsg = `Renamed to ${newRel}`;
@@ -3320,6 +3327,7 @@
     if (newRel === oldRel) return;
     try {
       await renameVaultEntry(vaultPath, oldRel, newRel);
+      void emitPluginEvent("file:renamed", { vaultPath, oldRel, newRel });
       applyPathRemapping([{ oldRel, newRel }]);
       await refreshTree();
       statusMsg = `Renamed to ${newRel}`;

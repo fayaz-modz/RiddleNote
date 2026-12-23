@@ -1,0 +1,52 @@
+{
+  "id": "excalidraw",
+  "name": "Excalidraw",
+  "version": "0.1.0",
+  "author": "RiddleNote",
+  "description": "Excalidraw @next whiteboarding with live collab, offline element-level CRDT merging, and cached SVG embeds.",
+  "main": "main.js",
+  "styles": "styles.css",
+  "hasSettings": true,
+  "activatesOn": [
+    "file:excalidraw",
+    "embed:excalidraw",
+    "codeblock:excalidraw",
+    "command:new-drawing",
+    "view:gallery",
+    "settings"
+  ],
+  "fileHandlers": [
+    {
+      "extensions": ["excalidraw"],
+      "label": "Excalidraw drawing",
+      "crdtMode": "json",
+      "createExtension": "excalidraw",
+      "createDefaultName": "Untitled",
+      "hideMarkdownToggle": true,
+      "showCollabStack": true
+    }
+  ],
+  "explorerMenus": [
+    {
+      "id": "new-drawing",
+      "label": "Drawing",
+      "target": "both",
+      "section": "new"
+    }
+  ],
+  "commands": [
+    {
+      "id": "new-drawing",
+      "label": "Excalidraw: New drawing"
+    }
+  ],
+  "views": [
+    {
+      "id": "gallery",
+      "title": "Drawings",
+      "placement": "main-tab",
+      "singleton": true
+    }
+  ],
+  "codeBlocks": ["excalidraw"]
+}

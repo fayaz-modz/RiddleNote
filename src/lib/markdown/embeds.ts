@@ -1,6 +1,6 @@
 import { pdfRenderPage, readVaultBinaryDataUrl, readVaultFile } from "$lib/api/vault";
 import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
-import { renderTypstPagesWithText, typstRenderSvg } from "$lib/api/typst";
+import { pluginManager } from "$lib/plugins/manager.svelte";
 import {
   attachCodeCopyButtons,
   buildSandboxedHtmlSrcdoc,
@@ -361,6 +361,14 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
       audio.controls = true;
       bodyEl.replaceChildren(titleNode, audio);
     } else if (kind === "typst") {
+      if (!pluginManager.isEnabled("typst")) {
+        const msg = document.createElement("div");
+        msg.className = "rn-sql-error";
+        msg.textContent = "Typst core plugin is disabled.";
+        bodyEl.replaceChildren(titleNode, msg);
+        return;
+      }
+      const { renderTypstPagesWithText, typstRenderSvg } = await import("$lib/api/typst");
       const res = await typstRenderSvg(vp, src, null, true);
       const wrap = document.createElement("div");
       wrap.className = "rn-typst-embed-block";

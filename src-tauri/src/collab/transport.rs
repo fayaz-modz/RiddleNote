@@ -321,7 +321,11 @@ impl CollabEngine {
         let Ok(node) = self.ensure_node(app).await else {
             return;
         };
-        let also_direct = matches!(msg, GossipMessage::DbCursor { .. });
+        let is_ephemeral = matches!(msg, GossipMessage::Awareness { .. });
+        let also_direct = matches!(
+            msg,
+            GossipMessage::DbCursor { .. } | GossipMessage::DocUpdate { .. }
+        );
         let mut gossip_sent = false;
         if let Ok(sender_arc) = self.ensure_topic_sender(app, share).await {
             if let Ok(bytes) = serde_json::to_vec(&msg) {
@@ -341,15 +345,41 @@ impl CollabEngine {
                 }
             }
         }
-        if also_direct || !gossip_sent {
+        // Never spawn unbounded direct QUIC streams for 30fps ephemeral cursor updates.
+        // For durable DocUpdate/DbCursor, cap concurrent direct sends so continuous pen
+        // strokes can never exhaust Iroh streams or stall the endpoint.
+        if (also_direct || !gossip_sent) && !is_ephemeral {
+            static DIRECT_LIVE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+                std::sync::OnceLock::new();
+            let sem = DIRECT_LIVE_SEM.get_or_init(|| tokio::sync::Semaphore::new(4));
             let peers = Self::peer_ids_for_share(share, &node.node_id_str);
             let req = SyncWireRequest::LiveMsg { msg };
             for peer in peers {
+                let Ok(permit) = sem.try_acquire() else {
+                    break;
+                };
                 let node_c = node.clone();
                 let req_c = req.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = Self::send_request_with_timeout(&node_c, peer, &req_c, 4_000).await;
+                    let _permit = permit;
+                    let _ = Self::send_request_with_timeout(&node_c, peer, &req_c, 2_500).await;
                 });
+            }
+        } else if !gossip_sent && is_ephemeral {
+            // Only send a direct cursor packet if there is a free slot and gossip has no neighbors.
+            static DIRECT_CURSOR_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+                std::sync::OnceLock::new();
+            let sem = DIRECT_CURSOR_SEM.get_or_init(|| tokio::sync::Semaphore::new(1));
+            if let Ok(permit) = sem.try_acquire() {
+                let peers = Self::peer_ids_for_share(share, &node.node_id_str);
+                let req = SyncWireRequest::LiveMsg { msg };
+                if let Some(peer) = peers.into_iter().next() {
+                    let node_c = node.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _permit = permit;
+                        let _ = Self::send_request_with_timeout(&node_c, peer, &req, 1_500).await;
+                    });
+                }
             }
         }
     }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { pluginManager } from "$lib/plugins/manager.svelte";
   import type { PluginContext, PluginModule } from "$lib/plugins/types";
 
@@ -66,7 +66,7 @@
     const el = document.createElement(mod.editorWebComponent) as HTMLElement & {
       rnContext?: unknown;
     };
-    el.rnContext = {
+    el.rnContext = untrack(() => ({
       vaultPath,
       relPath,
       content,
@@ -74,7 +74,7 @@
       plugin: ctx,
       onChange,
       onSave,
-    };
+    }));
     const onSaveEv = (ev: Event) => {
       const detail = (ev as CustomEvent<{ content?: string }>).detail;
       if (typeof detail?.content === "string") onChange(detail.content);
@@ -92,6 +92,24 @@
       el.removeEventListener("rn-save", onSaveEv);
       el.removeEventListener("rn-change", onChangeEv);
       unmountCustomEl();
+    };
+  });
+
+  $effect(() => {
+    const el = customEl as (HTMLElement & { rnContext?: unknown }) | null;
+    const ctx = loadedCtx;
+    const theme = colorScheme;
+    const vp = vaultPath;
+    const rp = relPath;
+    if (!el || !ctx) return;
+    el.rnContext = {
+      vaultPath: vp,
+      relPath: rp,
+      content: untrack(() => content),
+      theme,
+      plugin: ctx,
+      onChange,
+      onSave,
     };
   });
 
@@ -122,3 +140,14 @@
 {:else}
   <div class="rn-pane-empty">Plugin "{pluginId}" has no file editor registered.</div>
 {/if}
+
+<style>
+  .rn-plugin-web-host {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    position: relative;
+  }
+</style>

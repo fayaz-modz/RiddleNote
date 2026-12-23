@@ -36,7 +36,7 @@ pub fn is_text_rel_path(rel_path: &str) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    matches!(ext.as_str(), "md" | "markdown" | "typ")
+    matches!(ext.as_str(), "md" | "markdown" | "typ" | "json" | "excalidraw")
 }
 
 pub fn is_excluded_plugin_local_or_cache(rel: &str) -> bool {

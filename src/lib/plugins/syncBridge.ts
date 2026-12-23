@@ -126,6 +126,18 @@ export function createPluginCrdtApi(): PluginCrdtApi {
       };
       ydoc.on("update", onDocUpdate);
 
+      const onAwarenessUpdate = (
+        { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+        origin: unknown
+      ) => {
+        if (origin === "remote") return;
+        const changed = added.concat(updated, removed);
+        if (changed.length > 0) {
+          sendAwareness(encodeAwarenessUpdate(awareness, changed));
+        }
+      };
+      awareness.on("update", onAwarenessUpdate);
+
       const unlistenUpdate = await listen<{
         shareId: string;
         relPath: string;
@@ -179,6 +191,7 @@ export function createPluginCrdtApi(): PluginCrdtApi {
           awareness.setLocalState(null);
           sendAwareness(encodeAwarenessUpdate(awareness, [ydoc.clientID]));
           ydoc.off("update", onDocUpdate);
+          awareness.off("update", onAwarenessUpdate);
           unlistenUpdate();
           unlistenAwareness();
           unlistenPresence();

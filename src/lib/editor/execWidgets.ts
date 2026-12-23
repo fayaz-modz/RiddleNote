@@ -1,6 +1,6 @@
 import { EditorView, WidgetType } from "@codemirror/view";
 import { vaultQuery } from "$lib/api/database";
-import { renderTypstPagesWithText, typstRenderSvg } from "$lib/api/typst";
+import { pluginManager } from "$lib/plugins/manager.svelte";
 import {
   attachRiddleIframe,
   buildVaultTables,
@@ -55,6 +55,12 @@ async function runTypstInto(
         : inline
           ? `#set page(width: auto, height: auto, margin: 0.15em, fill: none)\n${code}`
           : `#set page(width: auto, height: auto, margin: 0.6em, fill: none)\n${code}`;
+    if (!pluginManager.isEnabled("typst")) {
+      target.className = "rn-sql-error";
+      target.textContent = "Typst core plugin is disabled. Enable it in Settings → Core plugins.";
+      return;
+    }
+    const { renderTypstPagesWithText, typstRenderSvg } = await import("$lib/api/typst");
     const res = await typstRenderSvg(vaultPath, relPath, sourceOverride, true);
     if (!target.isConnected) return;
     if (res.pages.length > 0) {

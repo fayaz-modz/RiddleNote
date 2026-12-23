@@ -41,10 +41,10 @@
     onAction,
   }: Props = $props();
 
-  const actions = [
+  const baseActions = [
     { value: "action:new-note", label: "New note", shortcut: "mod+n" },
-    { value: "action:new-typst", label: "New Typst file", shortcut: "" },
-    { value: "action:typst-init", label: "Typst: Init template (@preview/…)", shortcut: "" },
+    { value: "action:new-typst", label: "New Typst file", shortcut: "", plugin: "typst" },
+    { value: "action:typst-init", label: "Typst: Init template (@preview/…)", shortcut: "", plugin: "typst" },
     { value: "action:new-database", label: "New database", shortcut: "" },
     { value: "action:settings", label: "Open settings", shortcut: "mod+," },
     { value: "action:toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
@@ -56,6 +56,9 @@
     { value: "action:save-layout-preset", label: "Save current layout as preset…", shortcut: "" },
     { value: "action:reset-layout", label: "Reset layout to default", shortcut: "" },
   ];
+  const actions = $derived(
+    baseActions.filter((a) => !a.plugin || pluginManager.isEnabled(a.plugin))
+  );
   let searchQuery = $state("");
   let pluginResults = $state<PluginSearchResultEntry[]>([]);
   let exclusiveSearch = $state(false);

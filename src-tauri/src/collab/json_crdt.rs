@@ -9,7 +9,7 @@ pub fn is_json_rel_path(rel_path: &str) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    ext == "json"
+    matches!(ext.as_str(), "json" | "excalidraw")
 }
 
 fn is_id_object_array(arr: &[Value]) -> bool {

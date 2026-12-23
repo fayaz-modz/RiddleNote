@@ -16,6 +16,9 @@ use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use tauri::AppHandle;
 use super::host::{CollabHost, TauriCollabHost};
 
+use super::json_crdt::{
+    apply_json_diff, is_json_rel_path, json_doc_to_string, seed_json_doc_if_empty,
+};
 use super::crdt::{
     apply_text_diff, apply_updates, doc_full_state, doc_is_empty_sv, doc_text, new_device_doc,
     seed_doc_if_empty,
@@ -534,16 +537,29 @@ impl CollabEngine {
                             };
                             if let Some(merged_json) = merged_opt {
                                 if merged_json != cur_y && is_authorized_for_path(&share, &local_id, &rel, true) {
-                                    local_disk_changed_crdt |= apply_text_diff(&ydoc, &merged_json);
+                                    local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                        apply_json_diff(&ydoc, &merged_json)
+                                    } else {
+                                        apply_text_diff(&ydoc, &merged_json)
+                                    };
                                 }
                             }
                         } else if doc_is_empty_sv(&ydoc) && !disk_str.is_empty() {
-                            local_disk_changed_crdt |= seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str);
+                            local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                seed_json_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
+                                    || seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
+                            } else {
+                                seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
+                            };
                         }
                     } else if doc_is_empty_sv(&ydoc) && !disk_str.is_empty() {
                         if remote_entries_count == 0 {
-                            local_disk_changed_crdt |=
-                                seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str);
+                            local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                seed_json_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
+                                    || seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
+                            } else {
+                                seed_doc_if_empty(&ydoc, &share.id, &rel, disk_str)
+                            };
                         }
                     } else if is_authorized_for_path(&share, &local_id, &rel, true) {
                         let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();
@@ -562,13 +578,22 @@ impl CollabEngine {
                             .map(|h| h != &disk_hash)
                             .unwrap_or(!remote_changed);
                         if disk_edited_locally {
-                            local_disk_changed_crdt |= apply_text_diff(&ydoc, disk_str);
+                            local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                apply_json_diff(&ydoc, disk_str)
+                                    || apply_text_diff(&ydoc, disk_str)
+                            } else {
+                                apply_text_diff(&ydoc, disk_str)
+                            };
                         }
                     }
                 }
             }
 
-            let merged_text = doc_text(&ydoc);
+            let merged_text = if is_json_rel_path(&rel) {
+                json_doc_to_string(&ydoc).unwrap_or_else(|| doc_text(&ydoc))
+            } else {
+                doc_text(&ydoc)
+            };
             let should_write_disk = !is_open_locally
                 && !doc_is_empty_sv(&ydoc)
                 && match &disk_str_opt {
