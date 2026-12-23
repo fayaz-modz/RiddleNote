@@ -12,7 +12,7 @@ Local-first notes app built with SvelteKit, Tauri v2, `iroh` + `yrs` P2P sync/co
   ```
 - **Android**: JDK 17, Android SDK & NDK, and Rust targets:
   ```bash
-  rustup target add aarch64-linux-android armv7-linux-android i686-linux-android x86_64-linux-android
+  rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
   ```
 - **iOS** (macOS only): Xcode, CocoaPods, and:
   ```bash
@@ -46,7 +46,7 @@ Outputs are written to `src-tauri/target/release/bundle/` (`.deb`, `.rpm`, `.App
 ### Android
 
 ```bash
-bun run tauri android build -- --apk
+bun run tauri android build --apk
 ```
 
 For signed release builds, create `src-tauri/gen/android/keystore.properties` (gitignored):

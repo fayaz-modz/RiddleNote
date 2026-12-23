@@ -83,7 +83,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-android,i686-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
@@ -106,7 +106,7 @@ jobs:
           storeFile=$RUNNER_TEMP/keystore.jks
           EOF
       - name: Build APK
-        run: bun run tauri android build -- --apk
+        run: bun run tauri android build --apk
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
