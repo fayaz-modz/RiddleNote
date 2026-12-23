@@ -112,11 +112,39 @@ export interface PluginExplorerMenuManifest {
   section?: "new" | "actions";
 }
 
+export type PluginHotkeyScope = "global" | "editor" | "self" | `plugin:${string}`;
+
 export interface PluginCommandManifest {
   id: string;
   label: string;
   shortcut?: string;
+  category?: string;
+  scope?: PluginHotkeyScope;
   keywords?: string;
+}
+
+export interface PluginHotkeyRegistration {
+  id: string;
+  label: string;
+  defaultHotkey?: string;
+  category?: string;
+  scope?: PluginHotkeyScope;
+  keywords?: string;
+  allowInInputs?: boolean;
+  run: () => void | boolean | Promise<void>;
+}
+
+export interface PluginHotkeysApi {
+  register: (def: PluginHotkeyRegistration) => () => void;
+  list: () => Array<{
+    id: string;
+    label: string;
+    scope: string;
+    hotkey: string;
+    defaultHotkey?: string;
+    conflict: boolean;
+    overrides: string[];
+  }>;
 }
 
 export type PluginViewPlacement = "main-tab" | "right-sidebar" | "left-ribbon" | "command";
@@ -250,6 +278,7 @@ export interface PluginContext {
   db: PluginDbApi;
   notify: PluginNotifyApi;
   nav: PluginNavApi;
+  hotkeys: PluginHotkeysApi;
 }
 
 export interface PluginManifest {

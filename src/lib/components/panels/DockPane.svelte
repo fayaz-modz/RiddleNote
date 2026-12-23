@@ -1056,6 +1056,7 @@
           attachmentsFolder={ctx.settings.attachmentsFolder}
           imagePasteLocation={ctx.settings.imagePasteLocation}
           allowInlineJs={ctx.settings.allowInlineJs}
+          vimMode={Boolean(ctx.settings.vimMode)}
           deviceName={ctx.deviceName}
           vaultEntries={ctx.entries}
           vaultIndex={ctx.index}

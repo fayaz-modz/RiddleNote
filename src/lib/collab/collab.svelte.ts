@@ -401,12 +401,16 @@ export async function syncCollabShare(vaultPath: string, shareId: string) {
       res.mergedFiles.length +
       (res.pushedFiles?.length ?? 0) +
       res.conflictFiles.length;
-    collabStore.status =
-      total > 0
-        ? `Synced ${res.updatedFiles.length} down, ${res.pushedFiles?.length ?? 0} up, ${res.mergedFiles.length} merged`
-        : `Synced (${res.peersContacted} peer${res.peersContacted === 1 ? "" : "s"})`;
-    if (res.errors.length > 0 && res.peersContacted === 0) {
-      collabStore.status = `Sync offline: ${res.errors[0]}`;
+    if (res.errors.length > 0) {
+      collabStore.status =
+        res.peersContacted === 0
+          ? `Sync offline: ${res.errors[0]}`
+          : `Sync warning (${res.errors.length}): ${res.errors[0]}`;
+    } else {
+      collabStore.status =
+        total > 0
+          ? `Synced ${res.updatedFiles.length} down, ${res.pushedFiles?.length ?? 0} up, ${res.mergedFiles.length} merged`
+          : `Synced (${res.peersContacted} peer${res.peersContacted === 1 ? "" : "s"})`;
     }
     return res;
   } finally {

@@ -115,8 +115,11 @@ export const CORE_PLUGINS: PluginManifest[] = [
     ],
     codeBlocks: ["excalidraw"],
     load: async () => {
-      await ensureStaticPluginStyle("excalidraw", "/plugins/excalidraw/styles.css");
-      const res = await fetch("/plugins/excalidraw/main.js");
+      const bust = import.meta.env.DEV ? `?t=${Date.now()}` : "";
+      await ensureStaticPluginStyle("excalidraw", `/plugins/excalidraw/styles.css${bust}`);
+      const res = await fetch(`/plugins/excalidraw/main.js${bust}`, {
+        cache: import.meta.env.DEV ? "no-store" : "default",
+      });
       if (!res.ok) throw new Error(`Failed to fetch Excalidraw bundle (${res.status})`);
       const code = await res.text();
       const blob = new Blob([code], { type: "application/javascript" });

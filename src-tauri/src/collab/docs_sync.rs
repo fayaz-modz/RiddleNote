@@ -344,15 +344,28 @@ impl CollabEngine {
                 return;
             };
             let mut pending = false;
-            let mut debounce = tokio::time::interval(Duration::from_millis(250));
+            let mut debounce = tokio::time::interval(Duration::from_millis(2000));
             debounce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     ev = stream.next() => {
                         match ev {
-                            Some(Ok(LiveEvent::InsertRemote { from, content_status, .. })) => {
+                            Some(Ok(LiveEvent::InsertRemote { from, entry, content_status, .. })) => {
                                 engine.mark_peer_online(&app_clone, Some(&vp), &from.to_string(), None).await;
-                                if matches!(content_status, iroh_docs::ContentStatus::Complete) {
+                                let key_str = String::from_utf8_lossy(entry.key()).to_string();
+                                let is_open_crdt = if let Some(rel) = key_str.strip_prefix(PREFIX_CRDT) {
+                                    engine
+                                        .inner
+                                        .presence
+                                        .lock()
+                                        .await
+                                        .get(&sid)
+                                        .map(|open_rel| open_rel == rel)
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                if !is_open_crdt && matches!(content_status, iroh_docs::ContentStatus::Complete) {
                                     pending = true;
                                 }
                             }
@@ -496,9 +509,31 @@ impl CollabEngine {
 
     /// Flush all open `yrs::Doc` states that have un-published edits into `iroh-docs`.
     pub(crate) async fn flush_dirty_crdt_docs(&self, app: &AppHandle) {
+        let now = now_unix_secs();
+        let presence_snapshot = self.inner.presence.lock().await.clone();
         let dirty: Vec<(String, String, String)> = {
             let mut set = self.inner.dirty_crdt_docs.lock().await;
-            set.drain().collect()
+            let mut last_flush = self.inner.last_crdt_flush.lock().await;
+            let all: Vec<(String, String, String)> = set.drain().collect();
+            let mut ready = Vec::new();
+            for key in all {
+                // During active live collab (file open locally), peers already receive
+                // incremental Yjs deltas in real time. Checkpoint full Yjs state to
+                // iroh_docs only every 15s (vs 5s offline) to avoid full-file sync storms.
+                let is_open_live = presence_snapshot
+                    .get(&key.1)
+                    .map(|open_rel| open_rel == &key.2)
+                    .unwrap_or(false);
+                let interval_secs = if is_open_live { 15 } else { 5 };
+                let prev = last_flush.get(&key).copied().unwrap_or(0);
+                if now.saturating_sub(prev) < interval_secs {
+                    set.insert(key);
+                } else {
+                    last_flush.insert(key.clone(), now);
+                    ready.push(key);
+                }
+            }
+            ready
         };
         for (vault_path, share_id, rel_path) in dirty {
             let Ok((doc, share)) = self.ensure_share_doc(app, &vault_path, &share_id).await else {

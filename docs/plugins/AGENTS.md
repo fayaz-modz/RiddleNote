@@ -20,7 +20,9 @@ Read this before creating or modifying a RiddleNote plugin repository.
    - Use `ctx.settings.load()` / `ctx.settings.save(partial)` for plugin settings.
 5. **Respect theme tokens**: Use `var(--ui-background)`, `var(--ui-foreground)`, `var(--ui-border)`, and `var(--rn-accent)`. Never hardcode `#fff` / `#000` backgrounds or text colors.
 6. **Cancel async search work**: In `search(query, providerId, ctx, signal)`, check `signal?.aborted` before returning or mutating state.
-7. **Keep files modular**: Avoid giant monolithic files; bundle to `main.js` as a build step.
+7. **Guard Custom Element `rnContext` setters**: Only re-render your React/Vue/Solid root when `vaultPath`, `relPath`, or `theme` changes — never on `content` echoes from your own `onChange`.
+8. **Batch CRDT & defer disk writes**: Wrap multi-element Yjs mutations in `ydoc.transact()`, avoid storing full growing arrays (e.g. pen strokes) in `Y.Map` on every frame (flush on `pointerup`), skip stale cursor replay backlogs, and defer `ctx.onChange` until gesture end.
+9. **Keep files modular**: Avoid giant monolithic files; bundle to `main.js` (and optional `styles.css`) as a build step.
 
 ## Verification Checklist
 

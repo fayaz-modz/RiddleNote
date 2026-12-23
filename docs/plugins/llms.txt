@@ -13,7 +13,11 @@
 - Custom file editors: `fileHandlers` + `editorComponent` or `editorWebComponent`.
 - Raycast-style quick search (`Ctrl+P`): `searchProviders` (`prefix`, `exclusive`, `minChars`) + `search(query, providerId, ctx, signal)` + `onSearchSelect`.
 - Context menus: `explorerMenus` (left sidebar), `sidebarMenus` (right sidebar), `editorMenus` (`when: "selection" | "no-selection" | "always"`).
-- Settings inside Community plugins: `hasSettings: true` + `mountSettings(container, ctx)`.
+- Hotkeys: declarative `commands` / `views` (with optional `shortcut`, `category`, `scope: "global" | "editor" | "self" | "plugin:<id>"`) are auto-registered in **Settings → Hotkeys** without loading plugin JS (defaults only claim unused keys in their scope; `"self"` overrides global only when focused inside the plugin). Runtime hook: `ctx.hotkeys.register(...)` and `ctx.hotkeys.list()`.
+- Settings inside Core/Community plugins: `hasSettings: true` + `mountSettings(container, ctx)`. Core plugins (`tier: "core"`) are non-uninstallable; community plugins support Import / Remove.
+- Styles: optional `styles.css` (or `manifest.styles`), auto-injected on load and removed on unload.
+- Loading: read via Rust `read_plugin_file` and imported lazily as ESM `blob:` URLs (desktop & Android safe).
+- Live collab best practices: atomic `ydoc.transact()`, awareness auto-bridged on dedicated `cursor_conns` pool, skip stale cursor sample backlogs, flush large growing strokes on `pointerup`, guard Custom Element `rnContext` against `content` echoes.
 - Navigation: `ctx.nav.{openNote, openPluginView, openSettings, openPluginSettings}`.
 - Notifications: `ctx.notify.{info, success, warning, error, dismiss}`.
 - Databases: `ctx.db.shared(relPath)` (synced `.rdb`) vs `ctx.db.local(name)` (unsynced `.local.db`).

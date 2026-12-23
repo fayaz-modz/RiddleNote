@@ -37,6 +37,21 @@ use super::{
 };
 
 impl CollabEngine {
+    pub(crate) async fn load_collab_file_hot(&self, vault_path: &str) -> Result<CollabFileState, String> {
+        let now = now_unix_secs();
+        {
+            let guard = self.inner.hot_collab_cache.lock().await;
+            if let Some((ref vp, ts, ref state)) = *guard {
+                if vp == vault_path && now.saturating_sub(ts) < 2 {
+                    return Ok(state.clone());
+                }
+            }
+        }
+        let state = load_collab_file(vault_path)?;
+        *self.inner.hot_collab_cache.lock().await = Some((vault_path.to_string(), now, state.clone()));
+        Ok(state)
+    }
+
     pub(crate) async fn share_sync_lock(&self, vault_path: &str, share_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.inner.share_sync_locks.lock().await;
         locks
@@ -180,6 +195,113 @@ impl CollabEngine {
         }
     }
 
+    pub(super) async fn get_sync_conn(
+        &self,
+        node: &IrohNode,
+        peer: EndpointId,
+        timeout_ms: u64,
+    ) -> Result<Connection, String> {
+        {
+            let conns = self.inner.sync_conns.lock().await;
+            if let Some(existing) = conns.get(&peer) {
+                if existing.close_reason().is_none() {
+                    return Ok(existing.clone());
+                }
+            }
+        }
+        let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
+        let conn = match tokio::time::timeout(Duration::from_millis(timeout_ms), connect_fut).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return Err(format!("Connect failed: {e}")),
+            Err(_) => return Err("Peer connect timed out".to_string()),
+        };
+        self.inner.sync_conns.lock().await.insert(peer, conn.clone());
+        Ok(conn)
+    }
+
+    pub(super) async fn send_cursor_datagram(
+        &self,
+        node: &IrohNode,
+        peer: EndpointId,
+        msg: &GossipMessage,
+    ) {
+        let Ok(bytes) = serde_json::to_vec(msg) else {
+            return;
+        };
+        // Respect QUIC datagram MTU so oversized drafts simply drop instead of stalling.
+        if let Some(conn) = self
+            .inner
+            .cursor_conns
+            .lock()
+            .await
+            .get(&peer)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+        {
+            if let Some(max_sz) = conn.max_datagram_size() {
+                if bytes.len() > max_sz {
+                    return;
+                }
+            }
+            if conn.send_datagram(bytes.into()).is_ok() {
+                return;
+            }
+            self.inner.cursor_conns.lock().await.remove(&peer);
+            return;
+        }
+        let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
+        if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_millis(800), connect_fut).await {
+            if c.max_datagram_size().map(|m| bytes.len() <= m).unwrap_or(true) {
+                let _ = c.send_datagram(bytes.into());
+            }
+            self.inner.cursor_conns.lock().await.insert(peer, c);
+        }
+    }
+
+    pub(super) async fn send_request_with_timeout_pooled(
+        &self,
+        node: &IrohNode,
+        peer: EndpointId,
+        req: &SyncWireRequest,
+        timeout_ms: u64,
+    ) -> Result<SyncWireResponse, String> {
+        let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+        for attempt in 0..2 {
+            let conn = self.get_sync_conn(node, peer, timeout_ms).await?;
+            let res = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| format!("Stream open failed: {e}"))?;
+                send.write_all(&req_bytes)
+                    .await
+                    .map_err(|e| format!("Write failed: {e}"))?;
+                send.finish().map_err(|e| format!("Finish failed: {e}"))?;
+                let resp_bytes = recv
+                    .read_to_end(16 * 1024 * 1024)
+                    .await
+                    .map_err(|e| format!("Read failed: {e}"))?;
+                serde_json::from_slice::<SyncWireResponse>(&resp_bytes)
+                    .map_err(|e| format!("Invalid response: {e}"))
+            })
+            .await;
+            match res {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(e)) => {
+                    self.inner.sync_conns.lock().await.remove(&peer);
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+                Err(_) => {
+                    self.inner.sync_conns.lock().await.remove(&peer);
+                    return Err("Peer request timed out".to_string());
+                }
+            }
+        }
+        Err("Peer request failed".to_string())
+    }
+
     pub(super) async fn send_request_with_timeout(
         node: &IrohNode,
         peer: EndpointId,
@@ -222,6 +344,13 @@ impl CollabEngine {
         Self::send_request_with_timeout(node, peer, req, 15_000).await
     }
 
+    pub(crate) async fn force_rejoin_share(&self, app: &AppHandle, share: &ShareEntry) {
+        self.inner.topics.lock().await.remove(&share.topic_id);
+        self.inner.joined_topic_peers.lock().await.remove(&share.topic_id);
+        self.inner.gossip_neighbors.lock().await.remove(&share.topic_id);
+        let _ = self.ensure_topic_sender(app, share).await;
+    }
+
     pub(crate) async fn ensure_topic_sender(
         &self,
         app: &AppHandle,
@@ -235,21 +364,49 @@ impl CollabEngine {
         };
 
         if let Some(sender) = existing_sender {
-            let mut new_peers = Vec::new();
-            {
-                let mut joined = self.inner.joined_topic_peers.lock().await;
-                let set = joined.entry(share.topic_id.clone()).or_default();
-                for p in peer_ids {
-                    if set.insert(p) {
-                        new_peers.push(p);
+            let now = now_unix_secs();
+            let has_neighbors = self
+                .inner
+                .gossip_neighbors
+                .lock()
+                .await
+                .get(&share.topic_id)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            let last_rx = self
+                .inner
+                .last_topic_rx
+                .lock()
+                .await
+                .get(&share.topic_id)
+                .copied()
+                .unwrap_or(0);
+            let stale_no_neighbors = !has_neighbors && now.saturating_sub(last_rx) > 12;
+            if stale_no_neighbors {
+                self.inner.topics.lock().await.remove(&share.topic_id);
+                self.inner.joined_topic_peers.lock().await.remove(&share.topic_id);
+                self.inner.gossip_neighbors.lock().await.remove(&share.topic_id);
+            } else {
+                let mut new_peers = Vec::new();
+                {
+                    let mut joined = self.inner.joined_topic_peers.lock().await;
+                    let set = joined.entry(share.topic_id.clone()).or_default();
+                    for p in &peer_ids {
+                        if set.insert(*p) || !has_neighbors {
+                            new_peers.push(*p);
+                        }
                     }
                 }
+                if !new_peers.is_empty() {
+                    let s = sender.lock().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        s.join_peers(new_peers),
+                    )
+                    .await;
+                }
+                return Ok(sender);
             }
-            if !new_peers.is_empty() {
-                let s = sender.lock().await;
-                let _ = s.join_peers(new_peers).await;
-            }
-            return Ok(sender);
         }
 
         let topic_id = parse_topic_id(&share.topic_id)?;
@@ -276,13 +433,30 @@ impl CollabEngine {
         let app_clone = app.clone();
         let engine = self.clone();
         let topic_hex = share.topic_id.clone();
+        let my_sender = sender_arc.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(item) = receiver.next().await {
+                let is_current = {
+                    let topics = engine.inner.topics.lock().await;
+                    topics
+                        .get(&topic_hex)
+                        .map(|cur| Arc::ptr_eq(cur, &my_sender))
+                        .unwrap_or(false)
+                };
+                if !is_current {
+                    return;
+                }
                 let Ok(event) = item else {
                     break;
                 };
                 match event {
                     GossipEvent::NeighborUp(peer) => {
+                        engine
+                            .inner
+                            .last_topic_rx
+                            .lock()
+                            .await
+                            .insert(topic_hex.clone(), now_unix_secs());
                         engine
                             .inner
                             .gossip_neighbors
@@ -302,16 +476,40 @@ impl CollabEngine {
                         }
                     }
                     GossipEvent::Received(msg) => {
+                        engine
+                            .inner
+                            .last_topic_rx
+                            .lock()
+                            .await
+                            .insert(topic_hex.clone(), now_unix_secs());
                         if let Ok(gossip_msg) = serde_json::from_slice::<GossipMessage>(&msg.content) {
-                            engine.handle_live_message(&app_clone, gossip_msg).await;
+                            let eng = engine.clone();
+                            let app_c = app_clone.clone();
+                            tauri::async_runtime::spawn(async move {
+                                eng.handle_live_message(&app_c, gossip_msg).await;
+                            });
                         }
                     }
                     _ => {}
                 }
             }
-            engine.inner.topics.lock().await.remove(&topic_hex);
-            engine.inner.joined_topic_peers.lock().await.remove(&topic_hex);
-            engine.inner.gossip_neighbors.lock().await.remove(&topic_hex);
+            let should_clear = {
+                let mut topics = engine.inner.topics.lock().await;
+                if topics
+                    .get(&topic_hex)
+                    .map(|cur| Arc::ptr_eq(cur, &my_sender))
+                    .unwrap_or(false)
+                {
+                    topics.remove(&topic_hex);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_clear {
+                engine.inner.joined_topic_peers.lock().await.remove(&topic_hex);
+                engine.inner.gossip_neighbors.lock().await.remove(&topic_hex);
+            }
         });
 
         Ok(sender_arc)
@@ -322,15 +520,37 @@ impl CollabEngine {
             return;
         };
         let is_ephemeral = matches!(msg, GossipMessage::Awareness { .. });
+        // Ephemeral live state (cursors, selections, draft strokes) uses true
+        // unreliable UDP-style QUIC datagrams — zero backlog, zero gossip queue,
+        // zero head-of-line blocking, safe to drop frames.
+        if is_ephemeral {
+            let peers = Self::peer_ids_for_share(share, &node.node_id_str);
+            for peer in peers {
+                let eng = self.clone();
+                let node_c = node.clone();
+                let msg_c = msg.clone();
+                tauri::async_runtime::spawn(async move {
+                    eng.send_cursor_datagram(&node_c, peer, &msg_c).await;
+                });
+            }
+            return;
+        }
         let also_direct = matches!(
             msg,
-            GossipMessage::DbCursor { .. } | GossipMessage::DocUpdate { .. }
+            GossipMessage::DbCursor { .. }
+                | GossipMessage::DocUpdate { .. }
+                | GossipMessage::Presence { .. }
         );
         let mut gossip_sent = false;
         if let Ok(sender_arc) = self.ensure_topic_sender(app, share).await {
             if let Ok(bytes) = serde_json::to_vec(&msg) {
                 let sender = sender_arc.lock().await;
-                if sender.broadcast(bytes.into()).await.is_ok() {
+                let bres = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    sender.broadcast(bytes.into()),
+                )
+                .await;
+                if matches!(bres, Ok(Ok(()))) {
                     let has_neighbors = self
                         .inner
                         .gossip_neighbors
@@ -345,10 +565,10 @@ impl CollabEngine {
                 }
             }
         }
-        // Never spawn unbounded direct QUIC streams for 30fps ephemeral cursor updates.
-        // For durable DocUpdate/DbCursor, cap concurrent direct sends so continuous pen
-        // strokes can never exhaust Iroh streams or stall the endpoint.
-        if (also_direct || !gossip_sent) && !is_ephemeral {
+        // Durable messages + Presence ride the pooled SYNC_ALPN QUIC connection
+        // (zero handshake storm). Ephemeral cursors stay on gossip with a 1-slot
+        // pooled fallback when gossip has no live neighbors.
+        if also_direct || !gossip_sent {
             static DIRECT_LIVE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
                 std::sync::OnceLock::new();
             let sem = DIRECT_LIVE_SEM.get_or_init(|| tokio::sync::Semaphore::new(4));
@@ -358,28 +578,15 @@ impl CollabEngine {
                 let Ok(permit) = sem.try_acquire() else {
                     break;
                 };
+                let eng = self.clone();
                 let node_c = node.clone();
                 let req_c = req.clone();
                 tauri::async_runtime::spawn(async move {
                     let _permit = permit;
-                    let _ = Self::send_request_with_timeout(&node_c, peer, &req_c, 2_500).await;
+                    let _ = eng
+                        .send_request_with_timeout_pooled(&node_c, peer, &req_c, 2_500)
+                        .await;
                 });
-            }
-        } else if !gossip_sent && is_ephemeral {
-            // Only send a direct cursor packet if there is a free slot and gossip has no neighbors.
-            static DIRECT_CURSOR_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
-                std::sync::OnceLock::new();
-            let sem = DIRECT_CURSOR_SEM.get_or_init(|| tokio::sync::Semaphore::new(1));
-            if let Ok(permit) = sem.try_acquire() {
-                let peers = Self::peer_ids_for_share(share, &node.node_id_str);
-                let req = SyncWireRequest::LiveMsg { msg };
-                if let Some(peer) = peers.into_iter().next() {
-                    let node_c = node.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _permit = permit;
-                        let _ = Self::send_request_with_timeout(&node_c, peer, &req, 1_500).await;
-                    });
-                }
             }
         }
     }
@@ -431,7 +638,7 @@ impl CollabEngine {
                 let Some(vp) = vault_path else {
                     return;
                 };
-                if let Ok(state) = load_collab_file(&vp) {
+                if let Ok(state) = self.load_collab_file_hot(&vp).await {
                     let Some(share) = state.shares.iter().find(|s| s.id == share_id) else {
                         return;
                     };
@@ -440,6 +647,7 @@ impl CollabEngine {
                     }
                     self.mark_peer_online(app, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
                         .await;
+                    let mut did_change = false;
                     if let Ok(bytes) = BASE64.decode(&update_b64) {
                         let key = (vp.clone(), share_id.clone(), clean_p.clone());
                         let changed = {
@@ -449,9 +657,13 @@ impl CollabEngine {
                                 .or_insert_with(|| new_device_doc(&local_id, &share_id, &clean_p));
                             crdt::apply_updates(doc, &[bytes]).0
                         };
+                        did_change = changed;
                         if changed {
                             self.inner.dirty_crdt_docs.lock().await.insert(key);
                         }
+                    }
+                    if !did_change {
+                        return;
                     }
                 }
                 let _ = app.emit(
@@ -474,7 +686,7 @@ impl CollabEngine {
                     return;
                 }
                 if let Some(ref vp) = vault_path {
-                    if let Ok(state) = load_collab_file(vp) {
+                    if let Ok(state) = self.load_collab_file_hot(vp).await {
                         if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
                             let allowed = sender_id == share.owner_node_id
                                 || share.peers.iter().any(|p| p.node_id == sender_id);
@@ -522,13 +734,22 @@ impl CollabEngine {
                         }
                     }
                 }
+                let clean_p = clean_rel(&rel_path);
                 self.mark_peer_online(
                     app,
                     vault_path.as_deref(),
                     &sender_id,
-                    Some((&share_id, &clean_rel(&rel_path))),
+                    Some((&share_id, &clean_p)),
                 )
                 .await;
+                let _ = app.emit(
+                    "collab-presence",
+                    serde_json::json!({
+                        "shareId": share_id,
+                        "relPath": clean_p,
+                        "senderId": sender_id,
+                    }),
+                );
             }
             GossipMessage::DbOps {
                 share_id,

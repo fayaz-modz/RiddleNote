@@ -11,6 +11,8 @@
     "description": { "type": "string" },
     "author": { "type": "string" },
     "main": { "type": "string", "default": "main.js" },
+    "styles": { "type": "string", "default": "styles.css" },
+    "tier": { "enum": ["core", "community"], "default": "community" },
     "defaultEnabled": { "type": "boolean", "default": true },
     "idleUnloadMs": { "type": "number", "minimum": 0 },
     "hasSettings": { "type": "boolean", "default": false },

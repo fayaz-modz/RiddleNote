@@ -30,6 +30,8 @@
   import { createRiddlenoteAutocomplete } from "$lib/editor/autocomplete";
   import { createMarkdownFoldingExtension } from "$lib/editor/folding";
   import { createSyntaxHighlightExtension } from "$lib/editor/highlight";
+  import { createVimExtension, setVimSaveHandler } from "$lib/editor/vim";
+  import { hotkeyRegistry } from "$lib/hotkeys/registry.svelte";
   import {
     ArrowClockwise,
     ArrowCounterClockwise,
@@ -152,6 +154,7 @@
     attachmentsFolder?: string;
     imagePasteLocation?: "attachments" | "same-folder";
     allowInlineJs?: boolean;
+    vimMode?: boolean;
     deviceName?: string;
     vaultEntries?: VaultEntry[];
     vaultIndex?: VaultIndex;
@@ -177,6 +180,7 @@
     attachmentsFolder = "attachments",
     imagePasteLocation = "same-folder",
     allowInlineJs = false,
+    vimMode = false,
     deviceName = "",
     vaultEntries = [],
     vaultIndex,
@@ -726,6 +730,7 @@
   const modeCompartment = new Compartment();
   const themeCompartment = new Compartment();
   const collabCompartment = new Compartment();
+  const vimCompartment = new Compartment();
   const setFrontmatterEffect = StateEffect.define<{ prev: string; next: string }>();
 
   const COLLAB_PALETTE = [
@@ -1497,6 +1502,7 @@
         }),
         themeCompartment.of(editorTheme(untrack(() => colorScheme === "dark"))),
         collabCompartment.of([]),
+        vimCompartment.of(untrack(() => (vimMode ? createVimExtension() : []))),
         remoteTableCaretsExtension,
         modeCompartment.of([
           EditorView.editable.of(!initialPreview),
@@ -1564,15 +1570,22 @@
             },
           ])
         ),
-        keymap.of([
-          {
-            key: "Mod-s",
-            run: () => {
-              flushPendingChange();
-              onSave();
-              return true;
+        Prec.high(
+          EditorView.domEventHandlers({
+            keydown: (event, view) => hotkeyRegistry.dispatchEditor(event, view),
+            focus: () => {
+              hotkeyRegistry.setHostHandlers({
+                getActiveEditorView: () => cmView,
+              });
+              setVimSaveHandler(() => {
+                flushPendingChange();
+                onSave();
+              });
+              return false;
             },
-          },
+          })
+        ),
+        keymap.of([
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
@@ -1820,6 +1833,20 @@
     cmView.dispatch({
       effects: themeCompartment.reconfigure(editorTheme(dark)),
     });
+  });
+
+  $effect(() => {
+    const enabled = vimMode;
+    if (!cmView) return;
+    cmView.dispatch({
+      effects: vimCompartment.reconfigure(enabled ? createVimExtension() : []),
+    });
+    if (enabled) {
+      setVimSaveHandler(() => {
+        flushPendingChange();
+        onSave();
+      });
+    }
   });
 
   $effect(() => {

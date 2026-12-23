@@ -7,6 +7,7 @@ import {
   unregisterPluginSettings,
 } from "$lib/settings/pluginSettings";
 import type { SettingsDeviceId } from "$lib/settings/layeredSettings";
+import { hotkeyRegistry, normalizeHotkey } from "$lib/hotkeys/registry.svelte";
 import { createPluginDbApi } from "./dbBridge";
 import { CORE_PLUGINS } from "./corePlugins";
 import { discoverDiskPlugins } from "./diskLoader";
@@ -205,6 +206,41 @@ class PluginManager {
         dismiss: (id) => dismissPluginNotification(id),
       },
       nav: pluginNav,
+      hotkeys: {
+        register: (def) => {
+          const id = `plugin:${pluginId}:${def.id}`;
+          const manifest = this.manifestMap.get(pluginId);
+          const resolvedScope =
+            def.scope === "self" ? (`plugin:${pluginId}` as const) : (def.scope ?? "global");
+          const unreg = hotkeyRegistry.registerPlugin({
+            id,
+            label: def.label,
+            category: def.category ?? `Plugin: ${manifest?.name ?? pluginId}`,
+            source: "plugin",
+            scope: resolvedScope,
+            defaultHotkey: normalizeHotkey(def.defaultHotkey) || undefined,
+            pluginId,
+            pluginName: manifest?.name ?? pluginId,
+            keywords: def.keywords,
+            allowInInputs: def.allowInInputs,
+            run: def.run,
+          });
+          disposers.push(unreg);
+          return unreg;
+        },
+        list: () =>
+          hotkeyRegistry.resolved
+            .filter((entry) => entry.pluginId === pluginId)
+            .map((entry) => ({
+              id: entry.id.slice(`plugin:${pluginId}:`.length),
+              label: entry.label,
+              scope: entry.scope,
+              hotkey: entry.hotkey,
+              defaultHotkey: entry.defaultHotkey,
+              conflict: entry.conflicts.length > 0,
+              overrides: entry.overrides.map((o) => o.label),
+            })),
+      },
     };
   }
 
@@ -303,6 +339,7 @@ class PluginManager {
       rt.idleTimer = null;
     }
     this.runtimes.delete(pluginId);
+    hotkeyRegistry.clearPluginRuntime(pluginId);
     const nextLoaded = { ...this.loadedIds };
     delete nextLoaded[pluginId];
     this.loadedIds = nextLoaded;

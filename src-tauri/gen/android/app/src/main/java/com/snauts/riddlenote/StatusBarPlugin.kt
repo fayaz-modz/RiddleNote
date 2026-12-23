@@ -2,6 +2,8 @@ package com.snauts.riddlenote
 
 import android.app.Activity
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -23,6 +25,22 @@ class StatusBarPlugin(private val activity: Activity) : Plugin(activity) {
       val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
       controller.isAppearanceLightStatusBars = !dark
       controller.isAppearanceLightNavigationBars = !dark
+    }
+    invoke.resolve(JSObject())
+  }
+
+  @Command
+  fun setSystemBarsHidden(invoke: Invoke) {
+    val hidden = invoke.getArgs().optBoolean("hidden", false)
+    activity.runOnUiThread {
+      val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+      if (hidden) {
+        controller.systemBarsBehavior =
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+      } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+      }
     }
     invoke.resolve(JSObject())
   }

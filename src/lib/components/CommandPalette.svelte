@@ -25,6 +25,7 @@
     runPluginSearchSelect,
     type PluginSearchResultEntry,
   } from "$lib/plugins/contributions";
+  import { hotkeyRegistry } from "$lib/hotkeys/registry.svelte";
   import { pluginManager } from "$lib/plugins/manager.svelte";
 
   interface Props {
@@ -42,22 +43,30 @@
   }: Props = $props();
 
   const baseActions = [
-    { value: "action:new-note", label: "New note", shortcut: "mod+n" },
-    { value: "action:new-typst", label: "New Typst file", shortcut: "", plugin: "typst" },
-    { value: "action:typst-init", label: "Typst: Init template (@preview/…)", shortcut: "", plugin: "typst" },
-    { value: "action:new-database", label: "New database", shortcut: "" },
-    { value: "action:settings", label: "Open settings", shortcut: "mod+," },
-    { value: "action:toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
-    { value: "action:graph", label: "Open local graph", shortcut: "" },
-    { value: "action:global-graph", label: "Open global graph", shortcut: "" },
-    { value: "action:links", label: "Open links panel", shortcut: "" },
-    { value: "action:tags", label: "Open tags panel", shortcut: "" },
-    { value: "action:properties", label: "Open all properties", shortcut: "" },
-    { value: "action:save-layout-preset", label: "Save current layout as preset…", shortcut: "" },
-    { value: "action:reset-layout", label: "Reset layout to default", shortcut: "" },
+    { value: "action:new-note", label: "New note", hotkeyId: "app:new-note" },
+    { value: "action:new-typst", label: "New Typst file", hotkeyId: "", plugin: "typst" },
+    { value: "action:typst-init", label: "Typst: Init template (@preview/…)", hotkeyId: "", plugin: "typst" },
+    { value: "action:new-database", label: "New database", hotkeyId: "app:new-database" },
+    { value: "action:daily-note", label: "Open daily note", hotkeyId: "app:daily-note" },
+    { value: "action:settings", label: "Open settings", hotkeyId: "app:open-settings" },
+    { value: "action:hotkeys", label: "Open hotkey settings", hotkeyId: "app:open-hotkeys" },
+    { value: "action:toggle-theme", label: "Toggle light / dark theme", hotkeyId: "app:toggle-theme" },
+    { value: "action:toggle-fullscreen", label: "Toggle fullscreen mode", hotkeyId: "app:toggle-fullscreen" },
+    { value: "action:graph", label: "Open local graph", hotkeyId: "app:open-graph" },
+    { value: "action:global-graph", label: "Open global graph", hotkeyId: "app:open-global-graph" },
+    { value: "action:links", label: "Open links panel", hotkeyId: "app:open-links" },
+    { value: "action:tags", label: "Open tags panel", hotkeyId: "app:open-tags" },
+    { value: "action:properties", label: "Open all properties", hotkeyId: "app:open-properties" },
+    { value: "action:save-layout-preset", label: "Save current layout as preset…", hotkeyId: "app:save-layout-preset" },
+    { value: "action:reset-layout", label: "Reset layout to default", hotkeyId: "app:reset-layout" },
   ];
   const actions = $derived(
-    baseActions.filter((a) => !a.plugin || pluginManager.isEnabled(a.plugin))
+    baseActions
+      .filter((a) => !a.plugin || pluginManager.isEnabled(a.plugin))
+      .map((a) => ({
+        ...a,
+        shortcut: a.hotkeyId ? hotkeyRegistry.getHotkey(a.hotkeyId) : "",
+      }))
   );
   let searchQuery = $state("");
   let pluginResults = $state<PluginSearchResultEntry[]>([]);
@@ -197,8 +206,8 @@
             {#each pluginViews as view (`pv:${view.pluginId}:${view.id}`)}
               <CommandItem value={`plugin-view:${view.pluginId}:${view.id}`}>
                 <span>{view.title}</span>
-                {#if view.shortcut}
-                  <CommandShortcut keys={view.shortcut} />
+                {#if hotkeyRegistry.getHotkey(`plugin-view:${view.pluginId}:${view.id}`)}
+                  <CommandShortcut keys={hotkeyRegistry.getHotkey(`plugin-view:${view.pluginId}:${view.id}`)} />
                 {:else}
                   <span class="rn-command-hint">{view.pluginName}</span>
                 {/if}
@@ -207,8 +216,8 @@
             {#each pluginCommands as cmd (`${cmd.pluginId}:${cmd.id}`)}
               <CommandItem value={`plugin:${cmd.pluginId}:${cmd.id}`}>
                 <span>{cmd.label}</span>
-                {#if cmd.shortcut}
-                  <CommandShortcut keys={cmd.shortcut} />
+                {#if hotkeyRegistry.getHotkey(`plugin:${cmd.pluginId}:${cmd.id}`)}
+                  <CommandShortcut keys={hotkeyRegistry.getHotkey(`plugin:${cmd.pluginId}:${cmd.id}`)} />
                 {:else}
                   <span class="rn-command-hint">{cmd.pluginName}</span>
                 {/if}

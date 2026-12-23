@@ -42,8 +42,10 @@ interface RiddleNotePluginApiHost {
 | `codeBlocks?` | `string[]` | Custom fenced code block languages (e.g. `["mychart"]`). |
 | `events?` | `PluginEventName[]` | Declarative lifecycle event subscriptions. |
 | `schedules?` | `PluginScheduleManifest[]` | Lazy interval/cron background jobs. |
-| `hasSettings?` | `boolean` | Shows a **Settings** button inside Community plugins and lazily mounts `mountSettings`. |
+| `hasSettings?` | `boolean` | Shows a **Settings** button inside Core/Community plugins and lazily mounts `mountSettings`. |
+| `tier?` | `"core" \| "community"` | Maintained built-in (`core`, not uninstallable) vs third-party (`community`, default). |
 | `main?` | `string` | ESM entry filename (defaults to `"main.js"`). |
+| `styles?` | `string` | Optional CSS filename (defaults to `"styles.css"`), auto-injected on load and removed on unload. |
 
 ## `PluginContext`
 
@@ -57,6 +59,10 @@ Passed to `activate`, `mountView`, `mountSettings`, and all `on*` hooks:
 - `db.local(name?)` — unsynced raw SQLite database in `.riddlenote/plugins/<id>/local/<name>.local.db` (`query`, `exec`, `batch`).
 - `sync` — `getShareForPath`, `getPeers`, `broadcast(shareId, channel, payload)`, `onMessage(channel, handler)`.
 - `crdt` — `openSession({ vaultPath, relPath, seedContent?, mode, localNodeId, deviceName })`.
+  - Wrap multi-element edits in `ydoc.transact(() => { ... })` so peers receive them as one atomic update.
+  - Any `session.awareness.setLocalStateField(...)` call automatically broadcasts over Iroh via a dedicated isolated `cursor_conns` QUIC pool (no handshake storms, unaffected by background sync/saves).
+  - For live collaborative editors, send latest cursor position only (skip stale sample backlogs) and avoid writing large growing arrays (e.g. freehand stroke points) into `Y.Map` on every frame — flush once on `pointerup`.
+  - Note: RiddleNote automatically uses the real `localNodeId` for awareness identity even if a plugin omits it.
 - `notify` — `info`, `success`, `warning`, `error`, `dismiss` (supports `{ title, durationMs, actionLabel, onAction }`).
 - `nav` — `openNote(relPath)`, `openPluginView(pluginId, viewId)`, `openSettings(sectionId?)`, `openPluginSettings(pluginId)`.
 
@@ -75,9 +81,17 @@ mountView(container: HTMLElement, ctx: PluginViewContext): (() => void) | void |
 - **Svelte 5**: `const inst = mount(App, { target: container, props: ctx }); return () => unmount(inst);`
 - **Web Components**: export `viewWebComponent: "my-dashboard-el"` (receives `el.rnContext = ctx`).
 
-### Custom file editors
+## Custom File Editors & Web Components
 
 - Export `editorComponent` (Svelte 5) or `editorWebComponent` (Custom Element receiving `el.rnContext` and emitting `rn-change` / `rn-save` `CustomEvent`s with `{ detail: { content } }`).
+- `PluginFileHost` mounts your Custom Element once per file (`untrack`s `content` updates) and updates `el.rnContext` only when `vaultPath`, `relPath`, or `theme` changes. Inside your element, guard `set rnContext` so echoes of your own `onChange` never re-render your framework root.
+- Defer `ctx.onChange(serialized)` until gesture end / idle (`1.5–2s` after `pointerup`) — RiddleNote's `updateContent()` automatically handles debounced disk persistence (`2500ms` for non-Markdown files) and skips Markdown wikilink indexing for non-`.md` files.
+
+## Loading, Styles & Dev Workflow
+
+- Community plugins in `.riddlenote/plugins/<id>/` are read via Rust (`read_plugin_file`) and imported lazily as ESM `blob:` URLs (cross-platform across Linux WebKitGTK, macOS WKWebView, Windows WebView2, and Android).
+- Optional `styles.css` (or `manifest.styles`) is injected into `<head>` as `<style data-rn-plugin-style="<id>">` when loaded and removed on unload/disable.
+- During desktop dev, toggling a plugin off/on in Settings uses dev cache-busting (`?t=<timestamp>`) to reload rebuilt bundles. On Android, bundled `static/plugins/` assets update on rebuild/reinstall.
 
 ### Settings inside Community plugins
 
@@ -113,6 +127,28 @@ Supported names: `"file:created"`, `"file:deleted"`, `"file:renamed"`, `"file:mo
 ```ts
 onEvent(event, payload, ctx) { /* called only if declared in manifest.events */ }
 ```
+
+### Hotkeys
+
+Plugins get hotkey support automatically with zero boilerplate:
+
+1. **Declarative (preferred, zero startup JS)**: any item in `manifest.commands` or `manifest.views` automatically appears in **Settings → Hotkeys** and can be rebound by the user.
+   - `commands`: `{ id, label, shortcut?, category?, scope?: "global" | "editor" | "self" | "plugin:<id>", keywords? }`
+   - `views`: `{ id, title, shortcut?, keywords? }`
+   - Use `scope: "self"` so your plugin's hotkeys only fire while focus is inside your plugin's file/view — letting you safely override global shortcuts without creating duplicate conflicts.
+   - A plugin's default `shortcut` is only auto-bound when that key combo is **unused** in its context; otherwise it stays unbound with a hint showing which command owns the default key.
+2. **Runtime (`ctx.hotkeys`)**: for dynamic commands registered inside `activate(ctx)`:
+   ```ts
+   const dispose = ctx.hotkeys.register({
+     id: "run-report",
+     label: "Run report",
+     defaultHotkey: "mod+alt+r",
+     scope: "self", // "global" | "editor" | "self" | "plugin:<id>"
+     run: () => { /* ... */ },
+   });
+   const mine = ctx.hotkeys.list(); // [{ id, label, scope, hotkey, defaultHotkey, conflict, overrides }]
+   ```
+   Registrations are automatically disposed when the plugin unloads.
 
 ### Schedules
 

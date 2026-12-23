@@ -40,3 +40,23 @@ pub async fn set_status_bar_appearance<R: Runtime>(
     }
     Ok(())
 }
+
+#[tauri::command]
+pub async fn set_system_bars_hidden<R: Runtime>(
+    app: AppHandle<R>,
+    hidden: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let state = app.state::<StatusBarPluginState<R>>();
+        let _: serde_json::Value = state
+            .0
+            .run_mobile_plugin("setSystemBarsHidden", serde_json::json!({ "hidden": hidden }))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, hidden);
+    }
+    Ok(())
+}

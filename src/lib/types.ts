@@ -86,6 +86,8 @@ export interface VaultSettings {
   monoFontFamily?: string;
   defaultViewMode: EditorViewMode;
   tabSize: number;
+  vimMode?: boolean;
+  hotkeys?: Record<string, string>;
   showProperties: boolean;
   confirmDelete: boolean;
   attachmentsFolder: string;

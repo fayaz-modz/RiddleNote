@@ -1,7 +1,334 @@
-.rn-excalidraw-host .excalidraw {
+.rn-excalidraw-host .excalidraw,
+.rn-excalidraw-host .excalidraw.theme--dark {
   --sat: 0px;
   --sab: 0px;
   --sal: 0px;
   --sar: 0px;
   touch-action: none;
+
+  --ui-font: var(--ui-font-sans, var(--rn-font-sans));
+  --default-bg-color: var(--ui-background);
+
+  --island-bg-color: var(--rn-surface-elevated);
+  --island-bg-color-alt: var(--rn-surface-sunken);
+  --popup-bg-color: var(--rn-surface-elevated);
+  --popup-secondary-bg-color: var(--ui-muted);
+  --popup-text-color: var(--ui-foreground);
+  --popup-text-inverted-color: var(--ui-background);
+  --shadow-island: 0 0 0 1px var(--ui-border);
+
+  --color-surface-lowest: var(--ui-background);
+  --color-surface-low: var(--rn-surface-sunken);
+  --color-surface-mid: var(--ui-muted);
+  --color-surface-high: var(--rn-surface-elevated);
+  --color-surface-primary-container: var(--rn-accent-soft);
+  --color-on-primary-container: var(--rn-accent);
+
+  --color-on-surface: var(--ui-foreground);
+  --color-on-surface-variant: var(--ui-muted-foreground);
+  --color-text-secondary: var(--ui-muted-foreground);
+  --color-icon-white: var(--rn-accent-foreground);
+  --color-muted: var(--ui-muted-foreground);
+  --color-muted-background: var(--ui-muted);
+  --color-muted-background-darker: var(--rn-surface-hover);
+  --color-muted-darker: var(--ui-input);
+  --color-muted-darkest: var(--ui-muted-foreground);
+
+  --color-border-outline: var(--ui-border);
+  --color-border-outline-variant: var(--ui-border);
+  --color-outline: var(--ui-input);
+
+  --color-primary: var(--rn-accent);
+  --color-primary-hover: color-mix(in srgb, var(--rn-accent) 88%, var(--ui-foreground));
+  --color-primary-darker: color-mix(in srgb, var(--rn-accent) 80%, #000);
+  --color-primary-darkest: color-mix(in srgb, var(--rn-accent) 68%, #000);
+  --color-primary-light: var(--rn-accent-soft);
+  --color-primary-light-darker: color-mix(in srgb, var(--rn-accent) 18%, transparent);
+  --color-brand-hover: color-mix(in srgb, var(--rn-accent) 88%, var(--ui-foreground));
+  --color-brand-active: color-mix(in srgb, var(--rn-accent) 78%, #000);
+  --color-logo-icon: var(--rn-accent);
+  --color-logo-text: var(--ui-foreground);
+
+  --color-selection: var(--rn-accent);
+  --focus-highlight-color: var(--rn-accent);
+  --color-slider-thumb: var(--rn-accent);
+  --color-slider-track: var(--rn-accent-soft);
+  --color-badge: var(--rn-accent);
+
+  --button-bg: var(--ui-background);
+  --button-color: var(--ui-foreground);
+  --button-border: var(--ui-border);
+  --button-hover-bg: var(--rn-surface-hover);
+  --button-hover-color: var(--ui-foreground);
+  --button-hover-border: var(--ui-input);
+  --button-active-bg: var(--rn-accent-soft);
+  --button-active-border: var(--rn-accent);
+  --button-selected-bg: var(--rn-accent-soft);
+  --button-selected-border: var(--rn-accent);
+  --button-selected-hover-bg: color-mix(in srgb, var(--rn-accent) 18%, transparent);
+  --button-special-active-bg-color: var(--rn-accent-soft);
+  --button-gray-1: var(--ui-muted);
+  --button-gray-2: var(--rn-surface-hover);
+  --button-gray-3: var(--ui-input);
+  --button-destructive-bg-color: color-mix(in srgb, var(--rn-red) 12%, transparent);
+  --button-destructive-color: var(--rn-red);
+
+  --color-danger: var(--rn-red);
+  --color-danger-text: var(--rn-red);
+  --color-danger-color: var(--rn-red);
+  --color-danger-background: color-mix(in srgb, var(--rn-red) 12%, transparent);
+  --color-danger-hover: color-mix(in srgb, var(--rn-red) 18%, transparent);
+  --color-danger-active: color-mix(in srgb, var(--rn-red) 24%, transparent);
+  --color-success: var(--rn-green);
+  --color-success-text: var(--rn-green);
+  --color-warning: var(--rn-yellow);
+  --color-text-warning: var(--rn-yellow);
+  --color-warning-background: color-mix(in srgb, var(--rn-yellow) 12%, transparent);
+
+  color: var(--ui-foreground);
+  font-family: var(--ui-font-sans, var(--rn-font-sans));
+}
+
+.rn-excalidraw-host .excalidraw .Island,
+.rn-excalidraw-host .excalidraw .App-toolbar-content,
+.rn-excalidraw-host .excalidraw .App-menu_top .buttonList {
+  border-radius: var(--rn-radius-lg, 8px);
+}
+
+.rn-excalidraw-host .excalidraw .ToolIcon__icon,
+.rn-excalidraw-host .excalidraw .excalidraw-button {
+  border-radius: var(--rn-radius-md, 6px);
+}
+
+.rn-excalidraw-host .excalidraw .ToolIcon_type_radio:checked + .ToolIcon__icon,
+.rn-excalidraw-host .excalidraw .ToolIcon_type_checkbox:checked + .ToolIcon__icon {
+  background: var(--rn-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--rn-accent);
+  color: var(--rn-accent);
+}
+
+.rn-excalidraw-host .excalidraw .ToolIcon_type_radio:checked + .ToolIcon__icon svg,
+.rn-excalidraw-host .excalidraw .ToolIcon_type_checkbox:checked + .ToolIcon__icon svg {
+  color: var(--rn-accent);
+}
+
+.rn-excalidraw-fs-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--rn-radius-md, 6px);
+  background: var(--rn-surface-elevated);
+  color: var(--ui-foreground);
+  cursor: pointer;
+  pointer-events: auto;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.rn-excalidraw-fs-btn[aria-pressed="true"] {
+  background: var(--rn-accent-soft);
+  border-color: var(--rn-accent);
+  color: var(--rn-accent);
+}
+
+.rn-excalidraw-host[data-fullscreen="true"] {
+  background: var(--ui-background);
+}
+
+.rn-excalidraw-host[data-fullscreen="true"] .excalidraw,
+.rn-excalidraw-host[data-fullscreen="true"] .excalidraw.theme--dark {
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+}
+
+body[data-rn-excalidraw-fs="true"] #rn-statusbar {
+  display: none;
+}
+
+@media (hover: hover) {
+  .rn-excalidraw-fs-btn:hover:not([aria-pressed="true"]) {
+    background: var(--rn-surface-hover);
+    border-color: var(--ui-input);
+  }
+
+  .rn-excalidraw-seg-btn:hover:not([data-active="true"]) {
+    background: var(--rn-surface-hover);
+    color: var(--ui-foreground);
+  }
+
+  .rn-excalidraw-toggle-row:hover {
+    background: var(--rn-surface-hover);
+  }
+}
+
+.rn-excalidraw-host[data-bg-pattern="dots"] .excalidraw,
+.rn-excalidraw-host[data-bg-pattern="grid"] .excalidraw,
+.rn-excalidraw-host[data-bg-pattern="lined"] .excalidraw {
+  --default-bg-color: transparent;
+  background: transparent;
+}
+
+.rn-excalidraw-bg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-color: var(--ui-background);
+  --rn-bg-size: 20px;
+  --rn-bg-ox: 0px;
+  --rn-bg-oy: 0px;
+}
+
+.rn-excalidraw-bg[data-pattern="dots"] {
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--ui-muted-foreground) 34%, transparent) 1.25px,
+    transparent 1.25px
+  );
+  background-size: var(--rn-bg-size) var(--rn-bg-size);
+  background-position: var(--rn-bg-ox) var(--rn-bg-oy);
+}
+
+.rn-excalidraw-bg[data-pattern="grid"] {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--ui-border) 85%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--ui-border) 85%, transparent) 1px, transparent 1px);
+  background-size: var(--rn-bg-size) var(--rn-bg-size);
+  background-position: var(--rn-bg-ox) var(--rn-bg-oy);
+}
+
+.rn-excalidraw-bg[data-pattern="lined"] {
+  background-image: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--ui-border) 90%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 100% var(--rn-bg-size);
+  background-position: 0 var(--rn-bg-oy);
+}
+
+.rn-excalidraw-host > .excalidraw {
+  position: relative;
+  z-index: 1;
+}
+
+.rn-excalidraw-top-actions {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  pointer-events: auto;
+}
+
+.rn-excalidraw-popover {
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  right: 0;
+  width: 14.5rem;
+  padding: 0.6rem;
+  border-radius: 10px;
+  border: 1px solid var(--ui-border);
+  background: var(--rn-surface-elevated);
+  color: var(--ui-foreground);
+  font-family: var(--ui-font-sans, var(--rn-font-sans));
+  font-size: 0.78rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  z-index: 100;
+}
+
+.rn-excalidraw-pop-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ui-muted-foreground);
+  padding: 0 0.15rem;
+}
+
+.rn-excalidraw-seg {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border-radius: 8px;
+  background: var(--ui-muted);
+  border: 1px solid var(--ui-border);
+}
+
+.rn-excalidraw-seg-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ui-muted-foreground);
+  font-size: 0.72rem;
+  font-weight: 500;
+  padding: 0.3rem 0.2rem;
+  border-radius: 6px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.rn-excalidraw-seg-btn[data-active="true"] {
+  background: var(--rn-accent);
+  color: var(--rn-accent-foreground);
+}
+
+.rn-excalidraw-pop-sep {
+  height: 1px;
+  background: var(--ui-border);
+  margin: 0.1rem 0;
+}
+
+.rn-excalidraw-toggle-row {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ui-foreground);
+  font-size: 0.78rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.4rem;
+  border-radius: 6px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.rn-excalidraw-switch {
+  position: relative;
+  width: 1.9rem;
+  height: 1.05rem;
+  border-radius: 999px;
+  background: var(--ui-input);
+  transition: background-color 140ms ease;
+  flex-shrink: 0;
+}
+
+.rn-excalidraw-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: calc(1.05rem - 4px);
+  height: calc(1.05rem - 4px);
+  border-radius: 999px;
+  background: var(--ui-background);
+  transition: transform 140ms ease;
+}
+
+.rn-excalidraw-switch[data-on="true"] {
+  background: var(--rn-accent);
+}
+
+.rn-excalidraw-switch[data-on="true"]::after {
+  transform: translateX(0.85rem);
 }

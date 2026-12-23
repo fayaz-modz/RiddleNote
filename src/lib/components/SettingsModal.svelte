@@ -35,6 +35,7 @@
     Copy,
     Folder,
     FolderPlus,
+    Keyboard,
     MagnifyingGlass,
     Palette,
     PencilSimple,
@@ -61,6 +62,7 @@
     type VaultTheme,
   } from "$lib/styles/vaultThemes";
   import SharePanel from "./SharePanel.svelte";
+  import HotkeysSettings from "./HotkeysSettings.svelte";
   import PluginSettingsHost from "./PluginSettingsHost.svelte";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import { loadPluginSettings, savePluginSettings, getPluginSettingsRegistrations, type PluginSettingsRegistration } from "$lib/settings/pluginSettings";
@@ -134,12 +136,14 @@
   type SectionId =
     | "appearance"
     | "editor"
+    | "hotkeys"
     | "files"
     | "layout"
     | "security"
     | "sync"
     | "core-plugins"
     | "community-plugins";
+  let vimGuardOpen = $state(false);
   let activeSection = $state<SectionId>("appearance");
   let searchQuery = $state("");
   /** Drill-in subpage within the current section (fonts/themes/snippets). */
@@ -281,7 +285,12 @@
     {
       id: "editor",
       label: "Editor",
-      keywords: "edit preview mode tab size properties frontmatter",
+      keywords: "edit preview mode tab size properties frontmatter vim",
+    },
+    {
+      id: "hotkeys",
+      label: "Hotkeys",
+      keywords: "hotkeys shortcuts keybindings keyboard format bold italic plugins",
     },
     {
       id: "files",
@@ -398,6 +407,8 @@
     { id: "default-view-mode", label: "Default view mode", section: "editor", anchor: "default-view-mode", keywords: "edit preview live mode opening notes" },
     { id: "show-properties", label: "Show document properties", section: "editor", anchor: "show-properties", keywords: "properties frontmatter header yaml tags" },
     { id: "tab-size", label: "Tab size", section: "editor", anchor: "tab-size", keywords: "indent spaces tab editor" },
+    { id: "vim-mode", label: "Vim mode", section: "editor", anchor: "vim-mode", keywords: "vim modal keybindings normal insert esc :q :wq" },
+    { id: "hotkeys-manage", label: "Manage hotkeys", section: "hotkeys", keywords: "hotkeys shortcuts keybindings keyboard plugins format" },
     { id: "confirm-delete", label: "Confirm file deletion", section: "files", anchor: "confirm-delete", keywords: "delete confirm prompt remove files" },
     { id: "attachments-folder", label: "Attachments folder", section: "files", anchor: "attachments-folder", keywords: "attachments folder embedded html media pdf" },
     { id: "image-paste-location", label: "Pasted image location", section: "files", anchor: "image-paste-location", keywords: "paste image attachments folder clipboard" },
@@ -811,6 +822,8 @@
     <Palette size={15} />
   {:else if id === "editor"}
     <PencilSimple size={15} />
+  {:else if id === "hotkeys"}
+    <Keyboard size={15} />
   {:else if id === "files"}
     <Folder size={15} />
   {:else if id === "layout"}
@@ -1703,7 +1716,34 @@
                   <SegmentedControlItem value="4">4 spaces</SegmentedControlItem>
                 </SegmentedControl>
               </div>
+
+              <div data-setting-id="vim-mode" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Vim mode</div>
+                  <div class="rn-setting-desc">
+                    Use Vim modal editing keybindings in the note editor.
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(settings.vimMode)}
+                  onCheckedChange={(checked) => {
+                    if (checked) {
+                      vimGuardOpen = true;
+                    } else {
+                      patchSettings({ vimMode: false });
+                    }
+                  }}
+                  aria-label="Vim mode"
+                >
+                  <SwitchThumb />
+                </Switch>
+              </div>
             </div>
+          {:else if displaySection === "hotkeys"}
+            <HotkeysSettings
+              hotkeys={settings.hotkeys ?? {}}
+              onChange={(next) => patchSettings({ hotkeys: next })}
+            />
           {:else if displaySection === "files"}
             <div class="rn-settings-group">
               <div data-setting-id="confirm-delete" class="rn-setting-row">
@@ -2019,3 +2059,67 @@
     {/if}
   </DialogContent>
 </Dialog>
+
+<Dialog bind:open={vimGuardOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-vim-guard">
+    <DialogTitle>Enable Vim mode?</DialogTitle>
+    <p class="rn-setting-desc">
+      Vim mode switches the editor to modal navigation (Normal, Insert, Visual). Before turning it on, here is how to get back out:
+    </p>
+    <div class="rn-settings-group">
+      <div class="rn-setting-row">
+        <span class="rn-setting-title">Leave Insert mode</span>
+        <kbd class="rn-kbd">Esc</kbd>
+      </div>
+      <div class="rn-setting-row">
+        <span class="rn-setting-title">Save current note</span>
+        <kbd class="rn-kbd">:w</kbd>
+      </div>
+      <div class="rn-setting-row">
+        <span class="rn-setting-title">Exit / turn off Vim mode</span>
+        <kbd class="rn-kbd">Ctrl+,</kbd>
+      </div>
+    </div>
+    <p class="rn-setting-desc">
+      Typing <kbd class="rn-kbd">:q</kbd> or <kbd class="rn-kbd">:wq</kbd> saves (for <kbd class="rn-kbd">:wq</kbd>) and reminds you where to turn Vim mode off in <strong>Settings → Editor</strong>.
+    </p>
+    <div class="rn-vim-guard-actions">
+      <Button variant="outline" onclick={() => (vimGuardOpen = false)}>Cancel</Button>
+      <Button
+        onclick={() => {
+          patchSettings({ vimMode: true });
+          vimGuardOpen = false;
+        }}
+      >
+        Enable Vim mode
+      </Button>
+    </div>
+  </DialogContent>
+</Dialog>
+
+<style>
+  :global(.rn-vim-guard) {
+    max-width: 26rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .rn-kbd {
+    display: inline-block;
+    padding: 0.14rem 0.42rem;
+    font-family: var(--rn-font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--rn-radius-sm, 6px);
+    background: var(--ui-muted);
+    color: var(--ui-foreground);
+  }
+
+  .rn-vim-guard-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.5rem;
+  }
+</style>

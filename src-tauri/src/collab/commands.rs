@@ -694,13 +694,27 @@ pub async fn collab_open_doc(
         }
     }
 
-    use yrs::updates::encoder::Encode;
-    let txn = doc.transact();
-    let sv = yrs::ReadTxn::state_vector(&txn);
-    let update = yrs::ReadTxn::encode_state_as_update_v1(&txn, &StateVector::default());
+    let (sv_b64, update_b64) = {
+        use yrs::updates::encoder::Encode;
+        let txn = doc.transact();
+        let sv = yrs::ReadTxn::state_vector(&txn);
+        let update = yrs::ReadTxn::encode_state_as_update_v1(&txn, &StateVector::default());
+        (BASE64.encode(sv.encode_v1()), BASE64.encode(update))
+    };
+    if share.is_some() {
+        engine
+            .inner
+            .presence
+            .lock()
+            .await
+            .insert(share_id.clone(), clean_p.clone());
+        engine
+            .broadcast_presence(&app, &vault_path, &share_id, &clean_p)
+            .await;
+    }
     Ok(CollabDocInit {
-        state_vector_b64: BASE64.encode(sv.encode_v1()),
-        update_b64: BASE64.encode(update),
+        state_vector_b64: sv_b64,
+        update_b64,
     })
 }
 
@@ -728,7 +742,7 @@ pub async fn collab_send_doc_update(
             .insert((vault_path.clone(), share_id.clone(), clean_p.clone()));
     }
 
-    let file_state = load_collab_file(&vault_path)?;
+    let file_state = engine.load_collab_file_hot(&vault_path).await?;
     let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
         return Ok(());
     };
@@ -752,7 +766,7 @@ pub async fn collab_send_awareness(
     update_b64: String,
 ) -> Result<(), String> {
     let clean_p = clean_rel(&rel_path);
-    let file_state = load_collab_file(&vault_path)?;
+    let file_state = engine.load_collab_file_hot(&vault_path).await?;
     let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
         return Ok(());
     };
@@ -802,13 +816,66 @@ pub async fn collab_send_db_cursor(
 }
 
 #[tauri::command]
+pub async fn collab_debug_stats(
+    engine: State<'_, CollabEngine>,
+) -> Result<serde_json::Value, String> {
+    let topics_count = engine.inner.topics.lock().await.len();
+    let neighbors_count: usize = engine
+        .inner
+        .gossip_neighbors
+        .lock()
+        .await
+        .values()
+        .map(|s| s.len())
+        .sum();
+    let sync_conns_count = engine.inner.sync_conns.lock().await.len();
+    let cursor_conns_count = engine.inner.cursor_conns.lock().await.len();
+    let dirty_count = engine.inner.dirty_crdt_docs.lock().await.len();
+    let mut total_yrs_bytes: usize = 0;
+    let docs_count;
+    let mut largest_doc_bytes: usize = 0;
+    let mut largest_doc_key = String::new();
+    {
+        let docs = engine.inner.yrs_docs.lock().await;
+        docs_count = docs.len();
+        for (k, d) in docs.iter() {
+            let sz = doc_full_state(d).len();
+            total_yrs_bytes += sz;
+            if sz > largest_doc_bytes {
+                largest_doc_bytes = sz;
+                largest_doc_key = k.2.clone();
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "topics": topics_count,
+        "neighbors": neighbors_count,
+        "syncConns": sync_conns_count,
+        "cursorConns": cursor_conns_count,
+        "dirtyDocs": dirty_count,
+        "yrsDocs": docs_count,
+        "yrsTotalBytes": total_yrs_bytes,
+        "largestDocBytes": largest_doc_bytes,
+        "largestDocKey": largest_doc_key,
+    }))
+}
+
+#[tauri::command]
 pub async fn collab_sync_now(
     app: AppHandle,
     engine: State<'_, CollabEngine>,
     vault_path: String,
     share_id: String,
 ) -> Result<CollabSyncResult, String> {
+    if let Ok(node) = engine.ensure_node(&app).await {
+        node.endpoint.network_change().await;
+    }
     engine.ping_all_peers(&app, &vault_path).await;
+    if let Ok(state) = load_collab_file(&vault_path) {
+        if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
+            engine.force_rejoin_share(&app, share).await;
+        }
+    }
     let mut local_res = engine
         .rescan_and_sync_share(&app, &vault_path, &share_id)
         .await?;
@@ -819,6 +886,7 @@ pub async fn collab_sync_now(
                 let peers = CollabEngine::peer_ids_for_share(share, &node.node_id_str);
                 let mut tasks = Vec::new();
                 for peer_ep in peers {
+                    let eng_c = engine.inner().clone();
                     let node_c = node.clone();
                     let sid = share_id.clone();
                     let peer_label = peer_ep.to_string();
@@ -826,7 +894,8 @@ pub async fn collab_sync_now(
                         peer_label,
                         tauri::async_runtime::spawn(async move {
                             let req = SyncWireRequest::SyncTrigger { share_id: sid };
-                            CollabEngine::send_request_with_timeout(&node_c, peer_ep, &req, 15_000)
+                            eng_c
+                                .send_request_with_timeout_pooled(&node_c, peer_ep, &req, 15_000)
                                 .await
                         }),
                     ));

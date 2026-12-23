@@ -75,6 +75,11 @@ pub(crate) struct CollabEngineInner {
     pub topics: Mutex<HashMap<String, Arc<Mutex<GossipSender>>>>,
     pub joined_topic_peers: Mutex<HashMap<String, HashSet<EndpointId>>>,
     pub gossip_neighbors: Mutex<HashMap<String, HashSet<EndpointId>>>,
+    pub last_topic_rx: Mutex<HashMap<String, u64>>,
+    pub sync_conns: Mutex<HashMap<EndpointId, Connection>>,
+    pub cursor_conns: Mutex<HashMap<EndpointId, Connection>>,
+    pub last_crdt_flush: Mutex<HashMap<(String, String, String), u64>>,
+    pub hot_collab_cache: Mutex<Option<(String, u64, CollabFileState)>>,
     pub iroh_docs: Mutex<HashMap<(String, String), iroh_docs::api::Doc>>,
     pub subscribed_docs: Mutex<HashSet<(String, String)>>,
     pub yrs_docs: Mutex<HashMap<(String, String, String), yrs::Doc>>,
@@ -98,6 +103,11 @@ impl Default for CollabEngineInner {
             topics: Mutex::new(HashMap::new()),
             joined_topic_peers: Mutex::new(HashMap::new()),
             gossip_neighbors: Mutex::new(HashMap::new()),
+            last_topic_rx: Mutex::new(HashMap::new()),
+            sync_conns: Mutex::new(HashMap::new()),
+            cursor_conns: Mutex::new(HashMap::new()),
+            last_crdt_flush: Mutex::new(HashMap::new()),
+            hot_collab_cache: Mutex::new(None),
             iroh_docs: Mutex::new(HashMap::new()),
             subscribed_docs: Mutex::new(HashSet::new()),
             yrs_docs: Mutex::new(HashMap::new()),
@@ -134,22 +144,53 @@ impl ProtocolHandler for SyncProtocolHandler {
             return Ok(());
         };
         let remote_id = connection.remote_id().to_string();
-        let (mut send, mut recv) = connection.accept_bi().await.map_err(AcceptError::from_err)?;
-        let req_bytes = recv
-            .read_to_end(16 * 1024 * 1024)
-            .await
-            .map_err(AcceptError::from_err)?;
-        let req: SyncWireRequest = serde_json::from_slice(&req_bytes).map_err(AcceptError::from_err)?;
-        let resp = self
-            .engine
-            .handle_sync_request(app, &remote_id, req)
-            .await;
-        let resp_bytes = serde_json::to_vec(&resp).map_err(AcceptError::from_err)?;
-        send.write_all(&resp_bytes)
-            .await
-            .map_err(AcceptError::from_err)?;
-        send.finish().map_err(AcceptError::from_err)?;
-        let _ = connection.closed().await;
+
+        // Receive unreliable UDP-style QUIC datagrams for ephemeral live state
+        // (cursors, selections, draft strokes) — zero backlog, zero head-of-line blocking.
+        {
+            let conn_dg = connection.clone();
+            let app_dg = app.clone();
+            let engine_dg = self.engine.clone();
+            let remote_dg = remote_id.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(bytes) = conn_dg.read_datagram().await {
+                    if let Ok(msg) = serde_json::from_slice::<GossipMessage>(&bytes) {
+                        let sender_matches = match &msg {
+                            GossipMessage::Awareness { sender_id, .. }
+                            | GossipMessage::DbCursor { sender_id, .. } => sender_id == &remote_dg,
+                            _ => false,
+                        };
+                        if sender_matches {
+                            engine_dg.handle_live_message(&app_dg, msg).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        loop {
+            let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                break;
+            };
+            let app_c = app.clone();
+            let engine_c = self.engine.clone();
+            let remote_c = remote_id.clone();
+            tauri::async_runtime::spawn(async move {
+                let Ok(req_bytes) = recv.read_to_end(16 * 1024 * 1024).await else {
+                    return;
+                };
+                let Ok(req) = serde_json::from_slice::<SyncWireRequest>(&req_bytes) else {
+                    return;
+                };
+                let resp = engine_c.handle_sync_request(&app_c, &remote_c, req).await;
+                let Ok(resp_bytes) = serde_json::to_vec(&resp) else {
+                    return;
+                };
+                if send.write_all(&resp_bytes).await.is_ok() {
+                    let _ = send.finish();
+                }
+            });
+        }
         Ok(())
     }
 }

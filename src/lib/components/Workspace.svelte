@@ -58,6 +58,8 @@
     ArrowsClockwise,
     ArrowsLeftRight,
     Bell,
+    CornersIn,
+    CornersOut,
     CalendarBlank,
     CaretDown,
     CaretRight,
@@ -158,6 +160,7 @@
     readVaultFile,
     readVaultSettings,
     setStatusBarAppearance,
+    setSystemBarsHidden,
     renameVaultEntry,
     writeVaultFile,
     writeVaultSettings,
@@ -168,6 +171,8 @@
     getActiveVaultIndex,
     setActiveVaultIndex,
   } from "$lib/markdown/vaultIndex.svelte";
+  import { hotkeyRegistry } from "$lib/hotkeys/registry.svelte";
+  import { buildSystemHotkeys } from "$lib/hotkeys/defaults";
   import { notifyPreviewFileChanged } from "$lib/markdown/embeds";
   import { notifyDbFileChanged } from "$lib/api/database";
   import {
@@ -418,6 +423,8 @@
     monoFontFamily: "",
     defaultViewMode: "edit",
     tabSize: 2,
+    vimMode: false,
+    hotkeys: {},
     showProperties: true,
     confirmDelete: true,
     attachmentsFolder: "attachments",
@@ -471,6 +478,43 @@
     null
   );
   let paletteOpen = $state(false);
+  let isFullscreen = $state(false);
+  let prevLeftBeforeFs = true;
+  let prevRightBeforeFs = true;
+
+  async function toggleFullscreen() {
+    const next = !isFullscreen;
+    isFullscreen = next;
+    if (isMobile) {
+      mobileChromeHidden = next;
+    } else {
+      if (next) {
+        prevLeftBeforeFs = sidebarOpen;
+        prevRightBeforeFs = rightSidebarOpen;
+        sidebarOpen = false;
+        if (rightSidebarOpen) toggleSidebarViews();
+      } else {
+        sidebarOpen = prevLeftBeforeFs;
+        if (prevRightBeforeFs && !rightSidebarOpen) toggleSidebarViews();
+      }
+    }
+    void setSystemBarsHidden(next);
+    try {
+      await getCurrentWindow().setFullscreen(next);
+      return;
+    } catch {
+      // Fallback to browser Fullscreen API (e.g. mobile webview or browser preview)
+    }
+    try {
+      if (next && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else if (!next && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Focus mode (hidden sidebars / mobile chrome) stays active even without OS fullscreen
+    }
+  }
   let navHistory = $state<Array<{ path: string; heading?: string }>>([]);
   let navIndex = $state(-1);
   let navExpected: string | null = null;
@@ -1014,6 +1058,24 @@
         // ignore storage quota errors
       }
     }, 200);
+    return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
+    if (!workspaceRestored || !vaultPath) return;
+    const payload = JSON.stringify({
+      sidebarOpen,
+      viewMode,
+      expandedDirs,
+      stashedSidebar,
+    });
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(`rn:ui:${vaultPath}`, payload);
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 150);
     return () => clearTimeout(timer);
   });
 
@@ -1936,7 +1998,70 @@
     if (vaultPath) {
       void pluginManager.initVault(vaultPath, settingsDevice);
     }
+    hotkeyRegistry.setHostHandlers({
+      openPluginView: (pluginId, viewId) => openPluginView(pluginId, viewId),
+      getEnabledManifests: () => pluginManager.getEnabledManifests(),
+      runPluginCommand: (pluginId, commandId) => runPluginCommand(pluginId, commandId),
+    });
+    const unregHotkeys = untrack(() =>
+      hotkeyRegistry.registerSystem(
+        buildSystemHotkeys({
+          openPalette: () => {
+            paletteOpen = true;
+          },
+          toggleViewMode: () => {
+            viewMode = viewMode === "edit" ? "preview" : "edit";
+          },
+          openSettings: () => {
+            settingsOpen = !settingsOpen;
+          },
+          openHotkeysSettings: () => {
+            requestedSettingsSection = "hotkeys";
+            requestedPluginSettingsId = null;
+            settingsOpen = true;
+          },
+          closeActiveTab: () => {
+            const focusedPane = layout.pane(layout.focusedPaneId);
+            const activeTab = focusedPane?.tabs.find(
+              (entry) => entry.id === focusedPane.activeTabId
+            );
+            const isSidebarMain =
+              activeTab?.kind === "view" &&
+              sidebarPane !== null &&
+              focusedPane?.id === sidebarPane.id;
+            if (activeTab && !isSidebarMain) closeTab(activeTab);
+          },
+          newNote: () => startCreateEntry("note"),
+          newDatabase: () => void createDatabase(),
+          openDailyNote: () => void openDailyNote(),
+          toggleTheme: () => toggleColorScheme(),
+          toggleFullscreen: () => void toggleFullscreen(),
+          toggleLeftSidebar: () => {
+            if (isMobile) {
+              leftDrawerOpen = !leftDrawerOpen;
+            } else {
+              sidebarOpen = !sidebarOpen;
+            }
+          },
+          toggleRightSidebar: () => toggleSidebarViews(),
+          openView: (kind) => openView(kind),
+          saveLayoutPreset: () => {
+            presetName = "";
+            presetDialogOpen = true;
+          },
+          resetLayout: () => resetLayout(),
+          saveActiveNote: () => {
+            const focusedPane = layout.pane(layout.focusedPaneId);
+            const activeTab = focusedPane?.tabs.find(
+              (entry) => entry.id === focusedPane.activeTabId
+            );
+            if (activeTab?.kind === "note" && activeTab.relPath) void persistTab(activeTab.relPath);
+          },
+        })
+      )
+    );
     return () => {
+      unregHotkeys();
       unregisterNav();
       cleanup();
     };
@@ -2080,20 +2205,24 @@
       becameDirty = dirty;
       return { ...tab, content: next, dirty };
     });
+    const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
+    const isMarkdownFile = ext === "md" || ext === "markdown";
     if (becameDirty) {
       statusMsg = "Saving…";
       if (!tabSave.hasTimer(relPath) && !tabSave.isInFlight(relPath)) {
-        tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
+        tabSave.schedule(relPath, isMarkdownFile ? 1000 : 2500, (rel) => void persistTab(rel));
       }
     }
-    const existingIndexTimer = indexTimers.get(relPath);
-    if (existingIndexTimer) clearTimeout(existingIndexTimer);
-    indexTimers.set(
-      relPath,
-      setTimeout(() => {
-        index.setContent(relPath, next);
-      }, 250)
-    );
+    if (isMarkdownFile) {
+      const existingIndexTimer = indexTimers.get(relPath);
+      if (existingIndexTimer) clearTimeout(existingIndexTimer);
+      indexTimers.set(
+        relPath,
+        setTimeout(() => {
+          index.setContent(relPath, next);
+        }, 250)
+      );
+    }
   }
 
   function closeTab(tab: DockTab) {
@@ -2302,11 +2431,22 @@
       case "action:new-database":
         void createDatabase();
         break;
+      case "action:daily-note":
+        void openDailyNote();
+        break;
       case "action:settings":
+        settingsOpen = true;
+        break;
+      case "action:hotkeys":
+        requestedSettingsSection = "hotkeys";
+        requestedPluginSettingsId = null;
         settingsOpen = true;
         break;
       case "action:toggle-theme":
         toggleColorScheme();
+        break;
+      case "action:toggle-fullscreen":
+        void toggleFullscreen();
         break;
       case "action:graph":
         openView("graph");
@@ -2699,6 +2839,27 @@
     }
 
     if (!restored) return;
+    try {
+      const uiRaw = localStorage.getItem(`rn:ui:${vaultPath}`);
+      if (uiRaw) {
+        const ui = JSON.parse(uiRaw) as {
+          sidebarOpen?: boolean;
+          viewMode?: EditorViewMode;
+          expandedDirs?: Record<string, boolean>;
+          stashedSidebar?: LayoutNode | null;
+        };
+        if (typeof ui.sidebarOpen === "boolean") sidebarOpen = ui.sidebarOpen;
+        if (ui.viewMode === "edit" || ui.viewMode === "preview") viewMode = ui.viewMode;
+        if (ui.expandedDirs && typeof ui.expandedDirs === "object" && !Array.isArray(ui.expandedDirs)) {
+          expandedDirs = ui.expandedDirs;
+        }
+        if (ui.stashedSidebar) {
+          stashedSidebar = sanitizeLayout(ui.stashedSidebar, validPaths);
+        }
+      }
+    } catch {
+      // ignore corrupted browser UI cache
+    }
     await applyRestoredLayout(restored, focusedId);
   }
 
@@ -3431,36 +3592,12 @@
     }
   }
 
+  $effect(() => {
+    hotkeyRegistry.setOverrides(settings.hotkeys);
+  });
+
   function handleGlobalKeydown(event: KeyboardEvent) {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p") {
-      event.preventDefault();
-      paletteOpen = true;
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "e") {
-      event.preventDefault();
-      viewMode = viewMode === "edit" ? "preview" : "edit";
-    } else if ((event.ctrlKey || event.metaKey) && event.key === ",") {
-      event.preventDefault();
-      settingsOpen = !settingsOpen;
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "w") {
-      // Leave word-delete to plain text inputs; close the active tab
-      // everywhere else (including the CodeMirror/table surfaces).
-      const target = event.target;
-      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-        return;
-      }
-      event.preventDefault();
-      const focusedPane = layout.pane(layout.focusedPaneId);
-      const activeTab = focusedPane?.tabs.find(
-        (entry) => entry.id === focusedPane.activeTabId
-      );
-      // The right sidebar's own components can't be closed (duplicates of
-      // them in main panes still can).
-      const isSidebarMain =
-        activeTab?.kind === "view" &&
-        sidebarPane !== null &&
-        focusedPane?.id === sidebarPane.id;
-      if (activeTab && !isSidebarMain) closeTab(activeTab);
-    }
+    hotkeyRegistry.dispatchGlobal(event);
   }
   function focusOnMount(node: HTMLInputElement) {
     const focus = () => {
@@ -3618,6 +3755,21 @@
       <Bell size="1em" />
       {#if notificationCount > 0}
         <span class="rn-notif-badge">{notificationCount > 9 ? "9+" : notificationCount}</span>
+      {/if}
+    </button>
+    <button
+      type="button"
+      class="rn-icon-btn"
+      data-rn-active={isFullscreen}
+      aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+      aria-pressed={isFullscreen}
+      title={isFullscreen ? "Exit fullscreen (F11)" : "Enter fullscreen (F11)"}
+      onclick={() => void toggleFullscreen()}
+    >
+      {#if isFullscreen}
+        <CornersIn size="1em" />
+      {:else}
+        <CornersOut size="1em" />
       {/if}
     </button>
     <button

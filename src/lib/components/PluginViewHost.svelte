@@ -115,7 +115,7 @@
   });
 </script>
 
-<div class="rn-plugin-view-wrap">
+<div class="rn-plugin-view-wrap" data-rn-plugin-context={pluginId}>
   {#if loading}
     <div class="rn-pane-empty">Loading view…</div>
   {:else if errorMsg}

@@ -1,6 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import * as Y from "yjs";
-import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from "y-protocols/awareness";
+import {
+  Awareness,
+  applyAwarenessUpdate,
+  encodeAwarenessUpdate,
+  removeAwarenessStates,
+} from "y-protocols/awareness";
 import {
   collabOpenDoc,
   collabSendAwareness,
@@ -89,9 +94,17 @@ export function createPluginCrdtApi(): PluginCrdtApi {
       const shareRel = shareRelativePath(share, opts.relPath);
       const ydoc = new Y.Doc();
       const awareness = new Awareness(ydoc);
+      const realNodeId =
+        opts.localNodeId && opts.localNodeId !== "local"
+          ? opts.localNodeId
+          : collabStore.localNodeId;
+      const realName =
+        (opts.deviceName && opts.deviceName !== "RiddleNote" ? opts.deviceName : "") ||
+        collabStore.localNodeId?.slice(0, 6) ||
+        "Me";
       awareness.setLocalStateField("user", {
-        name: opts.deviceName || opts.localNodeId.slice(0, 6) || "Me",
-        nodeId: opts.localNodeId,
+        name: realName,
+        nodeId: realNodeId,
       });
 
       const init = await collabOpenDoc(
@@ -156,6 +169,7 @@ export function createPluginCrdtApi(): PluginCrdtApi {
       const unlistenAwareness = await listen<{
         shareId: string;
         relPath: string;
+        senderId?: string;
         updateB64: string;
       }>("collab-awareness", (ev) => {
         if (ev.payload.shareId !== share.id) return;
@@ -165,7 +179,29 @@ export function createPluginCrdtApi(): PluginCrdtApi {
         ) {
           return;
         }
+        const beforeClients = new Set(awareness.getStates().keys());
         applyAwarenessUpdate(awareness, base64ToBytes(ev.payload.updateB64), "remote");
+        // Evict stale clientIDs from the same device (nodeId) so reopening a
+        // plugin file never accumulates ghost cursors or awareness timers.
+        const states = awareness.getStates();
+        const newestByNode = new Map<string, number>();
+        for (const [cid, st] of states) {
+          if (cid === ydoc.clientID) continue;
+          const nid = (st as { user?: { nodeId?: string } })?.user?.nodeId;
+          if (!nid) continue;
+          if (!newestByNode.has(nid) || !beforeClients.has(cid)) {
+            newestByNode.set(nid, cid);
+          }
+        }
+        const staleIds: number[] = [];
+        for (const [cid, st] of states) {
+          if (cid === ydoc.clientID) continue;
+          const nid = (st as { user?: { nodeId?: string } })?.user?.nodeId;
+          if (nid && newestByNode.get(nid) !== cid) staleIds.push(cid);
+        }
+        if (staleIds.length > 0) {
+          removeAwarenessStates(awareness, staleIds, "remote");
+        }
       });
 
       const unlistenPresence = await listen<{

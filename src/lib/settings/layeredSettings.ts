@@ -36,6 +36,7 @@ export const DEVICE_SETTINGS_KEYS = [
   "monoFontFamily",
   "defaultViewMode",
   "tabSize",
+  "vimMode",
   "showProperties",
 ] as const satisfies readonly (keyof VaultSettings)[];
 
@@ -52,6 +53,8 @@ export const ALL_SETTINGS_KEYS = [
   "monoFontFamily",
   "defaultViewMode",
   "tabSize",
+  "vimMode",
+  "hotkeys",
   "showProperties",
   "confirmDelete",
   "attachmentsFolder",

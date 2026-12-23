@@ -358,8 +358,19 @@ impl CollabEngine {
         let presence = self.inner.presence.lock().await.clone();
         let shares_snapshot = state.shares.clone();
 
+        let mut any_ping_ok = false;
+        let mut reconnected_peers: HashSet<String> = HashSet::new();
+
         for peer_ep in unique_peers {
             let peer_str = peer_ep.to_string();
+            let was_online = self
+                .inner
+                .peer_statuses
+                .lock()
+                .await
+                .get(&peer_str)
+                .map(|st| st.online)
+                .unwrap_or(false);
             let mut scoped_open = HashMap::new();
             let mut share_tickets = HashMap::new();
             for s in &shares_snapshot {
@@ -386,8 +397,12 @@ impl CollabEngine {
                 node_avatar_id,
                 scoped_open_files,
                 share_tickets: pong_tickets,
-            }) = Self::send_request_with_timeout(&node, peer_ep, &req, 4_500).await
+            }) = self.send_request_with_timeout_pooled(&node, peer_ep, &req, 4_500).await
             {
+                any_ping_ok = true;
+                if !was_online {
+                    reconnected_peers.insert(peer_str.clone());
+                }
                 self.mark_peer_online(app, Some(vault_path), &peer_str, None)
                     .await;
                 if !scoped_open_files.is_empty() {
@@ -414,6 +429,38 @@ impl CollabEngine {
                     }
                     for sid in updated_shares {
                         let _ = self.reconcile_share_doc(app, vault_path, &sid).await;
+                    }
+                }
+            } else {
+                // Evict stale pooled QUIC handle on ping failure so next attempt dials fresh.
+                self.inner.sync_conns.lock().await.remove(&peer_ep);
+                self.inner.cursor_conns.lock().await.remove(&peer_ep);
+                let mut map = self.inner.peer_statuses.lock().await;
+                if let Some(st) = map.get_mut(&peer_str) {
+                    if st.online {
+                        st.online = false;
+                        drop(map);
+                        self.emit_state(app, vault_path).await;
+                    }
+                }
+            }
+        }
+
+        if !any_ping_ok {
+            node.endpoint.network_change().await;
+        }
+
+        if !reconnected_peers.is_empty() {
+            for s in &shares_snapshot {
+                let involves = reconnected_peers.contains(&s.owner_node_id)
+                    || s.peers.iter().any(|p| reconnected_peers.contains(&p.node_id));
+                if !involves {
+                    continue;
+                }
+                self.force_rejoin_share(app, s).await;
+                if let Some(open_rel) = presence.get(&s.id) {
+                    if !open_rel.is_empty() {
+                        self.broadcast_presence(app, vault_path, &s.id, open_rel).await;
                     }
                 }
             }
@@ -609,19 +656,19 @@ impl CollabEngine {
             loop {
                 tokio::time::sleep(Duration::from_millis(1000)).await;
                 tick = tick.wrapping_add(1);
-                engine.flush_dirty_crdt_docs(&app_c).await;
 
                 let Some(vp) = engine.inner.active_vault.read().await.clone() else {
                     continue;
                 };
                 if tick % 3 == 0 {
+                    engine.flush_dirty_crdt_docs(&app_c).await;
                     engine.poll_outgoing_joins(&app_c, &vp).await;
                 }
                 if tick % 6 == 0 {
                     engine.ping_all_peers(&app_c, &vp).await;
                     engine.ensure_all_shares_ready(&app_c, &vp).await;
                 }
-                if tick % 8 == 0 {
+                if tick % 15 == 0 {
                     if let Ok(state) = load_collab_file(&vp) {
                         let node_id = {
                             let guard = engine.inner.node.lock().await;

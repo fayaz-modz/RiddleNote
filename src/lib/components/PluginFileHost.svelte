@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
+  import { setSystemBarsHidden } from "$lib/api/vault";
   import { pluginManager } from "$lib/plugins/manager.svelte";
   import type { PluginContext, PluginModule } from "$lib/plugins/types";
 
@@ -84,13 +85,20 @@
       const detail = (ev as CustomEvent<{ content?: string }>).detail;
       if (typeof detail?.content === "string") onChange(detail.content);
     };
+    const onFullscreenEv = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
+      void setSystemBarsHidden(Boolean(detail?.active));
+    };
     el.addEventListener("rn-save", onSaveEv);
     el.addEventListener("rn-change", onChangeEv);
+    el.addEventListener("rn-fullscreen", onFullscreenEv);
     host.appendChild(el);
     customEl = el;
     return () => {
       el.removeEventListener("rn-save", onSaveEv);
       el.removeEventListener("rn-change", onChangeEv);
+      el.removeEventListener("rn-fullscreen", onFullscreenEv);
+      void setSystemBarsHidden(false);
       unmountCustomEl();
     };
   });
@@ -126,17 +134,19 @@
   <div class="rn-pane-empty">{errorMsg}</div>
 {:else if loadedModule?.editorComponent && loadedCtx}
   {@const EditorComp = loadedModule.editorComponent}
-  <EditorComp
-    {vaultPath}
-    {relPath}
-    {content}
-    {colorScheme}
-    plugin={loadedCtx}
-    {onChange}
-    {onSave}
-  />
+  <div class="rn-plugin-web-host" data-rn-plugin-context={pluginId}>
+    <EditorComp
+      {vaultPath}
+      {relPath}
+      {content}
+      {colorScheme}
+      plugin={loadedCtx}
+      {onChange}
+      {onSave}
+    />
+  </div>
 {:else if loadedModule?.editorWebComponent}
-  <div bind:this={webHostEl} class="rn-plugin-web-host"></div>
+  <div bind:this={webHostEl} class="rn-plugin-web-host" data-rn-plugin-context={pluginId}></div>
 {:else}
   <div class="rn-pane-empty">Plugin "{pluginId}" has no file editor registered.</div>
 {/if}

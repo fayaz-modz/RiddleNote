@@ -66,6 +66,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             android_storage::pick_android_directory,
             status_bar::set_status_bar_appearance,
+            status_bar::set_system_bars_hidden,
             tag_index::vault_index_rebuild,
             tag_index::vault_index_update_file,
             tag_index::vault_index_remove_file,
@@ -121,6 +122,7 @@ pub fn run() {
             collab::collab_send_awareness,
             collab::collab_send_db_cursor,
             collab::collab_sync_now,
+            collab::collab_debug_stats,
             collab::collab_push_share_to_peer,
             collab::collab_respond_share_offer,
             collab::collab_remove_trusted_device,

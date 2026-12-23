@@ -263,6 +263,14 @@ export async function setStatusBarAppearance(dark: boolean): Promise<void> {
   }
 }
 
+export async function setSystemBarsHidden(hidden: boolean): Promise<void> {
+  try {
+    await invoke("set_system_bars_hidden", { hidden });
+  } catch {
+    // Android-only command; ignore elsewhere / if plugin unavailable.
+  }
+}
+
 export async function readVaultSettings(vaultPath: string) {
   return invoke<import("$lib/types").VaultSettings>("read_vault_settings", {
     vaultPath,
