@@ -29,11 +29,16 @@ export {
   matchPluginSearchProviders,
   runPluginSearchSelect,
   findPluginForExtension,
+  findAnyPluginForExtension,
+  classifyFileSupport,
+  BUILTIN_TEXT_EXTENSIONS,
+  BUILTIN_MEDIA_EXTENSIONS,
   findPluginForCodeBlock,
   runPluginCommand,
   runPluginEditorMenu,
   runPluginSidebarMenu,
 } from "./contributions";
+export type { FileSupportInfo } from "./contributions";
 export type {
   PluginManifest,
   PluginModule,

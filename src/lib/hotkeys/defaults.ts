@@ -23,6 +23,8 @@ export interface SystemHotkeyHandlers {
   openSettings: () => void;
   openHotkeysSettings: () => void;
   closeActiveTab: () => void;
+  nextTab: () => void;
+  prevTab: () => void;
   newNote: () => void;
   newDatabase: () => void;
   openDailyNote: () => void;
@@ -99,6 +101,28 @@ export function buildSystemHotkeys(h: SystemHotkeyHandlers): HotkeyCommand[] {
       allowInInputs: false,
       keywords: "close tab pane",
       run: () => h.closeActiveTab(),
+    },
+    {
+      id: "app:next-tab",
+      label: "Next tab",
+      category: "Navigation",
+      source: "system",
+      scope: "global",
+      defaultHotkey: "ctrl+tab",
+      allowInInputs: true,
+      keywords: "switch cycle forward next tab ctrl+tab",
+      run: () => h.nextTab(),
+    },
+    {
+      id: "app:prev-tab",
+      label: "Previous tab",
+      category: "Navigation",
+      source: "system",
+      scope: "global",
+      defaultHotkey: "ctrl+shift+tab",
+      allowInInputs: true,
+      keywords: "switch cycle back previous tab ctrl+shift+tab",
+      run: () => h.prevTab(),
     },
     {
       id: "app:new-note",

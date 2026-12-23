@@ -70,7 +70,7 @@
   import DatabaseGrid from "../DatabaseGrid.svelte";
   import PluginFileHost from "../PluginFileHost.svelte";
   import PluginViewHost from "../PluginViewHost.svelte";
-  import { findPluginForExtension, findPluginView } from "$lib/plugins/contributions";
+  import { classifyFileSupport, findPluginForExtension, findPluginView } from "$lib/plugins/contributions";
   import MediaViewer from "../MediaViewer.svelte";
   import SidebarView from "./views/SidebarView.svelte";
 
@@ -98,6 +98,9 @@
   );
   const activeDocRelPath = $derived(
     activeTab?.relPath ?? activeDocument?.relPath ?? ""
+  );
+  const activeFileSupport = $derived(
+    activeDocRelPath ? classifyFileSupport(activeDocRelPath) : null
   );
   const rawCode = $derived(rawCodeTabId === activeTab?.id);
   const focused = $derived(ctx.layout.focusedPaneId === pane.id);
@@ -1026,12 +1029,33 @@
     </div>
 
     <div class="rn-pane-body">
-      {#if activeDocRelPath.toLowerCase().endsWith(".rdb")}
+      {#if activeFileSupport?.kind === "database"}
         <DatabaseGrid vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
-      {:else if /\.(png|jpe?g|gif|webp|avif|bmp|ico|mp4|webm|mov|m4v|ogv|mp3|wav|ogg|m4a|flac|aac)$/i.test(activeDocRelPath)}
+      {:else if activeFileSupport?.kind === "media"}
         <MediaViewer vaultPath={ctx.vaultPath} relPath={activeDocRelPath} />
-      {:else if activeDocument && !rawCode && findPluginForExtension(activeDocRelPath.split(".").pop()?.toLowerCase() ?? "")}
-        {@const pluginMatch = findPluginForExtension(activeDocRelPath.split(".").pop()?.toLowerCase() ?? "")!}
+      {:else if activeFileSupport?.kind === "plugin-disabled" && !rawCode}
+        <div class="rn-pane-empty rn-file-guard">
+          <strong>Plugin "{activeFileSupport.manifest.name}" is disabled</strong>
+          <span>Enable it in Settings to open or preview this file.</span>
+        </div>
+      {:else if activeFileSupport?.kind === "unsupported"}
+        <div class="rn-pane-empty rn-file-guard">
+          <strong>Unsupported file type</strong>
+          <span>{activeFileSupport.ext ? `.${activeFileSupport.ext}` : activeDocRelPath} cannot be opened directly in RiddleNote.</span>
+        </div>
+      {:else if !activeDocument && activeFileSupport?.kind === "plugin"}
+        <div class="rn-pane-empty rn-file-guard">
+          <span>Plugin "{activeFileSupport.manifest.name}" is now enabled.</span>
+          <button
+            type="button"
+            class="rn-btn-neutral"
+            onclick={() => ctx.openNote(activeDocRelPath, pane.id)}
+          >
+            Load file
+          </button>
+        </div>
+      {:else if activeDocument && !rawCode && activeFileSupport?.kind === "plugin"}
+        {@const pluginMatch = activeFileSupport}
         {#key activeTab?.id ?? activeDocRelPath}
           <PluginFileHost
             pluginId={pluginMatch.manifest.id}

@@ -3638,6 +3638,43 @@
     padding: 0.2rem 0;
   }
 
+  .rn-plugin-embed {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    background: transparent;
+    border-radius: var(--rn-radius-sm, 6px);
+  }
+
+  .rn-plugin-embed svg,
+  .rn-plugin-embed img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    background: transparent;
+  }
+
+  .rn-plugin-embed iframe {
+    width: 100%;
+    border: 0;
+  }
+
+  .rn-file-guard {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    text-align: center;
+    padding: 2rem;
+    color: var(--ui-muted-foreground);
+  }
+
+  .rn-file-guard strong {
+    color: var(--ui-foreground);
+    font-weight: 600;
+  }
+
   /* Note embeds flow inline like Obsidian transclusions: a thin left rule
      and a small inset, with content at document scale (headings stepped
      down instead of full document sizes). Nested embeds indent further. */

@@ -103,6 +103,7 @@
   import {
     pluginManager,
     installPluginRuntimeHost,
+    classifyFileSupport,
     findPluginForExtension,
     getPluginExplorerMenus,
     getPluginSidebarMenus,
@@ -2031,6 +2032,25 @@
               focusedPane?.id === sidebarPane.id;
             if (activeTab && !isSidebarMain) closeTab(activeTab);
           },
+          nextTab: () => {
+            const focusedPane = layout.pane(layout.focusedPaneId);
+            if (!focusedPane || focusedPane.tabs.length < 2) return;
+            const idx = focusedPane.tabs.findIndex(
+              (entry) => entry.id === focusedPane.activeTabId
+            );
+            const next = focusedPane.tabs[(idx + 1) % focusedPane.tabs.length];
+            if (next) activateTab(focusedPane.id, next.id);
+          },
+          prevTab: () => {
+            const focusedPane = layout.pane(layout.focusedPaneId);
+            if (!focusedPane || focusedPane.tabs.length < 2) return;
+            const idx = focusedPane.tabs.findIndex(
+              (entry) => entry.id === focusedPane.activeTabId
+            );
+            const prevIdx = (idx - 1 + focusedPane.tabs.length) % focusedPane.tabs.length;
+            const prev = focusedPane.tabs[prevIdx];
+            if (prev) activateTab(focusedPane.id, prev.id);
+          },
           newNote: () => startCreateEntry("note"),
           newDatabase: () => void createDatabase(),
           openDailyNote: () => void openDailyNote(),
@@ -2071,21 +2091,17 @@
     void emitPluginEvent("note:opened", { vaultPath, relPath });
     paneId = mainTargetPaneId(paneId);
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-    const textExts = ["md", "typ", "txt", "html", "htm", "svg", "css", "js", "json", "csv"];
-    const isPdf = ext === "pdf";
-    const isDb = ext === "rdb";
-    const isPluginFile = Boolean(findPluginForExtension(ext));
-    const isMedia = [
-      "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
-      "mp4", "webm", "mov", "m4v", "ogv",
-      "mp3", "wav", "ogg", "m4a", "flac", "aac",
-    ].includes(ext);
-    if (!textExts.includes(ext) && !isPdf && !isDb && !isMedia && !isPluginFile) {
-      statusMsg = `Binary asset: ${relPath} (embed via ![[${relPath}]])`;
-      return;
-    }
+    const support = classifyFileSupport(relPath);
+    const isPdf = support.kind === "pdf";
+    const isDb = support.kind === "database";
+    const isMedia = support.kind === "media";
+    const isBlocked = support.kind === "plugin-disabled" || support.kind === "unsupported";
 
-    if (!tabs.some((tab) => tab.relPath === relPath)) {
+    if (support.kind === "plugin-disabled") {
+      statusMsg = `Plugin "${support.manifest.name}" is disabled. Enable it in Settings to open ${relPath}.`;
+    } else if (support.kind === "unsupported") {
+      statusMsg = `Unsupported file type: ${relPath}`;
+    } else if (!tabs.some((tab) => tab.relPath === relPath)) {
       const content = isPdf || isDb || isMedia ? "" : await readVaultFile(vaultPath, relPath);
       const name = relPath.split("/").pop() ?? relPath;
       tabs = [
@@ -2095,6 +2111,19 @@
       if (!isPdf && !isDb && !isMedia) {
         index.setContent(relPath, content);
       }
+    }
+
+    if (isBlocked) {
+      // Drop any stale unloaded tab entry without reading or writing the file.
+      let pane = layout.pane(paneId) ?? layout.panes()[0];
+      if (!pane) return;
+      const existing = pane.tabs.find(
+        (tab) => tab.kind === "note" && tab.relPath === relPath
+      );
+      if (existing) layout.setActive(pane.id, existing.id);
+      else layout.addTab(pane.id, makeNoteTab(relPath));
+      activeNotePath = relPath;
+      return;
     }
 
     let pane = layout.pane(paneId) ?? layout.panes()[0];

@@ -22,6 +22,8 @@ export function hashContent(input: string): string {
   return (h1 >>> 0).toString(16).padStart(8, "0");
 }
 
+const CACHE_VERSION = "v2";
+
 function makeKey(
   pluginId: string,
   kind: "embed" | "block",
@@ -29,7 +31,7 @@ function makeKey(
   contentHash: string,
   theme: "light" | "dark"
 ): string {
-  return `${pluginId}|${kind}|${target}|${contentHash}|${theme}`;
+  return `${CACHE_VERSION}|${pluginId}|${kind}|${target}|${contentHash}|${theme}`;
 }
 
 function diskPathFor(
@@ -38,7 +40,7 @@ function diskPathFor(
   contentHash: string,
   theme: "light" | "dark"
 ): string {
-  return `.riddlenote/plugins/${safeSegment(pluginId)}/cache/${kind}-${safeSegment(contentHash)}-${theme}.json`;
+  return `.riddlenote/plugins/${safeSegment(pluginId)}/cache/${CACHE_VERSION}-${kind}-${safeSegment(contentHash)}-${theme}.json`;
 }
 
 function pruneMemory() {
@@ -107,7 +109,7 @@ export async function setCachedRender(opts: {
 }
 
 export function invalidatePluginCache(pluginId: string, target?: string): void {
-  const prefix = `${pluginId}|`;
+  const prefix = `${CACHE_VERSION}|${pluginId}|`;
   for (const key of memoryCache.keys()) {
     if (!key.startsWith(prefix)) continue;
     if (!target || key.includes(`|${target}|`)) {

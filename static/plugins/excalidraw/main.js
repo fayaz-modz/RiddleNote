@@ -44520,15 +44520,20 @@ async function WuA(A, e) {
     type: "svg",
     data: {
       elements: u.elements,
-      appState: u.appState,
+      appState: {
+        ...u.appState,
+        exportBackground: !1,
+        exportWithDarkMode: e === "dark",
+        viewBackgroundColor: "transparent"
+      },
       files: u.files
     },
     config: {
       theme: e,
-      canvasBackgroundColor: e === "dark" ? "#121212" : "#ffffff"
+      canvasBackgroundColor: !1
     }
   });
-  return t.style.maxWidth = "100%", t.style.height = "auto", { kind: "svg", content: t.outerHTML };
+  return t.style.maxWidth = "100%", t.style.height = "auto", t.style.background = "transparent", { kind: "svg", content: t.outerHTML };
 }
 function AHe(A, e) {
   const u = document.createElement("div");

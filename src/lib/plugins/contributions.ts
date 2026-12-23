@@ -130,6 +130,95 @@ export function findPluginForExtension(
   return null;
 }
 
+export function findAnyPluginForExtension(
+  ext: string
+): { manifest: PluginManifest; handler: PluginFileHandlerManifest; enabled: boolean } | null {
+  const cleanExt = normExt(ext);
+  if (!cleanExt) return null;
+  const enabled = findPluginForExtension(cleanExt);
+  if (enabled) return { ...enabled, enabled: true };
+  for (const m of pluginManager.getAllManifests()) {
+    for (const fh of m.fileHandlers ?? []) {
+      if (fh.extensions.map(normExt).includes(cleanExt)) {
+        return { manifest: m, handler: fh, enabled: false };
+      }
+    }
+  }
+  return null;
+}
+
+export const BUILTIN_TEXT_EXTENSIONS = new Set([
+  "md",
+  "markdown",
+  "txt",
+  "html",
+  "htm",
+  "svg",
+  "css",
+  "js",
+  "ts",
+  "json",
+  "csv",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "sql",
+]);
+
+export const BUILTIN_MEDIA_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "avif",
+  "bmp",
+  "ico",
+  "mp4",
+  "webm",
+  "mov",
+  "m4v",
+  "ogv",
+  "mp3",
+  "wav",
+  "ogg",
+  "m4a",
+  "flac",
+  "aac",
+]);
+
+export type FileSupportInfo =
+  | { kind: "database" }
+  | { kind: "pdf" }
+  | { kind: "media" }
+  | { kind: "text" }
+  | { kind: "plugin"; manifest: PluginManifest; handler: PluginFileHandlerManifest }
+  | { kind: "plugin-disabled"; manifest: PluginManifest; handler: PluginFileHandlerManifest }
+  | { kind: "unsupported"; ext: string };
+
+export function classifyFileSupport(relPath: string): FileSupportInfo {
+  const clean = relPath.split("#")[0].split("/").pop() ?? relPath;
+  const dotIdx = clean.lastIndexOf(".");
+  const ext = dotIdx > 0 ? clean.slice(dotIdx + 1).toLowerCase() : "";
+  if (ext === "rdb") return { kind: "database" };
+  if (ext === "pdf") return { kind: "pdf" };
+  if (BUILTIN_MEDIA_EXTENSIONS.has(ext)) return { kind: "media" };
+  const pluginMatch = ext ? findAnyPluginForExtension(ext) : null;
+  if (pluginMatch) {
+    if (pluginMatch.enabled) {
+      return { kind: "plugin", manifest: pluginMatch.manifest, handler: pluginMatch.handler };
+    }
+    return {
+      kind: "plugin-disabled",
+      manifest: pluginMatch.manifest,
+      handler: pluginMatch.handler,
+    };
+  }
+  if (!ext || BUILTIN_TEXT_EXTENSIONS.has(ext)) return { kind: "text" };
+  return { kind: "unsupported", ext };
+}
+
 export function findPluginForCodeBlock(lang: string): PluginManifest | null {
   const clean = lang.trim().toLowerCase();
   if (!clean) return null;

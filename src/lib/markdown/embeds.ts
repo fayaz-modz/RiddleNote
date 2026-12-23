@@ -1,6 +1,12 @@
 import { pdfRenderPage, readVaultBinaryDataUrl, readVaultFile } from "$lib/api/vault";
 import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
 import { pluginManager } from "$lib/plugins/manager.svelte";
+import { findAnyPluginForExtension } from "$lib/plugins/contributions";
+import {
+  getCachedRender,
+  hashContent,
+  setCachedRender,
+} from "$lib/plugins/cache";
 import {
   attachCodeCopyButtons,
   buildSandboxedHtmlSrcdoc,
@@ -138,13 +144,43 @@ interface NoteEmbedListener {
 }
 
 const noteEmbedListeners = new Set<NoteEmbedListener>();
+const themeEmbedListeners = new Set<{ el: HTMLElement; refresh: () => void }>();
 const previewFileListeners = new Set<(changedPaths: string[]) => void>();
 let vaultContentSubscriptionInstalled = false;
+let themeObserverInstalled = false;
 
 function pruneDisconnectedNoteListeners() {
   for (const entry of [...noteEmbedListeners]) {
     if (!entry.el.isConnected) noteEmbedListeners.delete(entry);
   }
+  for (const entry of [...themeEmbedListeners]) {
+    if (!entry.el.isConnected) themeEmbedListeners.delete(entry);
+  }
+}
+
+function ensureThemeObserver() {
+  if (themeObserverInstalled || typeof MutationObserver === "undefined") return;
+  themeObserverInstalled = true;
+  let lastTheme = document.documentElement.dataset.colorScheme;
+  const observer = new MutationObserver(() => {
+    const nextTheme = document.documentElement.dataset.colorScheme;
+    if (nextTheme === lastTheme) return;
+    lastTheme = nextTheme;
+    pruneDisconnectedNoteListeners();
+    for (const entry of [...themeEmbedListeners]) {
+      entry.refresh();
+    }
+  });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-color-scheme"],
+  });
+}
+
+function registerThemeEmbedListener(el: HTMLElement, refresh: () => void) {
+  ensureThemeObserver();
+  pruneDisconnectedNoteListeners();
+  themeEmbedListeners.add({ el, refresh });
 }
 
 function notifyNoteKey(key: string) {
@@ -360,12 +396,197 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
       audio.src = dataUrl;
       audio.controls = true;
       bodyEl.replaceChildren(titleNode, audio);
+    } else if (kind === "plugin-disabled") {
+      const ext = src.split(".").pop()?.toLowerCase() ?? "";
+      const match = findAnyPluginForExtension(ext);
+      const pluginName = match?.manifest.name ?? "Required plugin";
+      embedNotice(
+        bodyEl,
+        `Plugin "${pluginName}" is disabled. Enable it in Settings to preview "${title}".`
+      );
+      bodyEl.prepend(titleNode);
+      return;
+    } else if (kind === "unsupported") {
+      const hasMdTwin =
+        vaultFiles.length > 0 &&
+        vaultFiles.some((f) => embedPathKey(f) === embedPathKey(`${src}.md`));
+      if (!hasMdTwin) {
+        embedNotice(bodyEl, `Unsupported file type: "${title}"`);
+        bodyEl.prepend(titleNode);
+        return;
+      }
+      // Fall through to note rendering when a literal `name.ext.md` note exists.
+      const notePath = `${src}.md`;
+      const rawMd = await readNoteSource(vp, notePath, src);
+      const sliced = extractNoteFragment(rawMd, rawSrc);
+      const sub = renderMarkdownToHtml(sliced, { allowInlineJs: allowJs });
+      const div = document.createElement("div");
+      div.className = "rn-prose rn-embed-content";
+      div.innerHTML = sub.html;
+      bodyEl.replaceChildren(titleNode, div);
+      postProcessRenderedHtml(div, {
+        vaultPath: vp,
+        relPath: notePath,
+        onMeasure: opts.onMeasure,
+        onOpenWikilink: opts.onOpenWikilink,
+      });
+      return;
+    } else if (kind === "plugin") {
+      const ext = src.split(".").pop()?.toLowerCase() ?? "";
+      const match = findAnyPluginForExtension(ext);
+      if (!match) {
+        embedNotice(bodyEl, `Unsupported file type: "${title}"`);
+        bodyEl.prepend(titleNode);
+        return;
+      }
+      if (!match.enabled) {
+        embedNotice(
+          bodyEl,
+          `Plugin "${match.manifest.name}" is disabled. Enable it in Settings to preview "${title}".`
+        );
+        bodyEl.prepend(titleNode);
+        return;
+      }
+      const key = embedPathKey(src);
+      const renderPluginEmbed = async () => {
+        if (!pluginManager.isEnabled(match.manifest.id)) {
+          embedNotice(
+            bodyEl,
+            `Plugin "${match.manifest.name}" is disabled. Enable it in Settings to preview "${title}".`
+          );
+          bodyEl.prepend(titleNode);
+          return;
+        }
+        const rawText = await readNoteSource(vp, src, src);
+        const contentHash = hashContent(rawText);
+        const theme: "light" | "dark" =
+          document.documentElement.dataset.colorScheme === "dark" ? "dark" : "light";
+        let output = await getCachedRender({
+          vaultPath: vp,
+          pluginId: match.manifest.id,
+          kind: "embed",
+          target: src,
+          contentHash,
+          theme,
+        });
+        if (!output) {
+          const lease = await pluginManager.acquire(match.manifest.id);
+          if (!lease) {
+            embedNotice(
+              bodyEl,
+              `Plugin "${match.manifest.name}" is disabled or failed to load.`
+            );
+            bodyEl.prepend(titleNode);
+            return;
+          }
+          try {
+            if (!lease.module.renderEmbed) {
+              embedNotice(
+                bodyEl,
+                `Plugin "${match.manifest.name}" does not support inline previews.`
+              );
+              bodyEl.prepend(titleNode);
+              return;
+            }
+            const settings = await lease.ctx.settings.load();
+            output = await lease.module.renderEmbed({
+              vaultPath: vp,
+              relPath: src,
+              rawText,
+              contentHash,
+              theme,
+              settings,
+            });
+            await setCachedRender({
+              vaultPath: vp,
+              pluginId: match.manifest.id,
+              kind: "embed",
+              target: src,
+              contentHash,
+              theme,
+              output,
+            });
+          } finally {
+            lease.release();
+          }
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "rn-plugin-embed";
+        const w = embedEl.dataset.rnWidth;
+        const h = embedEl.dataset.rnHeight;
+        if (output.kind === "svg") {
+          wrap.innerHTML = output.content;
+          const svgEl = wrap.querySelector("svg");
+          if (svgEl) {
+            svgEl.style.maxWidth = "100%";
+            svgEl.style.height = h ? `${h}px` : "auto";
+            if (w) svgEl.style.width = `${w}px`;
+          }
+          wrap.style.cursor = "zoom-in";
+          wrap.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(output.content)}`;
+            openImageLightbox(dataUrl, src);
+          });
+        } else if (output.kind === "image") {
+          const img = document.createElement("img");
+          img.src = output.content.startsWith("data:")
+            ? output.content
+            : `data:${output.mime ?? "image/png"};base64,${output.content}`;
+          img.alt = title;
+          if (w) img.style.width = `${w}px`;
+          if (h) img.style.height = `${h}px`;
+          img.addEventListener("load", () => opts.onMeasure?.());
+          wrap.appendChild(img);
+        } else {
+          const frame = document.createElement("iframe");
+          frame.setAttribute("sandbox", output.allowJs && allowJs ? "allow-scripts" : "");
+          frame.setAttribute("title", title);
+          frame.srcdoc = output.content;
+          frame.addEventListener("load", () => opts.onMeasure?.());
+          wrap.appendChild(frame);
+        }
+        bodyEl.replaceChildren(titleNode, wrap);
+      };
+
+      let rendering = false;
+      let renderPending = false;
+      const refresh = async () => {
+        if (rendering) {
+          renderPending = true;
+          return;
+        }
+        rendering = true;
+        try {
+          await renderPluginEmbed();
+        } catch (err) {
+          embedNotice(bodyEl, `Could not load "${src}": ${String(err)}`);
+          bodyEl.prepend(titleNode);
+        } finally {
+          rendering = false;
+          opts.onMeasure?.();
+          if (renderPending) {
+            renderPending = false;
+            void refresh();
+          }
+        }
+      };
+      registerNoteEmbedListener({
+        key,
+        vaultPath: vp,
+        notePath: src,
+        el: embedEl,
+        refresh: () => void refresh(),
+      });
+      registerThemeEmbedListener(embedEl, () => void refresh());
+      await refresh();
     } else if (kind === "typst") {
       if (!pluginManager.isEnabled("typst")) {
-        const msg = document.createElement("div");
-        msg.className = "rn-sql-error";
-        msg.textContent = "Typst core plugin is disabled.";
-        bodyEl.replaceChildren(titleNode, msg);
+        embedNotice(
+          bodyEl,
+          `Plugin "Typst" is disabled. Enable it in Settings to preview "${title}".`
+        );
+        bodyEl.prepend(titleNode);
         return;
       }
       const { renderTypstPagesWithText, typstRenderSvg } = await import("$lib/api/typst");

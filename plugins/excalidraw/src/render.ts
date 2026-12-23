@@ -16,15 +16,21 @@ export async function renderSceneToSvg(
     type: "svg",
     data: {
       elements: scene.elements as never,
-      appState: scene.appState as never,
+      appState: {
+        ...scene.appState,
+        exportBackground: false,
+        exportWithDarkMode: theme === "dark",
+        viewBackgroundColor: "transparent",
+      } as never,
       files: scene.files as never,
     },
     config: {
       theme,
-      canvasBackgroundColor: theme === "dark" ? "#121212" : "#ffffff",
+      canvasBackgroundColor: false,
     },
   });
   svg.style.maxWidth = "100%";
   svg.style.height = "auto";
+  svg.style.background = "transparent";
   return { kind: "svg", content: svg.outerHTML };
 }

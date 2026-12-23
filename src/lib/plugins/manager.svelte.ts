@@ -143,6 +143,10 @@ class PluginManager {
     return this.manifests.filter((m) => this.isEnabled(m.id));
   }
 
+  getAllManifests(): PluginManifest[] {
+    return this.manifests;
+  }
+
   getManifest(pluginId: string): PluginManifest | undefined {
     return this.manifestMap.get(pluginId);
   }
