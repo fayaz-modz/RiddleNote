@@ -17,7 +17,7 @@
 - Settings inside Core/Community plugins: `hasSettings: true` + `mountSettings(container, ctx)`. Core plugins (`tier: "core"`) are non-uninstallable; community plugins support Import / Remove.
 - Styles: optional `styles.css` (or `manifest.styles`), auto-injected on load and removed on unload.
 - Loading: read via Rust `read_plugin_file` and imported lazily as ESM `blob:` URLs (desktop & Android safe).
-- Live collab best practices: atomic `ydoc.transact()`, awareness auto-bridged on dedicated `cursor_conns` pool, skip stale cursor sample backlogs, flush large growing strokes on `pointerup`, guard Custom Element `rnContext` against `content` echoes.
+- Live collab architecture: two layers — ephemeral latest-wins deltas over `awareness` QUIC datagrams (`sendPreview`/`onPreview`, cursors, selections, drafts; 1-slot IPC gate) and durable atomic commits in `ydoc.transact()` on `pointerup`/action end; call `ackDiskSaved(content)` after saving to prevent `"1 up"` feedback loops; use `onReconnect`/`onError` for recovery and logging; keep display previews separate from disk state.
 - Navigation: `ctx.nav.{openNote, openPluginView, openSettings, openPluginSettings}`.
 - Notifications: `ctx.notify.{info, success, warning, error, dismiss}`.
 - Databases: `ctx.db.shared(relPath)` (synced `.rdb`) vs `ctx.db.local(name)` (unsynced `.local.db`).

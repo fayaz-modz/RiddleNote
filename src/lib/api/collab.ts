@@ -108,6 +108,20 @@ export async function collabSendDocUpdate(
   });
 }
 
+export async function collabAckDiskSaved(
+  vaultPath: string,
+  shareId: string,
+  relPath: string,
+  content: string
+) {
+  return invoke<void>("collab_ack_disk_saved", {
+    vaultPath,
+    shareId,
+    relPath,
+    content,
+  });
+}
+
 export async function collabSendAwareness(
   vaultPath: string,
   relPath: string,

@@ -1,8 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn log_rate_limited(bucket: &str, msg: &str) {
+    static LAST_LOGS: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let map = LAST_LOGS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let prev = guard.get(bucket).copied().unwrap_or(0);
+        if now.saturating_sub(prev) >= 5 {
+            guard.insert(bucket.to_string(), now);
+            eprintln!("{msg}");
+        }
+    }
+}
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -240,21 +256,63 @@ impl CollabEngine {
         {
             if let Some(max_sz) = conn.max_datagram_size() {
                 if bytes.len() > max_sz {
+                    log_rate_limited(
+                        "dg-oversized",
+                        &format!(
+                            "[collab:datagram] dropped oversized packet ({}B > max {}B) to {peer}",
+                            bytes.len(),
+                            max_sz
+                        ),
+                    );
                     return;
                 }
             }
-            if conn.send_datagram(bytes.into()).is_ok() {
-                return;
+            if let Err(e) = conn.send_datagram(bytes.into()) {
+                log_rate_limited(
+                    "dg-send-err",
+                    &format!("[collab:datagram] send failed to {peer}: {e}"),
+                );
+                self.inner.cursor_conns.lock().await.remove(&peer);
             }
-            self.inner.cursor_conns.lock().await.remove(&peer);
             return;
         }
         let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
-        if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_millis(800), connect_fut).await {
-            if c.max_datagram_size().map(|m| bytes.len() <= m).unwrap_or(true) {
-                let _ = c.send_datagram(bytes.into());
+        match tokio::time::timeout(Duration::from_millis(800), connect_fut).await {
+            Ok(Ok(c)) => {
+                if let Some(max_sz) = c.max_datagram_size() {
+                    if bytes.len() > max_sz {
+                        log_rate_limited(
+                            "dg-oversized",
+                            &format!(
+                                "[collab:datagram] dropped oversized packet ({}B > max {}B) to {peer}",
+                                bytes.len(),
+                                max_sz
+                            ),
+                        );
+                        self.inner.cursor_conns.lock().await.insert(peer, c);
+                        return;
+                    }
+                }
+                if let Err(e) = c.send_datagram(bytes.into()) {
+                    log_rate_limited(
+                        "dg-send-err",
+                        &format!("[collab:datagram] initial send failed to {peer}: {e}"),
+                    );
+                }
+                self.inner.cursor_conns.lock().await.insert(peer, c);
             }
-            self.inner.cursor_conns.lock().await.insert(peer, c);
+            Ok(Err(e)) => {
+                log_rate_limited(
+                    "dg-connect-err",
+                    &format!("[collab:datagram] connect failed to {peer}: {e}"),
+                );
+            }
+            Err(_) => {
+                log_rate_limited(
+                    "dg-connect-timeout",
+                    &format!("[collab:datagram] connect timed out to {peer}"),
+                );
+            }
         }
     }
 
@@ -647,19 +705,28 @@ impl CollabEngine {
                     }
                     self.mark_peer_online(app, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
                         .await;
-                    let mut did_change = false;
-                    if let Ok(bytes) = BASE64.decode(&update_b64) {
-                        let key = (vp.clone(), share_id.clone(), clean_p.clone());
-                        let changed = {
-                            let mut docs = self.inner.yrs_docs.lock().await;
-                            let doc = docs
-                                .entry(key.clone())
-                                .or_insert_with(|| new_device_doc(&local_id, &share_id, &clean_p));
-                            crdt::apply_updates(doc, &[bytes]).0
-                        };
-                        did_change = changed;
-                        if changed {
-                            self.inner.dirty_crdt_docs.lock().await.insert(key);
+                    let did_change;
+                    match BASE64.decode(&update_b64) {
+                        Ok(bytes) => {
+                            let key = (vp.clone(), share_id.clone(), clean_p.clone());
+                            let changed = {
+                                let mut docs = self.inner.yrs_docs.lock().await;
+                                let doc = docs
+                                    .entry(key.clone())
+                                    .or_insert_with(|| {
+                                        new_device_doc(&local_id, &share_id, &clean_p)
+                                    });
+                                crdt::apply_updates(doc, &[bytes]).0
+                            };
+                            did_change = changed;
+                            // Do NOT mark dirty_crdt_docs for incoming remote updates:
+                            // the authoring peer publishes its own checkpoint to iroh-docs.
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[collab:rx] invalid DocUpdate base64 for {clean_p} from {sender_id}: {e}"
+                            );
+                            return;
                         }
                     }
                     if !did_change {

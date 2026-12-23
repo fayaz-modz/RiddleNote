@@ -729,17 +729,23 @@ pub async fn collab_send_doc_update(
 ) -> Result<(), String> {
     let clean_p = clean_rel(&rel_path);
     let node = engine.ensure_node(&app).await?;
-    if let Ok(bytes) = BASE64.decode(&update_b64) {
-        let doc = engine
-            .get_or_open_yrs_doc(&vault_path, &share_id, &clean_p, &node.node_id_str)
-            .await;
-        crdt::apply_updates(&doc, &[bytes]);
-        engine
-            .inner
-            .dirty_crdt_docs
-            .lock()
-            .await
-            .insert((vault_path.clone(), share_id.clone(), clean_p.clone()));
+    match BASE64.decode(&update_b64) {
+        Ok(bytes) => {
+            let doc = engine
+                .get_or_open_yrs_doc(&vault_path, &share_id, &clean_p, &node.node_id_str)
+                .await;
+            crdt::apply_updates(&doc, &[bytes]);
+            engine
+                .inner
+                .dirty_crdt_docs
+                .lock()
+                .await
+                .insert((vault_path.clone(), share_id.clone(), clean_p.clone()));
+        }
+        Err(e) => {
+            eprintln!("[collab:tx] invalid DocUpdate base64 for {clean_p}: {e}");
+            return Err(format!("Invalid DocUpdate payload: {e}"));
+        }
     }
 
     let file_state = engine.load_collab_file_hot(&vault_path).await?;
@@ -753,6 +759,25 @@ pub async fn collab_send_doc_update(
         update_b64,
     };
     engine.broadcast_live_message(&app, share, msg).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn collab_ack_disk_saved(
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let clean_p = clean_rel(&rel_path);
+    let disk_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+    engine
+        .inner
+        .last_disk_text_hashes
+        .lock()
+        .await
+        .insert((vault_path, share_id, clean_p), disk_hash);
     Ok(())
 }
 

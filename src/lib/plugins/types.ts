@@ -224,6 +224,11 @@ export interface PluginCrdtSession {
   mode: PluginCrdtMode;
   sendUpdate: (update: Uint8Array) => void;
   sendAwareness: (update: Uint8Array) => void;
+  sendPreview?: (patch: unknown | null) => void;
+  onPreview?: (handler: (clientId: number, patch: unknown | null) => void) => () => void;
+  ackDiskSaved?: (content: string) => void;
+  onError?: (handler: (err: unknown) => void) => () => void;
+  onReconnect?: (handler: () => void) => () => void;
   stop: () => void;
 }
 

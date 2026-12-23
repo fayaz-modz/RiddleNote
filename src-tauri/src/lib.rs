@@ -119,6 +119,7 @@ pub fn run() {
             collab::collab_set_open_file,
             collab::collab_open_doc,
             collab::collab_send_doc_update,
+            collab::collab_ack_disk_saved,
             collab::collab_send_awareness,
             collab::collab_send_db_cursor,
             collab::collab_sync_now,

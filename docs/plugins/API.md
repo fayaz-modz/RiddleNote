@@ -59,9 +59,12 @@ Passed to `activate`, `mountView`, `mountSettings`, and all `on*` hooks:
 - `db.local(name?)` — unsynced raw SQLite database in `.riddlenote/plugins/<id>/local/<name>.local.db` (`query`, `exec`, `batch`).
 - `sync` — `getShareForPath`, `getPeers`, `broadcast(shareId, channel, payload)`, `onMessage(channel, handler)`.
 - `crdt` — `openSession({ vaultPath, relPath, seedContent?, mode, localNodeId, deviceName })`.
-  - Wrap multi-element edits in `ydoc.transact(() => { ... })` so peers receive them as one atomic update.
-  - Any `session.awareness.setLocalStateField(...)` call automatically broadcasts over Iroh via a dedicated isolated `cursor_conns` QUIC pool (no handshake storms, unaffected by background sync/saves).
-  - For live collaborative editors, send latest cursor position only (skip stale sample backlogs) and avoid writing large growing arrays (e.g. freehand stroke points) into `Y.Map` on every frame — flush once on `pointerup`.
+  - **Two-layer sync model**:
+    - **Live stream deltas (ephemeral, droppable, latest-wins via `awareness` QUIC datagrams)**: use `session.awareness.setLocalStateField(...)` or `session.sendPreview(patch)` / `session.onPreview((clientId, patch) => ...)` for cursors, selections, drag/resize/arrow previews, and in-progress strokes. RiddleNote gates awareness IPC with a 1-slot latest-wins queue so frames never back up.
+    - **Transactions (durable, reliable via `ydoc`)**: wrap final committed edits (on `pointerup`, delete, undo/redo, shape conversion) in `ydoc.transact(() => { ... })` so peers apply them atomically.
+  - **No feedback loops**: call `session.ackDiskSaved(content)` after saving serialized content to disk so the sync engine records the exact saved hash and never bounces incoming remote updates back as `"1 up"`.
+  - **Separate display and disk state**: keep remote ephemeral previews out of `Y.Doc` and disk serialization, and track a monotonic revision so edits arriving mid-save trigger a follow-up flush without being reset.
+  - **Reconnect & error hooks**: subscribe with `session.onReconnect(() => ...)` (fires on presence, `online`, and tab foreground) and `session.onError((err) => ...)`.
   - Note: RiddleNote automatically uses the real `localNodeId` for awareness identity even if a plugin omits it.
 - `notify` — `info`, `success`, `warning`, `error`, `dismiss` (supports `{ title, durationMs, actionLabel, onAction }`).
 - `nav` — `openNote(relPath)`, `openPluginView(pluginId, viewId)`, `openSettings(sectionId?)`, `openPluginSettings(pluginId)`.

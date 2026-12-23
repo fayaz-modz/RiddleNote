@@ -566,13 +566,17 @@ impl CollabEngine {
                 continue;
             }
             let doc_key = format!("{PREFIX_CRDT}{rel_path}");
-            if doc
+            match doc
                 .set_bytes(node.my_author, doc_key.into_bytes(), state_bytes)
                 .await
-                .is_ok()
             {
-                local_state.published_crdt_hashes.insert(key_str, hash_hex);
-                save_docs_sync_state(&vault_path, &local_state);
+                Ok(_) => {
+                    local_state.published_crdt_hashes.insert(key_str, hash_hex);
+                    save_docs_sync_state(&vault_path, &local_state);
+                }
+                Err(e) => {
+                    eprintln!("[collab:flush] set_bytes failed for {rel_path}: {e}");
+                }
             }
         }
     }

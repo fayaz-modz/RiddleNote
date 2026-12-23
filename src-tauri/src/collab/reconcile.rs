@@ -647,20 +647,36 @@ impl CollabEngine {
                 }
             }
 
-            // Publish our updated Yrs state snapshot into iroh-docs if changed and authorized.
+            // Publish our updated Yrs state snapshot into iroh-docs only when this
+            // device actually authored a local change (or no remote entry exists yet).
+            // Never re-publish a peer's incoming update back as "1 up".
             if !doc_is_empty_sv(&ydoc) && is_authorized_for_path(&share, &local_id, &rel, true) {
                 let state_bytes = doc_full_state(&ydoc);
                 let state_hash = blake3::hash(&state_bytes).to_hex().to_string();
                 let pub_key = format!("{}|{}", share.id, rel);
-                if local_sync_state.published_crdt_hashes.get(&pub_key) != Some(&state_hash) {
+                let locally_modified =
+                    local_disk_changed_crdt || is_dirty_crdt || remote_entries_count == 0;
+                if !locally_modified {
+                    if local_sync_state.published_crdt_hashes.get(&pub_key) != Some(&state_hash) {
+                        local_sync_state
+                            .published_crdt_hashes
+                            .insert(pub_key, state_hash);
+                    }
+                } else if local_sync_state.published_crdt_hashes.get(&pub_key) != Some(&state_hash) {
                     let doc_key = format!("{PREFIX_CRDT}{rel}");
-                    if doc
+                    match doc
                         .set_bytes(my_author, doc_key.into_bytes(), state_bytes)
                         .await
-                        .is_ok()
                     {
-                        local_sync_state.published_crdt_hashes.insert(pub_key, state_hash);
-                        pushed_files.push(rel.clone());
+                        Ok(_) => {
+                            local_sync_state
+                                .published_crdt_hashes
+                                .insert(pub_key, state_hash);
+                            pushed_files.push(rel.clone());
+                        }
+                        Err(e) => {
+                            eprintln!("[collab:reconcile] set_bytes failed for {rel}: {e}");
+                        }
                     }
                 }
             }

@@ -69,6 +69,8 @@ function sortByIndex(elements: ExcalidrawElementLike[]): ExcalidrawElementLike[]
 const DRAFT_WINDOW = 10;
 const DRAFT_VERSION = 0;
 const DRAFT_VERSION_NONCE = 2147483647;
+const PREVIEW_MAX_ELEMENTS = 6;
+const PREVIEW_INTERVAL_MS = 33;
 const EXCALIDRAW_PREFS_KEY = "rn:excalidraw-prefs";
 const DEFAULT_PATTERN_SIZE = 20;
 
@@ -209,6 +211,79 @@ function buildDraftChunk(el: ExcalidrawElementLike): Record<string, unknown> {
   return chunk;
 }
 
+function round1(v: unknown): number {
+  return Math.round((typeof v === "number" && Number.isFinite(v) ? v : 0) * 10) / 10;
+}
+
+function buildPreviewPatch(els: ExcalidrawElementLike[]): {
+  sig: string;
+  items: Array<Record<string, unknown>>;
+} | null {
+  if (els.length === 0 || els.length > PREVIEW_MAX_ELEMENTS) return null;
+  const items: Array<Record<string, unknown>> = [];
+  const sigParts: string[] = [];
+  for (const el of els) {
+    if (!el?.id || el.isDeleted) continue;
+    const item: Record<string, unknown> = {
+      id: el.id,
+      x: round1(el.x),
+      y: round1(el.y),
+      w: round1(el.width),
+      h: round1(el.height),
+    };
+    const angle = typeof el.angle === "number" ? Math.round(el.angle * 1000) / 1000 : 0;
+    if (angle !== 0) item.a = angle;
+    if ((el.type === "arrow" || el.type === "line") && Array.isArray(el.points)) {
+      const pts = el.points as number[][];
+      if (pts.length <= 24) {
+        const flat: number[] = [];
+        for (const p of pts) {
+          if (Array.isArray(p) && p.length >= 2) {
+            flat.push(round1(p[0]), round1(p[1]));
+          }
+        }
+        item.p = flat;
+      }
+      if ("startBinding" in el) item.sb = el.startBinding ?? null;
+      if ("endBinding" in el) item.eb = el.endBinding ?? null;
+    }
+    const v = typeof el.version === "number" ? el.version : 0;
+    const n = typeof el.versionNonce === "number" ? el.versionNonce : 0;
+    sigParts.push(`${el.id}:${v}:${n}:${item.x},${item.y},${item.w},${item.h}`);
+    items.push(item);
+  }
+  if (items.length === 0) return null;
+  return { sig: sigParts.join("|"), items };
+}
+
+function applyPreviewPatchToElement(
+  base: ExcalidrawElementLike,
+  patch: Record<string, unknown>
+): ExcalidrawElementLike {
+  const next: ExcalidrawElementLike = {
+    ...base,
+    x: typeof patch.x === "number" ? patch.x : base.x,
+    y: typeof patch.y === "number" ? patch.y : base.y,
+    width: typeof patch.w === "number" ? patch.w : base.width,
+    height: typeof patch.h === "number" ? patch.h : base.height,
+    angle: typeof patch.a === "number" ? patch.a : 0,
+    version: DRAFT_VERSION,
+    versionNonce: DRAFT_VERSION_NONCE,
+    updated: Date.now(),
+  };
+  if (Array.isArray(patch.p)) {
+    const flat = patch.p as number[];
+    const pts: number[][] = [];
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      pts.push([Number(flat[i]), Number(flat[i + 1])]);
+    }
+    if (pts.length >= 2) next.points = pts;
+  }
+  if ("sb" in patch) next.startBinding = patch.sb ?? null;
+  if ("eb" in patch) next.endBinding = patch.eb ?? null;
+  return next;
+}
+
 function mergeDraftChunk(
   buffers: Map<number, PeerDraftBuffer>,
   cid: number,
@@ -343,6 +418,16 @@ function ExcalidrawEditorView({
   const lastDraftSentLenRef = useRef(0);
   const draftBuffersRef = useRef(new Map<number, PeerDraftBuffer>());
   const lastDraftSigRef = useRef(new Map<number, string>());
+  const peerDraftElsRef = useRef(new Map<number, ExcalidrawElementLike>());
+  const peerPreviewsRef = useRef(new Map<number, Map<string, Record<string, unknown>>>());
+  const previewSentAtRef = useRef(0);
+  const lastPreviewSigRef = useRef("");
+  const durableSceneRef = useRef<ExcalidrawElementLike[] | null>(null);
+  const lastRemoteSceneSigRef = useRef("");
+  const durableRevRef = useRef(0);
+  const flushedRevRef = useRef(0);
+  const sessionAckDiskRef = useRef<((content: string) => void) | null>(null);
+  const sessionSendPreviewRef = useRef<((patch: unknown | null) => void) | null>(null);
   const suppressedStrokeIdsRef = useRef<Set<string>>(new Set());
   const hostRef = useRef<HTMLDivElement | null>(null);
   const diskTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -563,34 +648,88 @@ function ExcalidrawEditorView({
     awarenessRef.current.setLocalStateField("draft", buildDraftChunk(active));
   };
 
-  const publishPendingElements = (forceFreedraw = false, ignoreNewElement = false) => {
+  const sendActivePreview = (elements: readonly ExcalidrawElementLike[]) => {
+    const send = sessionSendPreviewRef.current;
+    if (!send || !awarenessRef.current) return;
+    const now = Date.now();
+    if (now - previewSentAtRef.current < PREVIEW_INTERVAL_MS) return;
+    const changed: ExcalidrawElementLike[] = [];
+    for (const el of elements) {
+      if (!el?.id || isDraftElement(el) || suppressedStrokeIdsRef.current.has(el.id)) continue;
+      if (el.type === "freedraw") continue;
+      if (lastVersionsRef.current.get(el.id) !== elemKey(el)) {
+        changed.push(el);
+        if (changed.length > PREVIEW_MAX_ELEMENTS) return;
+      }
+    }
+    if (changed.length === 0) return;
+    const patch = buildPreviewPatch(changed);
+    if (!patch || patch.sig === lastPreviewSigRef.current) return;
+    previewSentAtRef.current = now;
+    lastPreviewSigRef.current = patch.sig;
+    send({ s: patch.sig, e: patch.items });
+  };
+
+  const clearLiveOverlaysOut = () => {
+    lastDraftSentIdRef.current = "";
+    lastDraftSentLenRef.current = 0;
+    lastPreviewSigRef.current = "";
+    awarenessRef.current?.setLocalStateField("draft", null);
+    sessionSendPreviewRef.current?.(null);
+  };
+
+  const buildDisplayElements = (durableEls: readonly ExcalidrawElementLike[]) => {
+    const activePreviewPatches = new Map<string, Record<string, unknown>>();
+    for (const peerMap of peerPreviewsRef.current.values()) {
+      for (const [id, patch] of peerMap.entries()) {
+        activePreviewPatches.set(id, patch);
+      }
+    }
+    const activeDrafts = Array.from(peerDraftElsRef.current.values()).filter(
+      (el) => el?.id && !lastVersionsRef.current.has(el.id)
+    );
+    if (activePreviewPatches.size === 0 && activeDrafts.length === 0) {
+      return [...durableEls];
+    }
+    const out: ExcalidrawElementLike[] = durableEls.map((el) => {
+      const patch = activePreviewPatches.get(el.id);
+      if (patch && !pointerDownRef.current) {
+        return applyPreviewPatchToElement(el, patch);
+      }
+      return el;
+    });
+    const presentIds = new Set(out.map((e) => e.id));
+    for (const draft of activeDrafts) {
+      if (!presentIds.has(draft.id)) {
+        out.push(draft);
+      }
+    }
+    return out;
+  };
+
+  const publishPendingElements = (forceCommit = false, ignoreNewElement = false) => {
     const pending = pendingSceneRef.current;
     const elMap = elMapRef.current;
     if (!pending || !elMap) return;
 
-    // Never commit a stroke while Excalidraw still owns it in appState.newElement;
-    // stray multi-touch pointerup/pointercancel events must not prematurely lock out drafts.
     const liveNew = ignoreNewElement ? null : liveNewFreedraw(pending.appState);
-    const activeDraft =
-      liveNew ??
-      (!forceFreedraw && pointerDownRef.current
-        ? findActiveFreedraw(pending.elements, pending.appState)
-        : null);
-    if (activeDraft) {
-      sendActiveDraft(pending.elements, pending.appState);
+    const stillInteracting = Boolean(liveNew) || (!forceCommit && pointerDownRef.current);
+
+    // Layer 1: While dragging / drawing / resizing / adjusting arrows, emit only
+    // droppable live deltas over awareness datagrams — zero Y.Doc writes, zero disk saves.
+    if (stillInteracting) {
+      const activeDraft = liveNew ?? findActiveFreedraw(pending.elements, pending.appState);
+      if (activeDraft) {
+        sendActiveDraft(pending.elements, pending.appState);
+      }
+      sendActivePreview(pending.elements);
+      return;
     }
 
-    const stillDrawing = Boolean(liveNew) || (!forceFreedraw && pointerDownRef.current);
+    // Layer 2: Commit final durable state atomically inside a single Yjs transaction.
     const changedEls: Array<{ el: ExcalidrawElementLike; verKey: string }> = [];
     for (const el of pending.elements) {
       if (!el?.id || isDraftElement(el) || suppressedStrokeIdsRef.current.has(el.id)) continue;
-      if (
-        stillDrawing &&
-        ((activeDraft && el.id === activeDraft.id) ||
-          (lastDraftSentIdRef.current && el.id === lastDraftSentIdRef.current))
-      ) {
-        continue;
-      }
       const lv = typeof el.version === "number" ? el.version : 0;
       const ln = typeof el.versionNonce === "number" ? el.versionNonce : 0;
       const verKey = `${lv}:${ln}`;
@@ -603,26 +742,14 @@ function ExcalidrawEditorView({
         }
       }
     }
-    const shouldClearDraft = forceFreedraw && !liveNew;
+
     if (changedEls.length === 0) {
-      if (shouldClearDraft) {
-        lastDraftSentIdRef.current = "";
-        lastDraftSentLenRef.current = 0;
-        awarenessRef.current?.setLocalStateField("draft", null);
-      }
+      if (forceCommit) clearLiveOverlaysOut();
       return;
     }
 
-    // Flush pointer batch with the scene update so remote cursor stays locked
-    // to the shape being moved or resized (official Excalidraw @next contract).
     batcherRef.current?.flush();
-
-    // Clear ephemeral pen preview once the durable element batch commits.
-    if (shouldClearDraft) {
-      lastDraftSentIdRef.current = "";
-      lastDraftSentLenRef.current = 0;
-      awarenessRef.current?.setLocalStateField("draft", null);
-    }
+    clearLiveOverlaysOut();
 
     const writeBatch = () => {
       for (const { el, verKey } of changedEls) {
@@ -635,6 +762,12 @@ function ExcalidrawEditorView({
     } else {
       writeBatch();
     }
+    const cleanDurable = pending.elements.filter(
+      (el) => !isDraftElement(el) && !suppressedStrokeIdsRef.current.has(el.id)
+    );
+    durableSceneRef.current = cleanDurable;
+    lastRemoteSceneSigRef.current = sceneVersionSig(cleanDurable);
+    durableRevRef.current += 1;
     dirtyForDiskRef.current = true;
   };
 
@@ -695,8 +828,21 @@ function ExcalidrawEditorView({
       ydocRef.current = session.ydoc as unknown as { transact?: (fn: () => void) => void };
       elMapRef.current = elMap;
       awarenessRef.current = session.awareness;
+      sessionAckDiskRef.current = session.ackDiskSaved ?? null;
+      sessionSendPreviewRef.current =
+        session.sendPreview ?? ((patch) => session.awareness.setLocalStateField("preview", patch));
       toldSelectionRef.current.reset();
       const localClientId = (session.ydoc as unknown as { clientID?: number }).clientID;
+
+      const renderDisplayOverlay = () => {
+        if (stopped || !apiRef.current || pointerDownRef.current) return;
+        const base =
+          durableSceneRef.current ??
+          (apiRef.current.getSceneElementsIncludingDeleted?.() ?? []).filter(
+            (el) => !isDraftElement(el) && !suppressedStrokeIdsRef.current.has(el.id)
+          );
+        applySceneUpdateRemote(buildDisplayElements(base));
+      };
 
       const syncCollaborators = () => {
         if (stopped || !apiRef.current) return;
@@ -725,23 +871,16 @@ function ExcalidrawEditorView({
           applyRemoteUpdate({ collaborators });
         }
 
-        const activeDraftIds = new Set<string>();
+        let overlayChanged = false;
+        const seenClients = new Set<number>();
         for (const [cid, state] of states.entries()) {
           if (cid === localClientId) continue;
-          const rawDraft = state?.draft as Record<string, unknown> | null | undefined;
-          if (rawDraft?.id && !lastVersionsRef.current.has(String(rawDraft.id))) {
-            activeDraftIds.add(String(rawDraft.id));
-          }
-        }
-        let draftSceneUpdated = false;
-        for (const [cid, state] of states.entries()) {
-          if (cid === localClientId) continue;
+          seenClients.add(cid);
           const pb = state?.pointerBatch as {
             pointer?: unknown;
             button?: "up" | "down";
           } | undefined;
           if (pb?.pointer && apiRef.current.updateCollaboratorPointer) {
-            // Skip delayed sample replay — snap smoothly to latest known position.
             apiRef.current.updateCollaboratorPointer(String(cid), {
               pointer: pb.pointer,
               button: pb.button ?? "up",
@@ -751,38 +890,48 @@ function ExcalidrawEditorView({
           }
           const rawDraft = state?.draft as Record<string, unknown> | null | undefined;
           const draftId = rawDraft?.id ? String(rawDraft.id) : "";
-          if (rawDraft && draftId && !pointerDownRef.current && !lastVersionsRef.current.has(draftId)) {
+          if (rawDraft && draftId && !lastVersionsRef.current.has(draftId)) {
             const mergedDraft = mergeDraftChunk(draftBuffersRef.current, cid, rawDraft);
             if (mergedDraft && lastDraftSigRef.current.get(cid) !== mergedDraft.sig) {
               lastDraftSigRef.current.set(cid, mergedDraft.sig);
-              const localEls = apiRef.current.getSceneElementsIncludingDeleted?.() ?? [];
-              let replaced = false;
-              const next = localEls
-                .filter((el) => !isDraftElement(el) || activeDraftIds.has(el.id))
-                .map((el) => {
-                  if (el.id === mergedDraft.element.id) {
-                    replaced = true;
-                    return mergedDraft.element;
-                  }
-                  return el;
-                });
-              if (!replaced) next.push(mergedDraft.element);
-              draftSceneUpdated = true;
-              applySceneUpdateRemote(next);
+              peerDraftElsRef.current.set(cid, mergedDraft.element);
+              overlayChanged = true;
             }
           } else {
+            if (peerDraftElsRef.current.delete(cid)) overlayChanged = true;
             draftBuffersRef.current.delete(cid);
             lastDraftSigRef.current.delete(cid);
           }
-        }
-        if (!draftSceneUpdated && !pointerDownRef.current) {
-          const localEls = apiRef.current.getSceneElementsIncludingDeleted?.() ?? [];
-          const cleaned = localEls.filter(
-            (el) => !isDraftElement(el) || activeDraftIds.has(el.id)
-          );
-          if (cleaned.length !== localEls.length) {
-            applySceneUpdateRemote(cleaned);
+
+          const rawPreview = state?.preview as { e?: Array<Record<string, unknown>> } | null | undefined;
+          if (rawPreview && Array.isArray(rawPreview.e) && rawPreview.e.length > 0) {
+            const map = new Map<string, Record<string, unknown>>();
+            for (const item of rawPreview.e) {
+              if (item && typeof item.id === "string") map.set(item.id, item);
+            }
+            peerPreviewsRef.current.set(cid, map);
+            overlayChanged = true;
+          } else if (peerPreviewsRef.current.delete(cid)) {
+            overlayChanged = true;
           }
+        }
+        // Evict disconnected peers' ephemeral overlays immediately.
+        for (const cid of Array.from(peerDraftElsRef.current.keys())) {
+          if (!seenClients.has(cid)) {
+            peerDraftElsRef.current.delete(cid);
+            draftBuffersRef.current.delete(cid);
+            lastDraftSigRef.current.delete(cid);
+            overlayChanged = true;
+          }
+        }
+        for (const cid of Array.from(peerPreviewsRef.current.keys())) {
+          if (!seenClients.has(cid)) {
+            peerPreviewsRef.current.delete(cid);
+            overlayChanged = true;
+          }
+        }
+        if (overlayChanged) {
+          renderDisplayOverlay();
         }
       };
       session.awareness.on("change", syncCollaborators);
@@ -797,57 +946,64 @@ function ExcalidrawEditorView({
         }
         if (remoteEls.length === 0) return;
 
-        // Sort by fractional `index` so reconcileElements preserves z-order
-        // and doesn't misread reordered items as moved.
         const sortedRemote = sortByIndex(remoteEls);
+        let changed = false;
+        const changedIds = new Set<string>();
         const deletedIds = new Set<string>();
         for (const el of sortedRemote) {
-          if (el?.id && el.isDeleted) deletedIds.add(el.id);
-        }
-        if (deletedIds.size > 0) {
-          for (const [cid, buf] of draftBuffersRef.current.entries()) {
-            if (buf?.id && deletedIds.has(buf.id)) {
-              draftBuffersRef.current.delete(cid);
-              lastDraftSigRef.current.delete(cid);
-            }
-          }
-        }
-        const activeDraftIds = new Set<string>();
-        for (const buf of draftBuffersRef.current.values()) {
-          if (buf?.id && !deletedIds.has(buf.id)) activeDraftIds.add(buf.id);
-        }
-        const localEls = (apiRef.current.getSceneElementsIncludingDeleted?.() ?? []).filter(
-          (el) =>
-            !suppressedStrokeIdsRef.current.has(el.id) &&
-            (!isDraftElement(el) ||
-              (pointerDownRef.current && !deletedIds.has(el.id)) ||
-              activeDraftIds.has(el.id))
-        );
-        const localAppState = apiRef.current.getAppState?.() ?? {};
-        const merged = reconcileElements(
-          localEls as never,
-          sortedRemote as never,
-          localAppState as never
-        ) as unknown as ExcalidrawElementLike[];
-
-        let changed = false;
-        for (const el of sortedRemote) {
           if (!el?.id || isDraftElement(el)) continue;
+          if (el.isDeleted) deletedIds.add(el.id);
           const k = elemKey(el);
           if (lastVersionsRef.current.get(el.id) !== k) {
             lastVersionsRef.current.set(el.id, k);
+            changedIds.add(el.id);
             changed = true;
           }
         }
         if (!changed) return;
 
+        // Evict any preview or draft whose durable element just committed or deleted.
+        for (const [cid, buf] of draftBuffersRef.current.entries()) {
+          if (buf?.id && (deletedIds.has(buf.id) || changedIds.has(buf.id))) {
+            draftBuffersRef.current.delete(cid);
+            lastDraftSigRef.current.delete(cid);
+            peerDraftElsRef.current.delete(cid);
+          }
+        }
+        for (const [cid, peerMap] of peerPreviewsRef.current.entries()) {
+          for (const id of changedIds) peerMap.delete(id);
+          if (peerMap.size === 0) peerPreviewsRef.current.delete(cid);
+        }
+
+        const localDurable = (
+          durableSceneRef.current ??
+          apiRef.current.getSceneElementsIncludingDeleted?.() ??
+          []
+        ).filter((el) => !isDraftElement(el) && !suppressedStrokeIdsRef.current.has(el.id));
+        const localAppState = apiRef.current.getAppState?.() ?? {};
+        const merged = reconcileElements(
+          localDurable as never,
+          sortedRemote as never,
+          localAppState as never
+        ) as unknown as ExcalidrawElementLike[];
+
+        durableSceneRef.current = merged;
+        lastRemoteSceneSigRef.current = sceneVersionSig(merged);
+        durableRevRef.current += 1;
         dirtyForDiskRef.current = true;
-        applySceneUpdateRemote(merged);
-        scheduleDiskFlush(800);
+        applySceneUpdateRemote(buildDisplayElements(merged));
+        scheduleDiskFlush(1500);
       };
 
       const onMapChange = () => applyFromMap();
       elMap.observe(onMapChange);
+
+      const unsubReconnect = session.onReconnect?.(() => {
+        if (!stopped) {
+          applyFromMap();
+          syncCollaborators();
+        }
+      });
 
       const seedBatch = () => {
         for (const el of initialScene.current.elements) {
@@ -870,8 +1026,13 @@ function ExcalidrawEditorView({
       syncCollaborators();
 
       sessionStop = () => {
+        unsubReconnect?.();
         session.awareness.off("change", syncCollaborators);
         awarenessRef.current = null;
+        sessionAckDiskRef.current = null;
+        sessionSendPreviewRef.current = null;
+        peerDraftElsRef.current.clear();
+        peerPreviewsRef.current.clear();
         ydocRef.current = null;
         elMap.unobserve(onMapChange);
         elMapRef.current = null;
@@ -910,11 +1071,15 @@ function ExcalidrawEditorView({
           appState: pending.appState,
           files: pending.files,
         });
-        if (flushed !== lastSerializedRef.current) {
-          lastSerializedRef.current = flushed;
-          ctx.onChange(flushed);
-          ctx.onSave();
-        }
+      if (
+        flushed &&
+        flushed !== lastSerializedRef.current
+      ) {
+        lastSerializedRef.current = flushed;
+        ctx.onChange(flushed);
+        ctx.onSave();
+        sessionAckDiskRef.current?.(flushed);
+      }
       }
     };
   }, []);
@@ -926,10 +1091,19 @@ function ExcalidrawEditorView({
       saveTimerRef.current = null;
     }
     diskTimerRef.current = setTimeout(() => {
-      if (pointerDownRef.current || !dirtyForDiskRef.current) {
+      diskTimerRef.current = null;
+      if (pointerDownRef.current) {
         return;
       }
-      const rawEls = apiRef.current?.getSceneElementsIncludingDeleted?.() ?? pendingSceneRef.current?.elements ?? [];
+      if (!dirtyForDiskRef.current && durableRevRef.current <= flushedRevRef.current) {
+        return;
+      }
+      const revAtStart = durableRevRef.current;
+      const rawEls =
+        durableSceneRef.current ??
+        apiRef.current?.getSceneElementsIncludingDeleted?.() ??
+        pendingSceneRef.current?.elements ??
+        [];
       const els = rawEls.filter(
         (el) => !isDraftElement(el) && !suppressedStrokeIdsRef.current.has(el.id)
       );
@@ -937,11 +1111,10 @@ function ExcalidrawEditorView({
       const files = pendingSceneRef.current?.files ?? initialScene.current.files;
       const versionSig = sceneVersionSig(els);
       if (versionSig === lastSerializedVersionRef.current) {
-        dirtyForDiskRef.current = false;
+        flushedRevRef.current = Math.max(flushedRevRef.current, revAtStart);
+        dirtyForDiskRef.current = durableRevRef.current > flushedRevRef.current;
         return;
       }
-      lastSerializedVersionRef.current = versionSig;
-      dirtyForDiskRef.current = false;
       const nextSerialized = serializeScene({
         type: "excalidraw",
         version: 2,
@@ -950,11 +1123,19 @@ function ExcalidrawEditorView({
         appState,
         files,
       });
-      if (nextSerialized === lastSerializedRef.current) return;
-      lastSerializedRef.current = nextSerialized;
-      // Persist to disk just like Markdown notes (~1s after changes settle).
-      ctx.onChange(nextSerialized);
-      ctx.onSave();
+      lastSerializedVersionRef.current = versionSig;
+      flushedRevRef.current = Math.max(flushedRevRef.current, revAtStart);
+      dirtyForDiskRef.current = durableRevRef.current > flushedRevRef.current;
+      if (nextSerialized !== lastSerializedRef.current) {
+        lastSerializedRef.current = nextSerialized;
+        ctx.onChange(nextSerialized);
+        ctx.onSave();
+        // Ack disk hash so Rust never treats this save as a new offline "1 up" edit.
+        sessionAckDiskRef.current?.(nextSerialized);
+      }
+      if (durableRevRef.current > flushedRevRef.current) {
+        scheduleDiskFlush(800);
+      }
     }, delayMs);
   };
 
@@ -965,19 +1146,18 @@ function ExcalidrawEditorView({
   ) => {
     syncBgPatternTransform(appState);
     if (applyingRemoteRef.current) return;
-    pendingSceneRef.current = { elements, appState, files };
-    if (hasUserInteractedRef.current) {
-      dirtyForDiskRef.current = true;
-    }
+
+    const durableEls = elements.filter(
+      (el) => !isDraftElement(el) && !suppressedStrokeIdsRef.current.has(el.id)
+    );
+    const durableSig = sceneVersionSig(durableEls);
+    const isEchoOfRemote = !pointerDownRef.current && durableSig === lastRemoteSceneSigRef.current;
 
     const sel = (appState.selectedElementIds ?? {}) as Record<string, true>;
     if (toldSelectionRef.current.shouldTell(sel as never)) {
       awarenessRef.current?.setLocalStateField("selection", sel);
     }
 
-    if (pointerDownRef.current || liveNewFreedraw(appState)) {
-      sendActiveDraft(elements, appState);
-    }
     const nextPrefs = pickExcalidrawPrefs(appState);
     const nextPrefsJson = JSON.stringify(nextPrefs);
     if (nextPrefsJson !== lastPrefsJsonRef.current) {
@@ -993,8 +1173,22 @@ function ExcalidrawEditorView({
         }
       }, 200);
     }
+
+    if (isEchoOfRemote) return;
+
+    pendingSceneRef.current = { elements, appState, files };
+    if (pointerDownRef.current || liveNewFreedraw(appState)) {
+      sendActiveDraft(elements, appState);
+      sendActivePreview(elements);
+      return;
+    }
+    if (hasUserInteractedRef.current) {
+      durableSceneRef.current = durableEls;
+      durableRevRef.current += 1;
+      dirtyForDiskRef.current = true;
+    }
     throttledPublishRef.current?.();
-    if (!pointerDownRef.current && hasUserInteractedRef.current) {
+    if (hasUserInteractedRef.current) {
       scheduleDiskFlush(1000);
     }
   };
@@ -1109,8 +1303,15 @@ function ExcalidrawEditorView({
           if (ydocRef.current?.transact) ydocRef.current.transact(write);
           else write();
         }
+        clearLiveOverlaysOut();
+        const curDurable = (apiRef.current?.getSceneElementsIncludingDeleted?.() ?? []).filter(
+          (item) => !isDraftElement(item) && !suppressedStrokeIdsRef.current.has(item.id)
+        );
+        durableSceneRef.current = curDurable;
+        lastRemoteSceneSigRef.current = sceneVersionSig(curDurable);
+        durableRevRef.current += 1;
         dirtyForDiskRef.current = true;
-        scheduleDiskFlush(800);
+        scheduleDiskFlush(1000);
       },
     });
 
@@ -1120,6 +1321,8 @@ function ExcalidrawEditorView({
       lastDraftSentIdRef.current = "";
       lastDraftSentLenRef.current = 0;
       draftSentAtRef.current = 0;
+      lastPreviewSigRef.current = "";
+      previewSentAtRef.current = 0;
       if (diskTimerRef.current) {
         clearTimeout(diskTimerRef.current);
         diskTimerRef.current = null;
@@ -1330,9 +1533,11 @@ function ExcalidrawEditorView({
         const wasDown = pointerDownRef.current;
         pointerDownRef.current = payload.button === "down";
         if (payload.button === "down") {
-          sendActiveDraft();
+          const pending = pendingSceneRef.current;
+          sendActiveDraft(pending?.elements, pending?.appState);
+          if (pending?.elements) sendActivePreview(pending.elements);
         } else if (wasDown && !pointerDownRef.current) {
-          scheduleDiskFlush(200);
+          scheduleDiskFlush(1000);
         }
         batcherRef.current?.push(payload.pointer, payload.button);
       },
