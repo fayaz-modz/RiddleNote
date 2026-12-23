@@ -36,7 +36,9 @@
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["riddlenote"]
+        "schemes": [
+          "riddlenote"
+        ]
       }
     }
   }

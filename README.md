@@ -67,7 +67,13 @@ bun run tauri ios build -- --no-sign
 
 ## CI/CD Releases
 
-Pushing a `v*` tag triggers [release.yml](.github/workflows/release.yml), which creates a draft GitHub Release and builds:
+Bump the app version across `package.json`, `tauri.conf.json`, and `Cargo.toml`:
+
+```bash
+bun run release 0.1.2-alpha
+```
+
+Then commit and push a `v*` tag to trigger [release.yml](.github/workflows/release.yml), which creates a draft GitHub Release and builds:
 
 - Windows (`x86_64` & `arm64`)
 - macOS (`aarch64` & `x86_64`)
