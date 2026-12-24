@@ -21,6 +21,10 @@ typst-assets = { version = "0.15.1", features = ["fonts"] }
 
 [dependencies]
 rn-core = { path = "../crates/rn-core" }
+# Unified `riddlenote` binary: `serve`/`token`/`password` dispatch into the
+# daemon CLI and `mcp` into the stdio shim (also shipped standalone).
+rn-daemon = { path = "../crates/rn-daemon" }
+rn-mcp = { path = "../crates/rn-mcp" }
 tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"

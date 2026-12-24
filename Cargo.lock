@@ -6670,6 +6670,8 @@ dependencies = [
  "notify",
  "reqwest",
  "rn-core",
+ "rn-daemon",
+ "rn-mcp",
  "rusqlite",
  "rustls",
  "serde",
