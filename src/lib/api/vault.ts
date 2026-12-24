@@ -309,3 +309,35 @@ export async function setDeveloperApi(
     bind: bind ?? null,
   });
 }
+
+export interface BackgroundSyncStatus {
+  mode: string;
+  windowStartUtcMins: number;
+  windowDurationMins: number;
+  periodicIntervalMins: number;
+  periodicWindowMins: number;
+  serviceEnabled: boolean;
+  serviceRunning: boolean;
+}
+
+export async function getBackgroundSync(): Promise<BackgroundSyncStatus> {
+  return invoke<BackgroundSyncStatus>("developer_get_background_sync");
+}
+
+export async function setBackgroundSync(input: {
+  mode: string;
+  windowStartUtcMins: number;
+  windowDurationMins: number;
+  periodicIntervalMins: number;
+  periodicWindowMins: number;
+  serviceEnabled: boolean;
+}): Promise<BackgroundSyncStatus> {
+  return invoke<BackgroundSyncStatus>("developer_set_background_sync", {
+    mode: input.mode,
+    windowStartUtcMins: input.windowStartUtcMins,
+    windowDurationMins: input.windowDurationMins,
+    periodicIntervalMins: input.periodicIntervalMins,
+    periodicWindowMins: input.periodicWindowMins,
+    serviceEnabled: input.serviceEnabled,
+  });
+}

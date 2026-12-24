@@ -174,6 +174,11 @@ async fn serve(args: &[String]) -> Result<(), String> {
         Some(db_pool.clone()),
     ));
     let engine = CollabEngine::default();
+    if let Ok(cfg) = load_config(&paths) {
+        engine
+            .set_sync_schedule(rn_core::collab::scheduler::SyncSchedule::from_developer_config(&cfg.developer))
+            .await;
+    }
     let hooks = SyncHooks::new(engine.clone(), host);
     let sink: Arc<dyn VaultEventSink> = Arc::new(DaemonVaultSink {
         events: events_tx.clone(),

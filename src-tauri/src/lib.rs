@@ -1,3 +1,4 @@
+mod android_bg;
 mod android_storage;
 mod commands;
 mod pdf;
@@ -66,6 +67,7 @@ pub fn run() {
         .manage(std::sync::Arc::new(rn_core::plugin_db::PluginDbPool::default()))
         .manage(commands::EmbeddedDaemon::default())
         .plugin(android_storage::init())
+        .plugin(android_bg::init())
         .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(external_links_plugin())
@@ -166,6 +168,8 @@ pub fn run() {
             plugins::remove_plugin_folder,
             commands::developer_get_status,
             commands::developer_set_enabled,
+            commands::developer_get_background_sync,
+            commands::developer_set_background_sync,
             commands::get_file_metadata,
             commands::open_folder,
             commands::toggle_devtools,

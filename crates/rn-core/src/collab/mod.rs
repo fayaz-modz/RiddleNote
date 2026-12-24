@@ -6,6 +6,7 @@ pub mod host;
 pub mod json_crdt;
 pub mod paths;
 pub mod reconcile;
+pub mod scheduler;
 pub mod store;
 pub(crate) mod tombstones;
 pub mod types;
@@ -104,6 +105,7 @@ pub(crate) struct CollabEngineInner {
     pub local_device_name: RwLock<String>,
     pub local_avatar_id: RwLock<String>,
     pub presence: Mutex<HashMap<String, String>>,
+    pub sync_schedule: RwLock<scheduler::SyncSchedule>,
     pub loop_started: AtomicBool,
     pub sync_now_depth: AtomicUsize,
 }
@@ -137,6 +139,7 @@ impl Default for CollabEngineInner {
             local_device_name: RwLock::new("My Device".to_string()),
             local_avatar_id: RwLock::new("orbit-01".to_string()),
             presence: Mutex::new(HashMap::new()),
+            sync_schedule: RwLock::new(scheduler::SyncSchedule::Always),
             loop_started: AtomicBool::new(false),
             sync_now_depth: AtomicUsize::new(0),
         }

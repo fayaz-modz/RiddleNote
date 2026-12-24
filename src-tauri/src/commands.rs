@@ -19,7 +19,7 @@ use rn_core::database::{
 };
 use rn_core::plugin_db::PluginDbPool;
 use rn_core::tag_index::{IndexEventSink, IndexedTagRow, TagIndexStatus};
-use rn_core::vault::config::{load_config, save_config, AppConfig, AppPaths, VaultSettings};
+use rn_core::vault::config::{load_config, save_config, AppConfig, AppPaths, DeveloperConfig, VaultSettings};
 use rn_core::vault::{VaultCssEntry, VaultEntry, VaultEventSink, VaultFontEntry, VaultWatcher, MovedEntry};
 use rn_core::SyncHooks;
 
@@ -56,6 +56,7 @@ pub(crate) fn collab_host(app: &AppHandle) -> Arc<dyn CollabHost> {
     Arc::new(LocalCollabHost::new(
         app_paths(app).data_dir,
         Arc::new(move |event, payload| {
+            handle_bg_event(&app_c, event, &payload);
             let _ = app_c.emit(event, payload);
         }),
         Some(db_pool_of(app)),
@@ -1045,6 +1046,7 @@ async fn start_embedded_server(app: &AppHandle) -> Result<(), String> {
             let logs_c = logs.clone();
             move |event: &str, payload: JsonValue| {
                 rn_daemon::record_event(&logs_c, event, &payload);
+                handle_bg_event(&app_c, event, &payload);
                 let _ = app_c.emit(event, payload.clone());
                 let _ = tx.send((event.to_string(), payload));
             }
@@ -1126,6 +1128,14 @@ async fn stop_embedded_server(app: &AppHandle) {
 pub(crate) async fn maybe_autostart(app: &AppHandle) {
     let paths = app_paths(app);
     let Ok(cfg) = load_config(&paths) else { return };
+    engine_of(app)
+        .set_sync_schedule(rn_core::collab::scheduler::SyncSchedule::from_developer_config(
+            &cfg.developer,
+        ))
+        .await;
+    if cfg.developer.bg_service_enabled {
+        let _ = crate::android_bg::start(app, &bg_summary_text(&cfg.developer)).await;
+    }
     if cfg.developer.api_enabled {
         if let Err(e) = start_embedded_server(app).await {
             eprintln!("riddlenote: embedded API server autostart failed: {e}");
@@ -1159,4 +1169,133 @@ pub async fn developer_set_enabled(
         stop_embedded_server(&app).await;
     }
     Ok(developer_status(&app))
+}
+
+// ---- Android background sync (schedule + foreground service) ----
+
+fn bg_window_secs(dev: &DeveloperConfig) -> u64 {
+    match dev.bg_mode.as_str() {
+        "scheduled" => (dev.bg_window_duration_mins.max(1) as u64) * 60,
+        "periodic" => (dev.bg_periodic_window_mins.max(1) as u64) * 60,
+        _ => 60,
+    }
+}
+
+fn bg_summary_text(dev: &DeveloperConfig) -> String {
+    match dev.bg_mode.as_str() {
+        "scheduled" => format!(
+            "Daily sync window · {} min",
+            dev.bg_window_duration_mins.max(1)
+        ),
+        "periodic" => format!(
+            "Sync every {} min · {} min window",
+            dev.bg_periodic_interval_mins.max(1),
+            dev.bg_periodic_window_mins.max(1)
+        ),
+        _ => "Background sync always on".to_string(),
+    }
+}
+
+/// Forward rn-core scheduler events to the Android service: wake lock +
+/// alarm for the next window. No-op off Android (plugin stubs).
+fn handle_bg_event(app: &AppHandle, event: &str, payload: &JsonValue) {
+    match event {
+        "bg-window-start" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let secs = load_config(&app_paths(&app2))
+                    .map(|c| bg_window_secs(&c.developer))
+                    .unwrap_or(60);
+                crate::android_bg::wake(&app2, secs + 30).await;
+            });
+        }
+        "bg-window-end" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::android_bg::release_wake(&app2).await;
+            });
+        }
+        "bg-next-wake" => {
+            if let Some(at) = payload.get("at").and_then(|v| v.as_u64()) {
+                let app2 = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::android_bg::schedule_wake(&app2, at * 1000).await;
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncStatus {
+    pub mode: String,
+    pub window_start_utc_mins: u32,
+    pub window_duration_mins: u32,
+    pub periodic_interval_mins: u32,
+    pub periodic_window_mins: u32,
+    pub service_enabled: bool,
+    pub service_running: bool,
+}
+
+async fn bg_status(app: &AppHandle, cfg: &AppConfig) -> BackgroundSyncStatus {
+    BackgroundSyncStatus {
+        mode: cfg.developer.bg_mode.clone(),
+        window_start_utc_mins: cfg.developer.bg_window_start_utc_mins,
+        window_duration_mins: cfg.developer.bg_window_duration_mins,
+        periodic_interval_mins: cfg.developer.bg_periodic_interval_mins,
+        periodic_window_mins: cfg.developer.bg_periodic_window_mins,
+        service_enabled: cfg.developer.bg_service_enabled,
+        service_running: crate::android_bg::is_running(app).await,
+    }
+}
+
+#[tauri::command]
+pub async fn developer_get_background_sync(
+    app: AppHandle,
+) -> Result<BackgroundSyncStatus, String> {
+    let paths = app_paths(&app);
+    let cfg = load_config(&paths)?;
+    Ok(bg_status(&app, &cfg).await)
+}
+
+#[tauri::command]
+pub async fn developer_set_background_sync(
+    app: AppHandle,
+    mode: String,
+    window_start_utc_mins: u32,
+    window_duration_mins: u32,
+    periodic_interval_mins: u32,
+    periodic_window_mins: u32,
+    service_enabled: bool,
+) -> Result<BackgroundSyncStatus, String> {
+    let paths = app_paths(&app);
+    let mut cfg = load_config(&paths)?;
+    cfg.developer.bg_mode = mode.clone();
+    cfg.developer.bg_window_start_utc_mins = window_start_utc_mins % 1440;
+    cfg.developer.bg_window_duration_mins = window_duration_mins.max(1);
+    cfg.developer.bg_periodic_interval_mins = periodic_interval_mins.max(1);
+    cfg.developer.bg_periodic_window_mins = periodic_window_mins.max(1);
+    cfg.developer.bg_service_enabled = service_enabled;
+    if mode == "periodic" && cfg.developer.bg_anchor_unix == 0 {
+        cfg.developer.bg_anchor_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+    }
+    save_config(&paths, &cfg)?;
+
+    engine_of(&app)
+        .set_sync_schedule(rn_core::collab::scheduler::SyncSchedule::from_developer_config(
+            &cfg.developer,
+        ))
+        .await;
+
+    if service_enabled {
+        let _ = crate::android_bg::start(&app, &bg_summary_text(&cfg.developer)).await;
+    } else {
+        let _ = crate::android_bg::stop(&app).await;
+    }
+    Ok(bg_status(&app, &cfg).await)
 }

@@ -77,6 +77,19 @@ pub struct DeveloperConfig {
     /// inside the Tauri app. Off by default.
     pub api_enabled: bool,
     pub api_bind: String,
+    /// Background sync schedule mode: "always" (legacy continuous loop),
+    /// "scheduled" (daily window), or "periodic" (interval + window).
+    pub bg_mode: String,
+    /// Daily window start in UTC minutes-of-day (frontend converts from
+    /// the device's local time). Default 22:00 UTC.
+    pub bg_window_start_utc_mins: u32,
+    pub bg_window_duration_mins: u32,
+    pub bg_periodic_interval_mins: u32,
+    pub bg_periodic_window_mins: u32,
+    /// Anchor epoch (seconds) for periodic mode; set on first enable.
+    pub bg_anchor_unix: u64,
+    /// Android: keep the persistent-notification foreground service on.
+    pub bg_service_enabled: bool,
 }
 
 impl Default for DeveloperConfig {
@@ -84,6 +97,13 @@ impl Default for DeveloperConfig {
         Self {
             api_enabled: false,
             api_bind: "0.0.0.0:7432".to_string(),
+            bg_mode: "always".to_string(),
+            bg_window_start_utc_mins: 22 * 60,
+            bg_window_duration_mins: 6,
+            bg_periodic_interval_mins: 60,
+            bg_periodic_window_mins: 1,
+            bg_anchor_unix: 0,
+            bg_service_enabled: false,
         }
     }
 }

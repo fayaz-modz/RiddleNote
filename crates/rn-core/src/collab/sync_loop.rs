@@ -685,6 +685,50 @@ impl CollabEngine {
         res
     }
 
+    /// Apply a new sync schedule. Takes effect on the next loop
+    /// iteration (the running loop re-reads it every pass).
+    pub async fn set_sync_schedule(&self, schedule: super::scheduler::SyncSchedule) {
+        *self.inner.sync_schedule.write().await = schedule;
+    }
+
+    pub async fn sync_schedule(&self) -> super::scheduler::SyncSchedule {
+        self.inner.sync_schedule.read().await.clone()
+    }
+
+    /// Drop all gossip topic subscriptions. Receiver tasks notice the
+    /// topic is no longer current and exit; re-subscription happens via
+    /// `ensure_topic_sender` when work resumes. Used to go fully quiet
+    /// (no gossip traffic) outside scheduled sync windows.
+    pub(crate) async fn suspend_gossip(&self) {
+        self.inner.topics.lock().await.clear();
+        self.inner.joined_topic_peers.lock().await.clear();
+        self.inner.gossip_neighbors.lock().await.clear();
+        self.inner.last_topic_rx.lock().await.clear();
+    }
+
+    async fn reconcile_all_shares(&self, host: &Arc<dyn CollabHost>, vp: &str) {
+        if let Ok(state) = load_collab_file(vp) {
+            let node_id = {
+                let guard = self.inner.node.lock().await;
+                guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
+            };
+            for share in &state.shares {
+                if is_share_pending_mount(&state, share, &node_id) {
+                    continue;
+                }
+                if let Ok(res) = self.reconcile_share_doc(host, vp, &share.id).await {
+                    if !res.updated_files.is_empty()
+                        || !res.merged_files.is_empty()
+                        || !res.pushed_files.is_empty()
+                        || !res.conflict_files.is_empty()
+                    {
+                        let _ = host.emit_event("collab-sync-result", serde_json::to_value(res).unwrap_or(serde_json::Value::Null));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn start_background_loop(&self, host: &Arc<dyn CollabHost>) {
         if self.inner.loop_started.swap(true, Ordering::SeqCst) {
             return;
@@ -693,42 +737,89 @@ impl CollabEngine {
         let app_c = host.clone();
         crate::spawn(async move {
             let mut tick: u64 = 0;
+            let mut was_due = false;
+            let mut last_poll = std::time::Instant::now();
+            let mut last_ping = std::time::Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                tick = tick.wrapping_add(1);
+                let sched = engine.inner.sync_schedule.read().await.clone();
 
+                if sched.is_always() {
+                    // Legacy continuous loop (desktop default): 1s tick,
+                    // flush/poll every 3s, ping/ensure every 6s,
+                    // reconcile every 15s.
+                    was_due = false;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    tick = tick.wrapping_add(1);
+
+                    let Some(vp) = engine.inner.active_vault.read().await.clone() else {
+                        continue;
+                    };
+                    if tick % 3 == 0 {
+                        engine.flush_dirty_crdt_docs(&app_c).await;
+                        engine.poll_outgoing_joins(&app_c, &vp).await;
+                    }
+                    if tick % 6 == 0 {
+                        engine.ping_all_peers(&app_c, &vp).await;
+                        engine.ensure_all_shares_ready(&app_c, &vp).await;
+                    }
+                    if tick % 15 == 0 {
+                        engine.reconcile_all_shares(&app_c, &vp).await;
+                    }
+                    continue;
+                }
+
+                // Scheduled / periodic mode (battery-sensitive): no
+                // periodic network work outside the window. Bursts at
+                // window start, then light 5s passes until it ends.
+                let now = now_unix_secs();
                 let Some(vp) = engine.inner.active_vault.read().await.clone() else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 };
-                if tick % 3 == 0 {
-                    engine.flush_dirty_crdt_docs(&app_c).await;
-                    engine.poll_outgoing_joins(&app_c, &vp).await;
-                }
-                if tick % 6 == 0 {
-                    engine.ping_all_peers(&app_c, &vp).await;
-                    engine.ensure_all_shares_ready(&app_c, &vp).await;
-                }
-                if tick % 15 == 0 {
-                    if let Ok(state) = load_collab_file(&vp) {
-                        let node_id = {
-                            let guard = engine.inner.node.lock().await;
-                            guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
-                        };
-                        for share in &state.shares {
-                            if is_share_pending_mount(&state, share, &node_id) {
-                                continue;
-                            }
-                            if let Ok(res) = engine.reconcile_share_doc(&app_c, &vp, &share.id).await {
-                                if !res.updated_files.is_empty()
-                                    || !res.merged_files.is_empty()
-                                    || !res.pushed_files.is_empty()
-                                    || !res.conflict_files.is_empty()
-                                {
-                                    let _ = app_c.emit_event("collab-sync-result", serde_json::to_value(res).unwrap_or(serde_json::Value::Null));
-                                }
-                            }
+                if sched.is_due(now) {
+                    if !was_due {
+                        was_due = true;
+                        app_c.emit_event(
+                            "bg-window-start",
+                            serde_json::json!({ "at": now }),
+                        );
+                        engine.flush_dirty_crdt_docs(&app_c).await;
+                        engine.poll_outgoing_joins(&app_c, &vp).await;
+                        last_poll = std::time::Instant::now();
+                        engine.ping_all_peers(&app_c, &vp).await;
+                        last_ping = std::time::Instant::now();
+                        engine.ensure_all_shares_ready(&app_c, &vp).await;
+                        engine.reconcile_all_shares(&app_c, &vp).await;
+                    } else {
+                        engine.flush_dirty_crdt_docs(&app_c).await;
+                        if last_poll.elapsed() >= Duration::from_secs(60) {
+                            engine.poll_outgoing_joins(&app_c, &vp).await;
+                            last_poll = std::time::Instant::now();
                         }
+                        if last_ping.elapsed() >= Duration::from_secs(300) {
+                            engine.ping_all_peers(&app_c, &vp).await;
+                            last_ping = std::time::Instant::now();
+                        }
+                        engine.reconcile_all_shares(&app_c, &vp).await;
                     }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    if was_due {
+                        was_due = false;
+                        engine.suspend_gossip().await;
+                        app_c.emit_event(
+                            "bg-window-end",
+                            serde_json::json!({ "at": now }),
+                        );
+                    }
+                    let until = sched.secs_until_due(now);
+                    // Let the platform (Android alarm) wake us at the
+                    // next window even under Doze.
+                    app_c.emit_event(
+                        "bg-next-wake",
+                        serde_json::json!({ "at": now + until, "inSecs": until }),
+                    );
+                    tokio::time::sleep(Duration::from_secs(until.min(30).max(1))).await;
                 }
             }
         });

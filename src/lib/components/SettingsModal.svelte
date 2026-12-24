@@ -47,7 +47,7 @@
     UploadSimple,
     X,
   } from "phosphor-svelte";
-  import { configureSyncOnboarding, getDeveloperStatus, setDeveloperApi, type DeveloperStatus } from "$lib/api/vault";
+  import { configureSyncOnboarding, getBackgroundSync, getDeveloperStatus, setBackgroundSync, setDeveloperApi, type BackgroundSyncStatus, type DeveloperStatus } from "$lib/api/vault";
   import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
   import { collabStore, refreshCollabState } from "$lib/collab/collab.svelte";
   import { deleteVaultFontFile, uploadVaultFontFiles } from "$lib/styles/vaultFonts";
@@ -253,6 +253,7 @@
     } catch {
       // Keep previous state; the section still renders defaults.
     }
+    if (isAndroid) await refreshBgStatus();
   }
 
   async function toggleDevApi(checked: boolean) {
@@ -271,6 +272,63 @@
   function devDashboardUrl(): string {
     const actual = devStatus?.actualBind ?? devStatus?.bind ?? "";
     return "http://" + actual.replace(/^0\.0\.0\.0/, "127.0.0.1") + "/dashboard";
+  }
+
+  // Android background sync (foreground service + schedule).
+  const isAndroid =
+    typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  let bgStatus = $state<BackgroundSyncStatus | null>(null);
+  let bgMode = $state("always");
+  let bgTimeLocal = $state("22:00");
+  let bgWindowDur = $state("6");
+  let bgPeriodMins = $state("60");
+  let bgPeriodWindow = $state("1");
+  let bgServiceEnabled = $state(false);
+  let bgBusy = $state(false);
+
+  function utcMinsToLocalTime(utcMins: number): string {
+    const offset = new Date().getTimezoneOffset();
+    const local = ((utcMins - offset) % 1440 + 1440) % 1440;
+    const hh = String(Math.floor(local / 60)).padStart(2, "0");
+    const mm = String(local % 60).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  async function refreshBgStatus() {
+    try {
+      bgStatus = await getBackgroundSync();
+      bgMode = bgStatus.mode;
+      bgTimeLocal = utcMinsToLocalTime(bgStatus.windowStartUtcMins);
+      bgWindowDur = String(bgStatus.windowDurationMins);
+      bgPeriodMins = String(bgStatus.periodicIntervalMins);
+      bgPeriodWindow = String(bgStatus.periodicWindowMins);
+      bgServiceEnabled = bgStatus.serviceEnabled;
+    } catch {
+      // Keep previous values.
+    }
+  }
+
+  async function saveBgSync() {
+    if (bgBusy) return;
+    bgBusy = true;
+    try {
+      const [h, m] = bgTimeLocal.split(":").map(Number);
+      const localMins = (h || 0) * 60 + (m || 0);
+      const utcMins =
+        ((localMins + new Date().getTimezoneOffset()) % 1440 + 1440) % 1440;
+      bgStatus = await setBackgroundSync({
+        mode: bgMode,
+        windowStartUtcMins: utcMins,
+        windowDurationMins: Math.max(1, parseInt(bgWindowDur, 10) || 1),
+        periodicIntervalMins: Math.max(1, parseInt(bgPeriodMins, 10) || 60),
+        periodicWindowMins: Math.max(1, parseInt(bgPeriodWindow, 10) || 1),
+        serviceEnabled: bgServiceEnabled,
+      });
+    } catch {
+      await refreshBgStatus();
+    } finally {
+      bgBusy = false;
+    }
   }
 
   let snippetFileInputEl = $state<HTMLInputElement | null>(null);
@@ -2017,6 +2075,101 @@
                 </div>
                 <Input bind:value={devBind} aria-label="API server bind address" />
               </div>
+              {#if isAndroid}
+                <div data-setting-id="android-bg-sync" class="rn-setting-row">
+                  <div>
+                    <div class="rn-setting-title">Background sync service</div>
+                    <div class="rn-setting-desc">
+                      Keeps RiddleNote alive in the background with a persistent notification.
+                      Outside sync windows nothing is polled — the engine sleeps and only
+                      bursts sync (one peer ping + reconcile) inside the window, then
+                      suspends gossip until the next one. Very light on battery.
+                    </div>
+                    <div class="rn-setting-desc">
+                      {bgStatus?.serviceRunning
+                        ? "Service running — persistent notification shown."
+                        : "Service stopped."}
+                    </div>
+                  </div>
+                  <Switch
+                    aria-label="Background sync service"
+                    checked={bgServiceEnabled}
+                    onCheckedChange={(checked) => (bgServiceEnabled = checked)}
+                  >
+                    <SwitchThumb />
+                  </Switch>
+                </div>
+                <div data-setting-id="android-bg-mode" class="rn-setting-row">
+                  <div>
+                    <div class="rn-setting-title">Sync schedule</div>
+                    <div class="rn-setting-desc">
+                      Always: continuous sync while the service runs. Daily window:
+                      one burst window per day (e.g. 22:00 for 6 minutes). Periodic:
+                      wake briefly at an interval (e.g. every 60 min for 1 min) and
+                      wait for the other device.
+                    </div>
+                  </div>
+                  <select
+                    class="rn-setting-control"
+                    aria-label="Background sync schedule"
+                    value={bgMode}
+                    onchange={(e) => (bgMode = (e.currentTarget as HTMLSelectElement).value)}
+                  >
+                    <option value="always">Always</option>
+                    <option value="scheduled">Daily window</option>
+                    <option value="periodic">Periodic</option>
+                  </select>
+                </div>
+                {#if bgMode === "scheduled"}
+                  <div data-setting-id="android-bg-window-start" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Window start</div>
+                      <div class="rn-setting-desc">Local time the daily sync window begins.</div>
+                    </div>
+                    <input
+                      type="time"
+                      class="rn-setting-control"
+                      aria-label="Daily window start"
+                      value={bgTimeLocal}
+                      onchange={(e) => (bgTimeLocal = (e.currentTarget as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div data-setting-id="android-bg-window-duration" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Window length (minutes)</div>
+                      <div class="rn-setting-desc">How long to stay awake syncing in the daily window.</div>
+                    </div>
+                    <Input bind:value={bgWindowDur} aria-label="Window length in minutes" />
+                  </div>
+                {/if}
+                {#if bgMode === "periodic"}
+                  <div data-setting-id="android-bg-period-interval" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Check every (minutes)</div>
+                      <div class="rn-setting-desc">How often to wake, ping the other device and sync.</div>
+                    </div>
+                    <Input bind:value={bgPeriodMins} aria-label="Periodic interval in minutes" />
+                  </div>
+                  <div data-setting-id="android-bg-period-window" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Wait window (minutes)</div>
+                      <div class="rn-setting-desc">How long to stay awake per check waiting for the other device.</div>
+                    </div>
+                    <Input bind:value={bgPeriodWindow} aria-label="Periodic window in minutes" />
+                  </div>
+                {/if}
+                <div data-setting-id="android-bg-save" class="rn-setting-row">
+                  <div>
+                    <div class="rn-setting-title">Apply background sync</div>
+                    <div class="rn-setting-desc">
+                      Saves the schedule and starts/stops the foreground service immediately.
+                    </div>
+                  </div>
+                  <Button size="sm" variant="outline" onclick={() => void saveBgSync()}>
+                    {bgBusy ? "Applying…" : "Apply"}
+                  </Button>
+                </div>
+              {/if}
           {:else if displaySection === "core-plugins"}
             {#if activePage?.startsWith("plugin:")}
               {@render pluginSettingsPage(activePage!.slice("plugin:".length))}
