@@ -1,4 +1,4 @@
-# riddlenote-daemon
+# riddlenote-daemon (via the unified `riddlenote` binary)
 
 Headless RiddleNote: the `rn-core` engine (vault, iroh P2P sync/collab,
 syncable `.rdb` databases, tag index) exposed over HTTP/WebSocket + MCP.
@@ -11,13 +11,13 @@ against the same data dir at the same time.
 ## Run
 
 ```sh
-cargo build -p rn-daemon -p rn-mcp   # or use release binaries
+cargo build -p riddlenote   # the single unified binary (app + CLI)
 
 # 1) set a login password (env-fed, argon2-hashed at rest)
-RN_DAEMON_PASSWORD='…' riddlenote-daemon password set
+RN_DAEMON_PASSWORD='…' riddlenote password set
 
 # 2) serve (network-facing by default)
-riddlenote-daemon serve --bind 0.0.0.0:7432 --vault ~/notes
+riddlenote serve --bind 0.0.0.0:7432 --vault ~/notes
 #    --data-dir defaults to the Tauri app's data dir
 #    (~/.local/share/com.snauts.riddlenote on Linux)
 #    --tls-cert/--tls-key enable built-in TLS; otherwise terminate TLS
@@ -27,9 +27,9 @@ riddlenote-daemon serve --bind 0.0.0.0:7432 --vault ~/notes
 Token management (no server needed):
 
 ```sh
-riddlenote-daemon token create --name ci --scope read,mcp
-riddlenote-daemon token list
-riddlenote-daemon token revoke --id tok-…
+riddlenote token create --name ci --scope read,mcp
+riddlenote token list
+riddlenote token revoke --id tok-…
 ```
 
 ## Auth model
@@ -70,8 +70,8 @@ Tools: `vault_list_tree`, `vault_read_file`, `vault_write_file`,
 For stdio-only clients, bridge through the shim:
 
 ```sh
-RN_DAEMON_TOKEN=rn_… riddlenote-mcp            # → http://127.0.0.1:7432/mcp
-RN_DAEMON_URL=http://nas:7432 riddlenote-mcp --token-file ~/.config/riddlenote/token
+RN_DAEMON_TOKEN=rn_… riddlenote mcp            # → http://127.0.0.1:7432/mcp
+RN_DAEMON_URL=http://nas:7432 riddlenote mcp --token-file ~/.config/riddlenote/token
 ```
 
 ## Dashboard
@@ -97,7 +97,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/riddlenote-daemon serve --bind 0.0.0.0:7432 --vault /srv/notes
+ExecStart=/usr/local/bin/riddlenote serve --bind 0.0.0.0:7432 --vault /srv/notes
 Restart=on-failure
 Environment=RN_DAEMON_TOKEN=rn_…
 

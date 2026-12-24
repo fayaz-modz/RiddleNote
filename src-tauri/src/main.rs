@@ -14,13 +14,12 @@ USAGE:
   riddlenote --version        Show version
 
 Run `riddlenote serve --help` for daemon options.
-The standalone `riddlenote-daemon` / `riddlenote-mcp` binaries accept the same arguments.
 "#;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
-        // Headless daemon CLI (same entry point as the riddlenote-daemon binary).
+        // Headless daemon CLI.
         Some("serve" | "token" | "password") => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -31,7 +30,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        // Stdio MCP shim (same entry point as the riddlenote-mcp binary).
+        // Stdio MCP shim.
         Some("mcp") => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

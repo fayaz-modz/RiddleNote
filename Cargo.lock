@@ -6746,7 +6746,6 @@ dependencies = [
  "blake3",
  "futures-lite",
  "hex",
- "reqwest",
  "rn-core",
  "rustls",
  "serde",

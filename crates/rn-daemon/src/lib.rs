@@ -392,10 +392,9 @@ fn password_subcommand(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// CLI entry point shared by the standalone `riddlenote-daemon` binary
-/// and the unified `riddlenote` binary (`riddlenote serve|token|password …`).
-/// `args` includes argv[0]; subcommand is read from args[1..]
-/// (absent subcommand means `serve`, for the standalone binary).
+/// Headless CLI entry point, dispatched from the unified `riddlenote`
+/// binary (`riddlenote serve|token|password …`).
+/// `args` includes argv[0]; the subcommand is read from args[1..].
 pub async fn cli(args: Vec<String>) -> Result<(), String> {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("serve");
     let result: Result<(), String> = match cmd {

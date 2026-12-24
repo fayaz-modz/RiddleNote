@@ -64,3 +64,6 @@ typst-kit = { version = "0.15.1", features = ["scan-fonts", "system-packages", "
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 typst-kit = { version = "0.15.1", features = ["system-downloader"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }

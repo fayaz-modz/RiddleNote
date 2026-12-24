@@ -1,4 +1,5 @@
-//! Process-level integration tests for `riddlenote-daemon`.
+//! Process-level integration tests for the unified `riddlenote` binary
+//! in daemon mode (`riddlenote serve …`).
 //!
 //! - `offline_peer_catches_up_on_restart`: two real daemon processes sync
 //!   a file; peer B is stopped; A creates/edits files "while B is offline";
@@ -57,7 +58,7 @@ impl DaemonProc {
         let data_dir = base.join(name).join("data");
         std::fs::create_dir_all(&data_dir).expect("data dir");
         let log = File::create(base.join(name).join("daemon.log")).expect("log file");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_riddlenote-daemon"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_riddlenote"));
         cmd.arg("serve")
             .arg("--data-dir")
             .arg(&data_dir)

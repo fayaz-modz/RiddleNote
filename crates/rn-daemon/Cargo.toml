@@ -4,10 +4,6 @@ version = "0.1.0"
 description = "RiddleNote headless daemon: sync engine + HTTP API + MCP"
 edition = "2024"
 
-[[bin]]
-name = "riddlenote-daemon"
-path = "src/main.rs"
-
 [dependencies]
 rn-core = { path = "../rn-core" }
 tokio = { version = "1.54.2", features = ["full"] }
@@ -23,5 +19,3 @@ hex = "0.4.3"
 base64 = "0.22"
 futures-lite = "2.7.0"
 
-[dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }

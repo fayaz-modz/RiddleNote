@@ -20,8 +20,8 @@ fn parse_flag(args: &[String], name: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
-/// CLI entry point shared by the standalone `riddlenote-mcp` binary and
-/// the unified `riddlenote` binary (`riddlenote mcp …`).
+/// Stdio MCP shim entry point, dispatched from the unified `riddlenote`
+/// binary (`riddlenote mcp …`).
 pub async fn cli(args: &[String]) -> ExitCode {
     let url = parse_flag(args, "--url")
         .or_else(|| std::env::var("RN_DAEMON_URL").ok())
