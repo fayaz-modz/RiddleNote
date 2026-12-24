@@ -6552,6 +6552,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "brotli 9.1.5",
  "flate2",
  "futures-lite",
  "hayro 0.10.0",
@@ -6577,6 +6578,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tokio",
  "typst",
+ "typst-assets",
  "typst-ide",
  "typst-kit",
  "typst-layout",
@@ -8792,7 +8794,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
- "typst-assets",
  "typst-library",
  "typst-syntax",
  "typst-timing",
