@@ -689,6 +689,7 @@ impl CollabEngine {
     /// iteration (the running loop re-reads it every pass).
     pub async fn set_sync_schedule(&self, schedule: super::scheduler::SyncSchedule) {
         *self.inner.sync_schedule.write().await = schedule;
+        self.inner.schedule_changed.notify_waiters();
     }
 
     pub async fn sync_schedule(&self) -> super::scheduler::SyncSchedule {
@@ -804,14 +805,13 @@ impl CollabEngine {
             let mut first_window = true;
             let mut last_poll = std::time::Instant::now();
             let mut last_ping = std::time::Instant::now();
+            let mut last_next_wake_at: Option<u64> = None;
             loop {
                 let sched = engine.inner.sync_schedule.read().await.clone();
 
                 if sched.is_always() {
-                    // Legacy continuous loop (desktop default): 1s tick,
-                    // flush/poll every 3s, ping/ensure every 6s,
-                    // reconcile every 15s.
                     was_due = false;
+                    last_next_wake_at = None;
                     tokio::time::sleep(Duration::from_millis(1000)).await;
                     tick = tick.wrapping_add(1);
 
@@ -827,7 +827,7 @@ impl CollabEngine {
                         engine.ensure_all_shares_ready(&app_c, &vp).await;
                     }
                     if tick % 15 == 0 {
-                        engine.reconcile_all_shares(&app_c, &vp).await;
+                        engine.reconcile_pending_shares(&app_c, &vp).await;
                     }
                     continue;
                 }
@@ -841,6 +841,7 @@ impl CollabEngine {
                     continue;
                 };
                 if sched.is_due(now) {
+                    last_next_wake_at = None;
                     if !was_due {
                         was_due = true;
                         app_c.emit_event(
@@ -886,13 +887,20 @@ impl CollabEngine {
                         );
                     }
                     let until = sched.secs_until_due(now);
-                    // Let the platform (Android alarm) wake us at the
-                    // next window even under Doze.
-                    app_c.emit_event(
-                        "bg-next-wake",
-                        serde_json::json!({ "at": now + until, "inSecs": until }),
-                    );
-                    tokio::time::sleep(Duration::from_secs(until.min(30).max(1))).await;
+                    let next_at = now + until;
+                    if last_next_wake_at != Some(next_at) {
+                        last_next_wake_at = Some(next_at);
+                        app_c.emit_event(
+                            "bg-next-wake",
+                            serde_json::json!({ "at": next_at, "inSecs": until }),
+                        );
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(until.max(1))) => {}
+                        _ = engine.inner.schedule_changed.notified() => {
+                            last_next_wake_at = None;
+                        }
+                    }
                 }
             }
         });

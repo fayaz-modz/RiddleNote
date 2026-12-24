@@ -568,6 +568,17 @@ pub async fn collab_restore_rejected_delete(
     rn_core::collab::collab_restore_rejected_delete(collab_host(&app), &engine, vault_path, share_id, rel_path).await
 }
 
+#[tauri::command]
+pub async fn collab_dismiss_rejected_delete(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    rel_path: String,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_dismiss_rejected_delete(collab_host(&app), &engine, vault_path, share_id, rel_path).await
+}
+
 // ---- databases ----
 
 #[tauri::command]
@@ -1223,6 +1234,30 @@ fn handle_bg_event(app: &AppHandle, event: &str, payload: &JsonValue) {
                 });
             }
         }
+        "collab-notification" => {
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("RiddleNote")
+                .to_string();
+            let body = payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                #[cfg(target_os = "android")]
+                {
+                    crate::android_bg::notify_request(&app2, &title, &body).await;
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = app2.notification().builder().title(title).body(body).show();
+                }
+            });
+        }
         _ => {}
     }
 }
@@ -1238,9 +1273,11 @@ pub struct BackgroundSyncStatus {
     pub service_enabled: bool,
     pub service_running: bool,
     pub notification_permission: bool,
+    pub notification_permission_status: String,
 }
 
 async fn bg_status(app: &AppHandle, cfg: &AppConfig) -> BackgroundSyncStatus {
+    let notif = crate::android_bg::notification_permission_info(app).await;
     BackgroundSyncStatus {
         mode: cfg.developer.bg_mode.clone(),
         window_start_utc_mins: cfg.developer.bg_window_start_utc_mins,
@@ -1249,7 +1286,8 @@ async fn bg_status(app: &AppHandle, cfg: &AppConfig) -> BackgroundSyncStatus {
         periodic_window_mins: cfg.developer.bg_periodic_window_mins,
         service_enabled: cfg.developer.bg_service_enabled,
         service_running: crate::android_bg::is_running(app).await,
-        notification_permission: crate::android_bg::notification_permission_granted(app).await,
+        notification_permission: notif.granted,
+        notification_permission_status: notif.status,
     }
 }
 
@@ -1280,12 +1318,6 @@ pub async fn developer_set_background_sync(
     cfg.developer.bg_periodic_interval_mins = periodic_interval_mins.max(1);
     cfg.developer.bg_periodic_window_mins = periodic_window_mins.max(1);
     cfg.developer.bg_service_enabled = service_enabled;
-    if mode == "periodic" && cfg.developer.bg_anchor_unix == 0 {
-        cfg.developer.bg_anchor_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-    }
     save_config(&paths, &cfg)?;
 
     engine_of(&app)

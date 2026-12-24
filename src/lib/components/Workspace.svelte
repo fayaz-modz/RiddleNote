@@ -132,6 +132,7 @@
     respondCollabJoin,
     respondDeleteNotice,
     restoreRejectedDelete,
+    dismissRejectedDelete,
     respondShareOffer,
     setOpenCollabFile,
     setSyncStatus,
@@ -396,6 +397,7 @@
     }
   });
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let longPressHandled = false;
   let importFileInput = $state<HTMLInputElement | null>(null);
   let importDestDir = $state("");
   let selectionAnchor = $state<string | null>(null);
@@ -3180,6 +3182,10 @@
 
   function handleTreeItemClick(e: MouseEvent, entry: VaultEntry) {
     e.stopPropagation();
+    if (longPressHandled) {
+      longPressHandled = false;
+      return;
+    }
     if (renamingEntry?.relPath === entry.relPath) return;
     fileCtxMenu = null;
 
@@ -4398,15 +4404,24 @@
                 if (renamingEntry?.relPath === entry.relPath) return;
                 if (e.pointerType !== "touch" && !isMobile) return;
                 if (longPressTimer) clearTimeout(longPressTimer);
-                const cx = e.clientX;
-                const cy = e.clientY;
+                longPressHandled = false;
                 longPressTimer = setTimeout(() => {
                   longPressTimer = null;
-                  if (!selectedPaths.includes(entry.relPath)) {
-                    selectedPaths = [entry.relPath];
-                    selectionAnchor = entry.relPath;
+                  longPressHandled = true;
+                  if (selectedPaths.includes(entry.relPath)) {
+                    if (multiSelectMode) {
+                      selectedPaths = selectedPaths.filter((p) => p !== entry.relPath);
+                      if (selectedPaths.length === 0) multiSelectMode = false;
+                    } else {
+                      multiSelectMode = true;
+                    }
+                  } else {
+                    selectedPaths = multiSelectMode
+                      ? [...selectedPaths, entry.relPath]
+                      : [entry.relPath];
+                    multiSelectMode = true;
                   }
-                  fileCtxMenu = { x: cx, y: cy, entry };
+                  selectionAnchor = entry.relPath;
                 }, 480);
               }}
               onpointerup={() => {
@@ -4433,6 +4448,7 @@
               oncontextmenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                if (isMobile || longPressHandled) return;
                 if (!selectedPaths.includes(entry.relPath)) {
                   selectedPaths = [entry.relPath];
                   selectionAnchor = entry.relPath;
@@ -6393,6 +6409,13 @@
                 onclick={() => void restoreRejectedDelete(vaultPath, rej.shareId, rej.relPath)}
               >
                 Restore {rej.isDir ? "folder" : "file"}
+              </Button>
+              <Button
+                class="rn-btn-cancel"
+                data-rn-variant="cancel"
+                onclick={() => void dismissRejectedDelete(vaultPath, rej.shareId, rej.relPath)}
+              >
+                Cancel
               </Button>
             </div>
           </div>

@@ -310,6 +310,13 @@ export async function setDeveloperApi(
   });
 }
 
+export type NotificationPermissionState = "granted" | "prompt" | "denied";
+
+export interface NotificationPermissionInfo {
+  granted: boolean;
+  status: NotificationPermissionState;
+}
+
 export interface BackgroundSyncStatus {
   mode: string;
   windowStartUtcMins: number;
@@ -319,6 +326,7 @@ export interface BackgroundSyncStatus {
   serviceEnabled: boolean;
   serviceRunning: boolean;
   notificationPermission: boolean;
+  notificationPermissionStatus: NotificationPermissionState;
 }
 
 export async function getBackgroundSync(): Promise<BackgroundSyncStatus> {
@@ -343,8 +351,8 @@ export async function setBackgroundSync(input: {
   });
 }
 
-export async function requestBgNotificationPermission(): Promise<boolean> {
-  return invoke<boolean>("android_bg_request_notification_permission");
+export async function requestBgNotificationPermission(): Promise<NotificationPermissionInfo> {
+  return invoke<NotificationPermissionInfo>("android_bg_request_notification_permission");
 }
 
 export async function openBgNotificationSettings(): Promise<void> {

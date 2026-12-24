@@ -106,6 +106,7 @@ pub(crate) struct CollabEngineInner {
     pub local_avatar_id: RwLock<String>,
     pub presence: Mutex<HashMap<String, String>>,
     pub sync_schedule: RwLock<scheduler::SyncSchedule>,
+    pub schedule_changed: tokio::sync::Notify,
     /// Shares with watcher-observed disk changes queued while outside a
     /// sync window (scheduled modes). Drained at the next window start;
     /// receiving via iroh-docs subscriptions is never deferred.
@@ -144,6 +145,7 @@ impl Default for CollabEngineInner {
             local_avatar_id: RwLock::new("orbit-01".to_string()),
             presence: Mutex::new(HashMap::new()),
             sync_schedule: RwLock::new(scheduler::SyncSchedule::Always),
+            schedule_changed: tokio::sync::Notify::new(),
             pending_sync: Mutex::new(HashSet::new()),
             loop_started: AtomicBool::new(false),
             sync_now_depth: AtomicUsize::new(0),

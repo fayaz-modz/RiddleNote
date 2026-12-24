@@ -149,6 +149,7 @@ impl CollabEngine {
                     };
                 }
                 let code = pairing_code(&share_id, &local_id, remote_peer);
+                let req_name_for_notif = requester_name.clone();
                 if let Some(req_item) = state
                     .pending_requests
                     .iter_mut()
@@ -170,8 +171,27 @@ impl CollabEngine {
                         created_at: now_unix_secs(),
                     });
                 }
+                let notify_title = "New share join request".to_string();
+                let notify_body = format!(
+                    "{} requested to join \"{}\" (code {})",
+                    if req_name_for_notif.is_empty() {
+                        "A device"
+                    } else {
+                        req_name_for_notif.as_str()
+                    },
+                    share.name,
+                    code
+                );
                 let _ = save_collab_file(&vp, &state);
                 self.emit_state(host, &vp).await;
+                host.emit_event(
+                    "collab-notification",
+                    serde_json::json!({
+                        "kind": "join-request",
+                        "title": notify_title,
+                        "body": notify_body,
+                    }),
+                );
                 SyncWireResponse::JoinPending { pairing_code: code }
             }
             SyncWireRequest::JoinStatus {
@@ -362,12 +382,26 @@ impl CollabEngine {
                         if offer.id.is_empty() {
                             offer.id = next_op_id("offer");
                         }
+                        let offer_share_name = offer.share_name.clone();
+                        let offer_sender_name = if offer.owner_name.is_empty() {
+                            "A device".to_string()
+                        } else {
+                            offer.owner_name.clone()
+                        };
                         state
                             .incoming_offers
                             .retain(|o| o.share_id != offer.share_id && o.id != offer.id);
                         state.incoming_offers.push(offer);
                         let _ = save_collab_file(&vp, &state);
                         self.emit_state(host, &vp).await;
+                        host.emit_event(
+                            "collab-notification",
+                            serde_json::json!({
+                                "kind": "share-offer",
+                                "title": "Incoming share offer",
+                                "body": format!("{offer_sender_name} shared \"{offer_share_name}\" with you"),
+                            }),
+                        );
                     }
                 }
                 SyncWireResponse::LiveAck
@@ -545,8 +579,13 @@ impl CollabEngine {
                     &vp,
                     &format!("wire: SyncTrigger received from {short} for share={share_id}"),
                 );
-                match self.rescan_and_sync_share(host, &vp, &share_id).await {
-                    Ok(res) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.rescan_and_sync_share(host, &vp, &share_id),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => {
                         append_sync_log(
                             &vp,
                             &format!(
@@ -562,7 +601,7 @@ impl CollabEngine {
                             errors: res.errors,
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         append_sync_log(
                             &vp,
                             &format!("wire: SyncTrigger failed share={share_id}: {e}"),
@@ -570,6 +609,17 @@ impl CollabEngine {
                         SyncWireResponse::SyncAck {
                             ok: false,
                             errors: vec![e],
+                        }
+                    }
+                    Err(_) => {
+                        let msg = "Share sync busy (timed out)".to_string();
+                        append_sync_log(
+                            &vp,
+                            &format!("wire: SyncTrigger timed out share={share_id}"),
+                        );
+                        SyncWireResponse::SyncAck {
+                            ok: false,
+                            errors: vec![msg],
                         }
                     }
                 }

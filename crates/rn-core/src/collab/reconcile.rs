@@ -651,13 +651,27 @@ impl CollabEngine {
                     });
                     let _ = save_collab_file(vault_path, &collab_file);
                     collab_state_changed = true;
+                    let sender = if op.sender_name.is_empty() {
+                        "A peer"
+                    } else {
+                        op.sender_name.as_str()
+                    };
+                    host.emit_event(
+                        "collab-notification",
+                        serde_json::json!({
+                            "kind": "delete-request",
+                            "title": "Deletion pending review",
+                            "body": format!("{sender} deleted \"{}\" in \"{}\"", op.rel_path, share.name),
+                        }),
+                    );
                 }
             } else {
-                // File is already gone here: remember the deletion locally so stale
-                // CRDT/blob entries from other authors cannot bring it back.
+                // File is already gone here: remember the deletion with its op_id so
+                // stale entries cannot bring it back, while recreations can clear it.
                 if !is_locally_deleted(&local_sync_state, &share.id, &op.rel_path) {
-                    add_local_delete_tombstone(
+                    crate::collab::tombstones::add_local_delete_tombstone_acked(
                         &mut local_sync_state,
+                        &op.id,
                         &share.id,
                         &op.rel_path,
                         op.is_dir,
@@ -771,9 +785,38 @@ impl CollabEngine {
                         &format!("reconcile: cleared stale tombstone for recreated {rel} (ops={dropped_ops:?})"),
                     );
                 } else {
+                    let mut newly_marked = false;
+                    // While a tombstone is Pending, keep waiting quietly for the
+                    // peer's accept/reject ack. Only surface the Restore option on
+                    // manual sync (`in_sync_now`) or once it is no longer Pending.
+                    for t in local_sync_state.local_delete_tombstones.iter_mut() {
+                        let should_offer = t.share_id == share.id
+                            && path_matches_delete(&rel, &t.rel_path, t.is_dir)
+                            && t.status != crate::collab::types::DeleteTombstoneStatus::Rejected
+                            && (in_sync_now
+                                || t.status != crate::collab::types::DeleteTombstoneStatus::Pending);
+                        if should_offer {
+                            t.status = crate::collab::types::DeleteTombstoneStatus::Rejected;
+                            if !t.rejected_peers.contains(sender_node) {
+                                t.rejected_peers.push(sender_node.clone());
+                            }
+                            newly_marked = true;
+                        }
+                    }
+                    if newly_marked {
+                        collab_state_changed = true;
+                        host.emit_event(
+                            "collab-notification",
+                            serde_json::json!({
+                                "kind": "recover-file",
+                                "title": "File available to recover",
+                                "body": format!("\"{rel}\" exists on a peer in \"{}\" but was skipped by a local delete record.", share.name),
+                            }),
+                        );
+                    }
                     crate::collab::store::append_sync_log(
                         vault_path,
-                        &format!("reconcile: skip crdt/{rel} (local delete tombstone)"),
+                        &format!("reconcile: skip crdt/{rel} (local delete tombstone, recovery offered={newly_marked})"),
                     );
                     continue;
                 }
@@ -1123,18 +1166,26 @@ impl CollabEngine {
                     }
                 } else if local_sync_state.published_crdt_hashes.get(&pub_key) != Some(&state_hash) {
                     let doc_key = format!("{PREFIX_CRDT}{rel}");
-                    match doc
-                        .set_bytes(my_author, doc_key.into_bytes(), state_bytes)
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        doc.set_bytes(my_author, doc_key.into_bytes(), state_bytes),
+                    )
+                    .await
                     {
-                        Ok(_) => {
+                        Ok(Ok(_)) => {
                             local_sync_state
                                 .published_crdt_hashes
                                 .insert(pub_key, state_hash);
                             pushed_files.push(rel.clone());
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             eprintln!("[collab:reconcile] set_bytes failed for {rel}: {e}");
+                        }
+                        Err(_) => {
+                            crate::collab::store::append_sync_log(
+                                vault_path,
+                                &format!("reconcile: set_bytes timed out for crdt/{rel}"),
+                            );
                         }
                     }
                 }
@@ -1171,35 +1222,41 @@ impl CollabEngine {
                     continue;
                 }
                 let doc_key = format!("{PREFIX_BLOB}{rel}");
-                match doc
-                    .import_file(
-                        &node.blob_store,
-                        my_author,
-                        doc_key.into_bytes().into(),
-                        &abs,
-                        ImportMode::Copy,
-                    )
-                    .await
-                {
-                    Ok(progress) => match progress.await {
-                        Ok(_) => {
-                            local_sync_state
-                                .published_blob_hashes
-                                .insert(pub_key.clone(), blake.clone());
-                            local_sync_state.applied_blob_hashes.insert(pub_key, blake);
-                            pushed_files.push(rel.clone());
-                        }
-                        Err(e) => {
-                            crate::collab::store::append_sync_log(
-                                vault_path,
-                                &format!("reconcile: blob import failed for {rel}: {e}"),
-                            );
-                        }
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    async {
+                        let progress = doc
+                            .import_file(
+                                &node.blob_store,
+                                my_author,
+                                doc_key.into_bytes().into(),
+                                &abs,
+                                ImportMode::Copy,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        progress.await.map_err(|e| e.to_string())
                     },
-                    Err(e) => {
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        local_sync_state
+                            .published_blob_hashes
+                            .insert(pub_key.clone(), blake.clone());
+                        local_sync_state.applied_blob_hashes.insert(pub_key, blake);
+                        pushed_files.push(rel.clone());
+                    }
+                    Ok(Err(e)) => {
                         crate::collab::store::append_sync_log(
                             vault_path,
-                            &format!("reconcile: blob import_file error for {rel}: {e}"),
+                            &format!("reconcile: blob import failed for {rel}: {e}"),
+                        );
+                    }
+                    Err(_) => {
+                        crate::collab::store::append_sync_log(
+                            vault_path,
+                            &format!("reconcile: blob import timed out for {rel}"),
                         );
                     }
                 }
@@ -1414,12 +1471,23 @@ impl CollabEngine {
                 continue;
             }
             let key = format!("{PREFIX_DIR}{rel}");
-            match doc.set_bytes(my_author, key.into_bytes(), b"1".to_vec()).await {
-                Ok(_) => pushed_files.push(rel),
-                Err(e) => {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                doc.set_bytes(my_author, key.into_bytes(), b"1".to_vec()),
+            )
+            .await
+            {
+                Ok(Ok(_)) => pushed_files.push(rel),
+                Ok(Err(e)) => {
                     crate::collab::store::append_sync_log(
                         vault_path,
                         &format!("reconcile: set_bytes failed for dir/{rel}: {e}"),
+                    );
+                }
+                Err(_) => {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: set_bytes timed out for dir/{rel}"),
                     );
                 }
             }
@@ -1493,10 +1561,23 @@ impl CollabEngine {
         }
         save_docs_sync_state(vault_path, &local_sync_state);
 
-        if !pushed_files.is_empty() || !applied_renames.is_empty() {
+        let has_pending_deletes = local_sync_state.local_delete_tombstones.iter().any(|t| {
+            t.share_id == share.id
+                && t.status == crate::collab::types::DeleteTombstoneStatus::Pending
+                && !t.pending_peers.is_empty()
+        });
+        if !pushed_files.is_empty() || !applied_renames.is_empty() || has_pending_deletes {
             let addrs = all_member_addrs(&share, &local_id);
             if !addrs.is_empty() {
-                let _ = doc.start_sync(addrs).await;
+                if tokio::time::timeout(Duration::from_secs(5), doc.start_sync(addrs))
+                    .await
+                    .is_err()
+                {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: start_sync timed out for share={}", share.id),
+                    );
+                }
             }
         }
 
@@ -1522,13 +1603,18 @@ impl CollabEngine {
             self.emit_state(host, vault_path).await;
         }
 
-        let peers_contacted = doc
-            .get_sync_peers()
-            .await
-            .ok()
-            .flatten()
-            .map(|p| p.len())
-            .unwrap_or(0);
+        let peers_contacted =
+            match tokio::time::timeout(Duration::from_secs(5), doc.get_sync_peers()).await {
+                Ok(Ok(Some(p))) => p.len(),
+                Ok(_) => 0,
+                Err(_) => {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: get_sync_peers timed out for share={}", share.id),
+                    );
+                    0
+                }
+            };
 
         if emitted_busy && !in_sync_now {
             let total_done = updated_files.len() + merged_files.len() + pushed_files.len();

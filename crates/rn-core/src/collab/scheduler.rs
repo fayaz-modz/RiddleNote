@@ -24,11 +24,10 @@ pub enum SyncSchedule {
         start_utc_min: u32,
         duration_mins: u32,
     },
-    /// Every `interval_secs`, stay due for `window_secs`.
+    /// Every `interval_secs` from midnight UTC (00:00 UTC), stay due for `window_secs`.
     Periodic {
         interval_secs: u64,
         window_secs: u64,
-        anchor_unix: u64,
     },
 }
 
@@ -42,7 +41,6 @@ impl SyncSchedule {
             "periodic" => SyncSchedule::Periodic {
                 interval_secs: (cfg.bg_periodic_interval_mins.max(1) as u64) * 60,
                 window_secs: (cfg.bg_periodic_window_mins.max(1) as u64) * 60,
-                anchor_unix: cfg.bg_anchor_unix,
             },
             _ => SyncSchedule::Always,
         }
@@ -69,15 +67,12 @@ impl SyncSchedule {
             SyncSchedule::Periodic {
                 interval_secs,
                 window_secs,
-                anchor_unix,
             } => {
                 if *interval_secs == 0 || *window_secs == 0 {
                     return false;
                 }
-                if now_unix < *anchor_unix {
-                    return false;
-                }
-                (now_unix - *anchor_unix) % *interval_secs < *window_secs
+                let day_secs = now_unix % 86_400;
+                (day_secs % *interval_secs) < *window_secs
             }
         }
     }
@@ -101,17 +96,18 @@ impl SyncSchedule {
             }
             SyncSchedule::Periodic {
                 interval_secs,
-                anchor_unix,
                 ..
             } => {
                 if *interval_secs == 0 {
                     return 86_400;
                 }
-                if now_unix < *anchor_unix {
-                    return anchor_unix - now_unix;
+                let day_secs = now_unix % 86_400;
+                let next_in_day = (day_secs / *interval_secs + 1) * *interval_secs;
+                if next_in_day < 86_400 {
+                    next_in_day - day_secs
+                } else {
+                    86_400 - day_secs
                 }
-                let elapsed = (now_unix - *anchor_unix) % *interval_secs;
-                interval_secs - elapsed
             }
         }
     }
@@ -152,22 +148,24 @@ mod tests {
 
     #[test]
     fn periodic_hourly_one_minute_window() {
-        let anchor = utc(0);
         let s = SyncSchedule::Periodic {
             interval_secs: 3600,
             window_secs: 60,
-            anchor_unix: anchor,
         };
-        assert!(s.is_due(anchor));
-        assert!(s.is_due(anchor + 59));
-        assert!(!s.is_due(anchor + 60));
-        assert!(!s.is_due(anchor + 3599));
-        assert!(s.is_due(anchor + 3600));
-        assert_eq!(s.secs_until_due(anchor + 60), 3540);
-        assert_eq!(s.secs_until_due(anchor + 3600), 0);
-        // Before the anchor: not due, countdown to the anchor.
-        assert!(!s.is_due(anchor - 10));
-        assert_eq!(s.secs_until_due(anchor - 10), 10);
+        assert!(s.is_due(utc(0)));
+        assert!(s.is_due(utc(59)));
+        assert!(!s.is_due(utc(60)));
+        assert!(!s.is_due(utc(3599)));
+        assert!(s.is_due(utc(3600)));
+        assert_eq!(s.secs_until_due(utc(60)), 3540);
+        assert_eq!(s.secs_until_due(utc(3600)), 0);
+        // Non-dividing interval wraps cleanly at 00:00 UTC.
+        let s2 = SyncSchedule::Periodic {
+            interval_secs: 50_000,
+            window_secs: 60,
+        };
+        assert_eq!(s2.secs_until_due(utc(50_060)), 86_400 - 50_060);
+        assert!(s2.is_due(utc(86_400)));
     }
 
     #[test]
@@ -192,10 +190,9 @@ mod tests {
         cfg.bg_mode = "periodic".into();
         cfg.bg_periodic_interval_mins = 60;
         cfg.bg_periodic_window_mins = 1;
-        cfg.bg_anchor_unix = 42;
         assert_eq!(
             SyncSchedule::from_developer_config(&cfg),
-            SyncSchedule::Periodic { interval_secs: 3600, window_secs: 60, anchor_unix: 42 }
+            SyncSchedule::Periodic { interval_secs: 3600, window_secs: 60 }
         );
         cfg.bg_mode = "bogus".into();
         assert_eq!(SyncSchedule::from_developer_config(&cfg), SyncSchedule::Always);

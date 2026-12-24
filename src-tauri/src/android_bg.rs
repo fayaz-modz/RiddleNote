@@ -128,27 +128,51 @@ pub async fn release_wake<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Whether the POST_NOTIFICATIONS runtime permission is granted
-/// (always true below Android 13 and off Android).
-pub async fn notification_permission_granted<R: Runtime>(app: &AppHandle<R>) -> bool {
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPermissionInfo {
+    pub granted: bool,
+    pub status: String,
+}
+
+/// Returns whether POST_NOTIFICATIONS is granted and whether the system
+/// dialog can still be shown (`"granted"`, `"prompt"`, or `"denied"`).
+pub async fn notification_permission_info<R: Runtime>(
+    app: &AppHandle<R>,
+) -> NotificationPermissionInfo {
     #[cfg(target_os = "android")]
     {
-        return call(app, "notificationPermission", serde_json::json!({}))
-            .ok()
-            .and_then(|resp| resp.get("granted").and_then(|v| v.as_bool()))
-            .unwrap_or(false);
+        if let Ok(resp) = call(app, "notificationPermission", serde_json::json!({})) {
+            let granted = resp
+                .get("granted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let status = resp
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| if granted { "granted" } else { "prompt" }.to_string());
+            return NotificationPermissionInfo { granted, status };
+        }
+        return NotificationPermissionInfo {
+            granted: false,
+            status: "prompt".to_string(),
+        };
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        true
+        NotificationPermissionInfo {
+            granted: true,
+            status: "granted".to_string(),
+        }
     }
 }
 
 #[tauri::command]
 pub async fn android_bg_request_notification_permission<R: Runtime>(
     app: AppHandle<R>,
-) -> Result<bool, String> {
+) -> Result<NotificationPermissionInfo, String> {
     #[cfg(target_os = "android")]
     {
         let resp = call(
@@ -156,12 +180,24 @@ pub async fn android_bg_request_notification_permission<R: Runtime>(
             "requestNotificationPermission",
             serde_json::json!({}),
         )?;
-        return Ok(resp.get("granted").and_then(|v| v.as_bool()).unwrap_or(false));
+        let granted = resp
+            .get("granted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let status = resp
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| if granted { "granted" } else { "denied" }.to_string());
+        return Ok(NotificationPermissionInfo { granted, status });
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        Ok(true)
+        Ok(NotificationPermissionInfo {
+            granted: true,
+            status: "granted".to_string(),
+        })
     }
 }
 
@@ -178,4 +214,19 @@ pub async fn android_bg_open_notification_settings<R: Runtime>(
         let _ = app;
     }
     Ok(())
+}
+
+pub async fn notify_request<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = call(
+            app,
+            "notifyRequest",
+            serde_json::json!({ "title": title, "body": body }),
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, title, body);
+    }
 }

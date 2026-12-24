@@ -5,7 +5,18 @@ import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
+    BackgroundSyncService.isAppInForeground = true
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+  }
+
+  override fun onStart() {
+    super.onStart()
+    BackgroundSyncService.onAppForeground(this)
+  }
+
+  override fun onStop() {
+    super.onStop()
+    BackgroundSyncService.onAppBackground(this)
   }
 }

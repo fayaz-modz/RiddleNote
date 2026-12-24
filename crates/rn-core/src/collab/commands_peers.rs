@@ -124,6 +124,7 @@ pub async fn collab_push_share_to_peer(
     Ok(resp)
 }
 
+
 pub async fn collab_respond_share_offer(
     host: Arc<dyn CollabHost>,
     engine: &CollabEngine,
@@ -232,6 +233,7 @@ pub async fn collab_respond_share_offer(
     Ok(resp)
 }
 
+
 pub async fn collab_remove_trusted_device(
     host: Arc<dyn CollabHost>,
     engine: &CollabEngine,
@@ -286,6 +288,7 @@ pub async fn collab_remove_trusted_device(
     let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
+
 
 pub async fn collab_respond_delete_notice(
     host: Arc<dyn CollabHost>,
@@ -402,6 +405,7 @@ pub async fn collab_respond_delete_notice(
     Ok(resp)
 }
 
+
 pub async fn collab_restore_rejected_delete(
     host: Arc<dyn CollabHost>,
     engine: &CollabEngine,
@@ -447,6 +451,56 @@ pub async fn collab_restore_rejected_delete(
     Ok(resp)
 }
 
+pub async fn collab_dismiss_rejected_delete(
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
+    vault_path: String,
+    share_id: String,
+    rel_path: String,
+) -> Result<CollabStateResponse, String> {
+    let node = engine.ensure_node(&host).await?;
+    let clean_p = clean_rel(&rel_path);
+    let mut sync_state = load_docs_sync_state(&vault_path);
+    for t in sync_state.local_delete_tombstones.iter_mut() {
+        if t.share_id == share_id
+            && t.rel_path == clean_p
+            && t.status == crate::collab::types::DeleteTombstoneStatus::Rejected
+        {
+            t.status = if t.pending_peers.is_empty() {
+                crate::collab::types::DeleteTombstoneStatus::Acked
+            } else {
+                crate::collab::types::DeleteTombstoneStatus::Pending
+            };
+            t.rejected_peers.clear();
+        }
+    }
+    save_docs_sync_state(&vault_path, &sync_state);
+
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
+    Ok(resp)
+}
+
+fn rewrite_path_prefix(path: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
+    let p = clean_rel(path);
+    if p.is_empty() || old_prefix.is_empty() {
+        return None;
+    }
+    if p == old_prefix {
+        return Some(new_prefix.to_string());
+    }
+    let with_slash = format!("{old_prefix}/");
+    p.strip_prefix(&with_slash).map(|rest| {
+        if new_prefix.is_empty() {
+            rest.to_string()
+        } else {
+            format!("{new_prefix}/{rest}")
+        }
+    })
+}
+
 pub fn notify_local_rename(
     engine: &CollabEngine,
     host: &Arc<dyn CollabHost>,
@@ -466,14 +520,57 @@ pub fn notify_local_rename(
         let Ok(node) = engine.ensure_node(&app_c).await else {
             return;
         };
-        let Ok(state) = load_collab_file(&vp) else {
+        let Ok(mut state) = load_collab_file(&vp) else {
             return;
         };
+
+        // Keep mounted share roots aligned when a share folder or any parent folder is moved/renamed.
+        let mut collab_dirty = false;
+        let mut remapped_share_ids: HashSet<String> = HashSet::new();
+        for share in &mut state.shares {
+            let is_owner = share.owner_node_id == node.node_id_str;
+            if is_owner {
+                if share.scope == ShareScope::Folder && is_dir {
+                    if let Some(updated) = rewrite_path_prefix(&share.target_path, &old_r, &new_r) {
+                        share.target_path = updated;
+                        collab_dirty = true;
+                        remapped_share_ids.insert(share.id.clone());
+                    }
+                } else if share.scope == ShareScope::File
+                    && !is_dir
+                    && clean_rel(&share.target_path) == old_r
+                {
+                    share.target_path = new_r.clone();
+                    collab_dirty = true;
+                    remapped_share_ids.insert(share.id.clone());
+                }
+            } else if is_dir {
+                if let Some(updated) = rewrite_path_prefix(&share.local_root, &old_r, &new_r) {
+                    share.local_root = updated;
+                    collab_dirty = true;
+                    remapped_share_ids.insert(share.id.clone());
+                }
+            }
+        }
+        if collab_dirty {
+            if save_collab_file(&vp, &state).is_ok() {
+                if let Ok(resp) = engine.state_response_full(&vp, &node.node_id_str).await {
+                    let _ = app_c.emit_event(
+                        "collab-state-changed",
+                        serde_json::to_value(resp).unwrap_or(serde_json::Value::Null),
+                    );
+                }
+            }
+        }
+
         let mut sync_state = load_docs_sync_state(&vp);
         let mut sync_dirty = false;
         let mut pending_renames: Vec<(ShareEntry, DocRenameOp)> = Vec::new();
 
         for share in &state.shares {
+            if remapped_share_ids.contains(&share.id) {
+                continue;
+            }
             let Some(old_share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &old_r) else {
                 continue;
             };

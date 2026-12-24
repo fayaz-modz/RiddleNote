@@ -74,6 +74,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             android_storage::pick_android_directory,
             status_bar::set_status_bar_appearance,
@@ -141,6 +142,7 @@ pub fn run() {
             commands::collab_remove_trusted_device,
             commands::collab_respond_delete_notice,
             commands::collab_restore_rejected_delete,
+            commands::collab_dismiss_rejected_delete,
             commands::db_create,
             commands::db_open,
             commands::db_add_table,

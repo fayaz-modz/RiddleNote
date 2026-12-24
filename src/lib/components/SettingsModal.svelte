@@ -301,16 +301,77 @@
   let bgPeriodWindow = $state<number | null>(1);
   let bgServiceEnabled = $state(false);
   let bgBusy = $state(false);
+  let bgNotifPromptOpen = $state(false);
+  let bgNotifDeniedOpen = $state(false);
+  let bgPendingEnable = $state(false);
   const BG_MODES = [
     { value: "always", label: "Always" },
     { value: "scheduled", label: "Daily window" },
     { value: "periodic", label: "Periodic" },
   ];
 
-  async function handleRequestBgNotification() {
-    await requestBgNotificationPermission();
-    // The system dialog resolves asynchronously; re-check shortly after.
-    setTimeout(() => void refreshBgStatus(), 800);
+  $effect(() => {
+    if (!open || !isAndroid) return;
+    const onFocus = () => void refreshBgStatus();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refreshBgStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  });
+
+  async function handleToggleBgService(checked: boolean) {
+    if (!checked) {
+      bgServiceEnabled = false;
+      return;
+    }
+    await refreshBgStatus();
+    if (!bgStatus || bgStatus.notificationPermission) {
+      bgServiceEnabled = true;
+      return;
+    }
+    bgPendingEnable = true;
+    if (bgStatus.notificationPermissionStatus === "denied") {
+      bgNotifDeniedOpen = true;
+    } else {
+      bgNotifPromptOpen = true;
+    }
+  }
+
+  function openBgNotificationPrompt(forEnable = false) {
+    bgPendingEnable = forEnable;
+    if (bgStatus?.notificationPermissionStatus === "denied") {
+      bgNotifDeniedOpen = true;
+    } else {
+      bgNotifPromptOpen = true;
+    }
+  }
+
+  async function confirmBgNotificationPrompt() {
+    bgNotifPromptOpen = false;
+    const shouldEnable = bgPendingEnable;
+    bgPendingEnable = false;
+    try {
+      const res = await requestBgNotificationPermission();
+      await refreshBgStatus();
+      if (res.granted) {
+        if (shouldEnable) bgServiceEnabled = true;
+      } else if (res.status === "denied") {
+        bgNotifDeniedOpen = true;
+      }
+    } catch {
+      await refreshBgStatus();
+    }
+  }
+
+  async function handleOpenBgNotificationSettings() {
+    bgNotifDeniedOpen = false;
+    bgPendingEnable = false;
+    await openBgNotificationSettings();
   }
 
   function utcMinsToLocalTime(utcMins: number): string {
@@ -2116,14 +2177,16 @@
                     </div>
                     <div class="rn-setting-desc">
                       {bgStatus?.serviceRunning
-                        ? "Service running — persistent notification shown."
-                        : "Service stopped."}
+                        ? "Service running in background."
+                        : bgStatus?.serviceEnabled
+                          ? "Enabled — starts when the app moves to the background (no notification while open)."
+                          : "Service stopped."}
                     </div>
                   </div>
                   <Switch
                     aria-label="Background sync service"
                     checked={bgServiceEnabled}
-                    onCheckedChange={(checked) => (bgServiceEnabled = checked)}
+                    onCheckedChange={(checked) => void handleToggleBgService(checked)}
                   >
                     <SwitchThumb />
                   </Switch>
@@ -2133,20 +2196,25 @@
                     <div>
                       <div class="rn-setting-title">Notification permission</div>
                       <div class="rn-setting-desc">
-                        Android is hiding the persistent sync notification because the
-                        Notifications permission is off.
+                        {#if bgStatus.notificationPermissionStatus === "denied"}
+                          Notifications are disabled for RiddleNote in Android Settings. Open Settings to enable them for background sync.
+                        {:else}
+                          Android requires notification permission to keep background sync alive when the app is closed.
+                        {/if}
                       </div>
                     </div>
                     <div class="rn-row" style="display:flex;gap:8px">
-                      <Button size="sm" variant="outline" onclick={() => void handleRequestBgNotification()}>
-                        Grant
-                      </Button>
+                      {#if bgStatus.notificationPermissionStatus !== "denied"}
+                        <Button size="sm" variant="outline" onclick={() => openBgNotificationPrompt(false)}>
+                          Allow
+                        </Button>
+                      {/if}
                       <Button
                         size="sm"
                         variant="outline"
-                        onclick={() => void openBgNotificationSettings()}
+                        onclick={() => void handleOpenBgNotificationSettings()}
                       >
-                        Settings
+                        Open Settings
                       </Button>
                     </div>
                   </div>
@@ -2206,7 +2274,9 @@
                   <div data-setting-id="android-bg-period-interval" class="rn-setting-row">
                     <div>
                       <div class="rn-setting-title">Check every (minutes)</div>
-                      <div class="rn-setting-desc">How often to wake, ping the other device and sync.</div>
+                      <div class="rn-setting-desc">
+                        Counted from 00:00 UTC each day so all devices wake at the same time regardless of when it was enabled.
+                      </div>
                     </div>
                     <NumberInput bind:value={bgPeriodMins} min={1} aria-label="Periodic interval in minutes">
                       <NumberInputGroup>
@@ -2428,6 +2498,60 @@
       </div>
     </div>
     {/if}
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={bgNotifPromptOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-vim-guard">
+    <DialogTitle>Allow notification permission?</DialogTitle>
+    <p class="rn-setting-desc">
+      Android requires a notification permission to run background sync when RiddleNote is in the background. You will see a system permission prompt next.
+    </p>
+    <p class="rn-setting-desc">
+      The sync notification is only shown while the app is closed or in the background — never while you are actively using RiddleNote.
+    </p>
+    <div class="rn-vim-guard-actions">
+      <Button
+        variant="outline"
+        onclick={() => {
+          bgNotifPromptOpen = false;
+          bgPendingEnable = false;
+        }}
+      >
+        Cancel
+      </Button>
+      <Button onclick={() => void confirmBgNotificationPrompt()}>
+        Continue
+      </Button>
+    </div>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={bgNotifDeniedOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-vim-guard">
+    <DialogTitle>Notifications are disabled</DialogTitle>
+    <p class="rn-setting-desc">
+      Notification permission is currently turned off for RiddleNote in Android Settings, so Android will not show the permission prompt again.
+    </p>
+    <p class="rn-setting-desc">
+      Open Settings to enable notifications, then return here to turn on background sync.
+    </p>
+    <div class="rn-vim-guard-actions">
+      <Button
+        variant="outline"
+        onclick={() => {
+          bgNotifDeniedOpen = false;
+          bgPendingEnable = false;
+        }}
+      >
+        Cancel
+      </Button>
+      <Button onclick={() => void handleOpenBgNotificationSettings()}>
+        Open notification settings
+      </Button>
+    </div>
   </DialogContent>
 </Dialog>
 

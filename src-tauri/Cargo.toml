@@ -61,6 +61,7 @@ tar = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 webpki-roots = "1.0"
 typst-kit = { version = "0.15.1", features = ["scan-fonts", "system-packages", "datetime"] }
+tauri-plugin-notification = "2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 typst-kit = { version = "0.15.1", features = ["system-downloader"] }

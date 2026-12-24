@@ -8,6 +8,7 @@ import {
   collabRequestJoin,
   collabRespondDeleteNotice,
   collabRestoreRejectedDelete,
+  collabDismissRejectedDelete,
   collabRespondJoin,
   collabRespondShareOffer,
   collabSaveShare,
@@ -152,6 +153,16 @@ export async function restoreRejectedDelete(
   relPath: string
 ) {
   const res = await collabRestoreRejectedDelete(vaultPath, shareId, relPath);
+  applyState(res);
+  return res;
+}
+
+export async function dismissRejectedDelete(
+  vaultPath: string,
+  shareId: string,
+  relPath: string
+) {
+  const res = await collabDismissRejectedDelete(vaultPath, shareId, relPath);
   applyState(res);
   return res;
 }
