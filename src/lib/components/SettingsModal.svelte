@@ -47,7 +47,7 @@
     UploadSimple,
     X,
   } from "phosphor-svelte";
-  import { configureSyncOnboarding } from "$lib/api/vault";
+  import { configureSyncOnboarding, getDeveloperStatus, setDeveloperApi, type DeveloperStatus } from "$lib/api/vault";
   import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
   import { collabStore, refreshCollabState } from "$lib/collab/collab.svelte";
   import { deleteVaultFontFile, uploadVaultFontFiles } from "$lib/styles/vaultFonts";
@@ -241,6 +241,38 @@
   let themeError = $state("");
   let templateCopied = $state(false);
 
+  // Developer options: embedded daemon API server (Settings > Developer).
+  let devStatus = $state<DeveloperStatus | null>(null);
+  let devBind = $state("0.0.0.0:7432");
+  let devBusy = $state(false);
+
+  async function refreshDevStatus() {
+    try {
+      devStatus = await getDeveloperStatus();
+      devBind = devStatus.bind;
+    } catch {
+      // Keep previous state; the section still renders defaults.
+    }
+  }
+
+  async function toggleDevApi(checked: boolean) {
+    if (devBusy) return;
+    devBusy = true;
+    try {
+      devStatus = await setDeveloperApi(checked, devBind.trim() || null);
+      devBind = devStatus.bind;
+    } catch {
+      await refreshDevStatus();
+    } finally {
+      devBusy = false;
+    }
+  }
+
+  function devDashboardUrl(): string {
+    const actual = devStatus?.actualBind ?? devStatus?.bind ?? "";
+    return "http://" + actual.replace(/^0\.0\.0\.0/, "127.0.0.1") + "/dashboard";
+  }
+
   let snippetFileInputEl = $state<HTMLInputElement | null>(null);
   let snippetDragOver = $state(false);
   let snippetStatus = $state("");
@@ -311,7 +343,7 @@
     {
       id: "developer",
       label: "Developer options",
-      keywords: "developer devtools console inspect debug quick menu",
+      keywords: "developer devtools console inspect debug quick menu api mcp daemon server dashboard token bind",
     },
     {
       id: "sync",
@@ -357,6 +389,12 @@
 
   // Changing section resets the subpage — unless a search jump just
   // requested one (pendingPage), applied when the section flips.
+  $effect(() => {
+    if (open && displaySection === "developer") {
+      void refreshDevStatus();
+    }
+  });
+
   let lastDisplaySection: SectionId | null = null;
   $effect(() => {
     const sec = displaySection;
@@ -1929,6 +1967,56 @@
                 </Switch>
               </div>
             </div>
+              <div data-setting-id="daemon-api" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Daemon API server</div>
+                  <div class="rn-setting-desc">
+                    Serve the HTTP API, MCP endpoint and monitoring dashboard from this app
+                    (same engine as <span>riddlenote serve</span>). Works on any vault —
+                    each request names its vault. Auth uses the same password/tokens as the CLI.
+                  </div>
+                  {#if devStatus?.running}
+                    <div class="rn-setting-desc">
+                      Running at {devStatus.actualBind ?? devStatus.bind}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onclick={() => window.open(devDashboardUrl(), "_blank")}
+                      >
+                        Open dashboard
+                      </Button>
+                    </div>
+                  {/if}
+                  {#if devStatus?.error}
+                    <div class="rn-setting-desc rn-plugin-error" role="alert">
+                      {devStatus.error}
+                    </div>
+                  {/if}
+                  {#if devStatus && !devStatus.hasPassword}
+                    <div class="rn-setting-desc">
+                      No login password set yet — set one with
+                      <span>riddlenote password set</span> or create tokens with
+                      <span>riddlenote token create</span> (same data directory).
+                    </div>
+                  {/if}
+                </div>
+                <Switch
+                  aria-label="Daemon API server"
+                  checked={devStatus?.enabled ?? false}
+                  onCheckedChange={(checked) => void toggleDevApi(checked)}
+                >
+                  <SwitchThumb />
+                </Switch>
+              </div>
+              <div data-setting-id="daemon-api-bind" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Bind address</div>
+                  <div class="rn-setting-desc">
+                    Applies when the server is toggled on. Use 127.0.0.1:7432 to keep it local-only.
+                  </div>
+                </div>
+                <Input bind:value={devBind} aria-label="API server bind address" />
+              </div>
           {:else if displaySection === "core-plugins"}
             {#if activePage?.startsWith("plugin:")}
               {@render pluginSettingsPage(activePage!.slice("plugin:".length))}

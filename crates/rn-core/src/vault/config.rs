@@ -70,12 +70,32 @@ impl Default for SyncConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeveloperConfig {
+    /// Start the embedded daemon API server (HTTP API + MCP + dashboard)
+    /// inside the Tauri app. Off by default.
+    pub api_enabled: bool,
+    pub api_bind: String,
+}
+
+impl Default for DeveloperConfig {
+    fn default() -> Self {
+        Self {
+            api_enabled: false,
+            api_bind: "0.0.0.0:7432".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub active_vault_path: Option<String>,
     pub recent_vaults: Vec<VaultSummary>,
     pub sync: SyncConfig,
+    #[serde(default)]
+    pub developer: DeveloperConfig,
 }
 
 pub(super) fn now_secs() -> u64 {

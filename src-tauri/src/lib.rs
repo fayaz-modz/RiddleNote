@@ -48,18 +48,23 @@ fn external_links_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
-        .setup(|_| {
-            tauri::async_runtime::spawn(async {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    rn_core::init_runtime(handle);
+        .setup(|app| {
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rn_core::init_runtime(rt);
                 }
+                // Auto-start the embedded daemon API server if enabled in
+                // Settings > Developer options (persisted in app config).
+                commands::maybe_autostart(&handle).await;
             });
             Ok(())
         })
-        .manage(rn_core::vault::VaultWatcher::default())
+        .manage(std::sync::Arc::new(rn_core::vault::VaultWatcher::default()))
         .manage(rn_core::collab::CollabEngine::default())
         .manage(rn_core::database::DatabasePool::default())
-        .manage(rn_core::plugin_db::PluginDbPool::default())
+        .manage(std::sync::Arc::new(rn_core::plugin_db::PluginDbPool::default()))
+        .manage(commands::EmbeddedDaemon::default())
         .plugin(android_storage::init())
         .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
@@ -159,6 +164,8 @@ pub fn run() {
             plugins::import_plugin_folder,
             plugins::read_plugin_file,
             plugins::remove_plugin_folder,
+            commands::developer_get_status,
+            commands::developer_set_enabled,
             commands::get_file_metadata,
             commands::open_folder,
             commands::toggle_devtools,

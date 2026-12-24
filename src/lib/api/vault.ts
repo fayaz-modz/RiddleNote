@@ -286,3 +286,26 @@ export async function writeVaultSettings(
     settings,
   });
 }
+
+export interface DeveloperStatus {
+  enabled: boolean;
+  running: boolean;
+  bind: string;
+  actualBind: string | null;
+  error: string | null;
+  hasPassword: boolean;
+}
+
+export async function getDeveloperStatus(): Promise<DeveloperStatus> {
+  return invoke<DeveloperStatus>("developer_get_status");
+}
+
+export async function setDeveloperApi(
+  enabled: boolean,
+  bind: string | null,
+): Promise<DeveloperStatus> {
+  return invoke<DeveloperStatus>("developer_set_enabled", {
+    enabled,
+    bind: bind ?? null,
+  });
+}

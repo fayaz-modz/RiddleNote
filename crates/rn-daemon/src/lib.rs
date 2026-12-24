@@ -5,6 +5,10 @@ mod logstore;
 mod mcp;
 mod state;
 
+pub use auth::{AuthStore, AuthUser};
+pub use logstore::{record_event, LogStore, DEFAULT_CAPACITY};
+pub use state::{now_ms, DaemonState, EventBus, Metrics, RateLimiter};
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,9 +28,6 @@ use rn_core::vault::config::{load_config, AppPaths};
 use rn_core::vault::{VaultEventSink, VaultWatcher};
 use rn_core::SyncHooks;
 
-use auth::AuthStore;
-use logstore::{record_event, LogStore, DEFAULT_CAPACITY};
-use state::{DaemonState, Metrics, RateLimiter};
 
 const HELP: &str = r#"riddlenote — headless RiddleNote sync engine + API + MCP
 
@@ -100,19 +101,19 @@ impl VaultEventSink for DaemonVaultSink {
     }
 }
 
-struct InstanceLock {
+pub struct DataDirLock {
     path: PathBuf,
 }
 
-impl InstanceLock {
-    fn acquire(data_dir: &PathBuf) -> Result<InstanceLock, String> {
+impl DataDirLock {
+    pub fn acquire(data_dir: &PathBuf) -> Result<DataDirLock, String> {
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
         let path = data_dir.join("daemon.lock");
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 use std::io::Write as _;
                 let _ = writeln!(f, "{}", std::process::id());
-                Ok(InstanceLock { path })
+                Ok(DataDirLock { path })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
                 "another riddlenote-daemon appears to be running (lock: {}); \
@@ -124,7 +125,7 @@ impl InstanceLock {
     }
 }
 
-impl Drop for InstanceLock {
+impl Drop for DataDirLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -150,7 +151,7 @@ async fn serve(args: &[String]) -> Result<(), String> {
         return Err("--tls-cert and --tls-key must be given together".to_string());
     }
 
-    let _lock = InstanceLock::acquire(&data_dir)?;
+    let _lock = DataDirLock::acquire(&data_dir)?;
     let paths = AppPaths::new(data_dir.clone());
     let log_capacity: usize = std::env::var("RN_DAEMON_LOG_CAPACITY")
         .ok()
@@ -247,25 +248,7 @@ async fn serve(args: &[String]) -> Result<(), String> {
         bind: bind.to_string(),
     };
 
-    let app = Router::new()
-        .merge(http::public_routes())
-        .route("/mcp", post(mcp::handle_mcp))
-        .route("/v1/mcp", post(mcp::handle_mcp))
-        .merge(http::protected_routes())
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            http::auth_middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            http::rate_limit_middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            http::log_middleware,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
-        .with_state(app_state);
+    let app = build_router(app_state.clone());
 
     logs.info("daemon", format!("riddlenote-daemon {} listening on {bind} (data-dir {})", http::VERSION, data_dir.display()));
     if let Some(vp) = &active_vault {
@@ -322,6 +305,85 @@ async fn serve(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Build the full HTTP router (public health/dashboard/login, MCP, and
+/// all authenticated `/v1` routes behind auth + rate-limit + logging
+/// middleware). Shared by CLI `serve` and the in-app embedded server.
+pub fn build_router(state: DaemonState) -> Router {
+    Router::new()
+        .merge(http::public_routes())
+        .route("/mcp", post(mcp::handle_mcp))
+        .route("/v1/mcp", post(mcp::handle_mcp))
+        .merge(http::protected_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            http::auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            http::rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            http::log_middleware,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(state)
+}
+
+/// Running embedded HTTP server (used by the Tauri app's Developer
+/// options toggle). Dropping without `shutdown()` detaches the task;
+/// the socket closes when the process exits.
+pub struct EmbeddedHandle {
+    addr: SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl EmbeddedHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.join.is_finished()
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+    }
+}
+
+/// Start the API/MCP/dashboard server on `bind` (plain HTTP; the CLI
+/// `serve` path additionally supports TLS via axum-server). The bind is
+/// performed eagerly so address errors are reported synchronously.
+pub async fn start_embedded(state: DaemonState, bind: SocketAddr) -> Result<EmbeddedHandle, String> {
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| format!("bind {bind} failed: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let app = build_router(state);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx.await;
+        })
+        .await
+        .map_err(|e| e.to_string())
+    });
+    Ok(EmbeddedHandle {
+        addr,
+        shutdown: Some(tx),
+        join,
+    })
 }
 
 fn token_subcommand(args: &[String]) -> Result<(), String> {

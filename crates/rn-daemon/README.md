@@ -105,6 +105,15 @@ Environment=RN_DAEMON_TOKEN=rn_…
 WantedBy=multi-user.target
 ```
 
-Not in v1: Typst/PDF rendering commands (Tauri-only for now), MCP SSE
-streaming, and the Tauri UI talking to the daemon (it still uses the
-in-process core via `src-tauri/src/commands.rs`).
+Not in v1: Typst/PDF rendering commands (Tauri-only for now) and MCP
+SSE streaming.
+
+## Embedded in the Tauri app
+
+The same server (API + MCP + dashboard) can run **inside the desktop/
+mobile app**: Settings → Developer options → "Daemon API server" toggle
+(+ bind address). It persists in app config (`developer.apiEnabled` /
+`apiBind`), auto-starts on launch when enabled, shares the data dir
+(login password/tokens with the CLI), and is mutually exclusive with a
+CLI daemon via the same instance lock. No platform gating — it runs
+wherever the app runs.

@@ -3,7 +3,8 @@
 //! host traits (`CollabHost`, `VaultEventSink`) the core expects.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value as JsonValue};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -18,7 +19,7 @@ use rn_core::database::{
 };
 use rn_core::plugin_db::PluginDbPool;
 use rn_core::tag_index::{IndexEventSink, IndexedTagRow, TagIndexStatus};
-use rn_core::vault::config::{AppPaths, AppConfig, VaultSettings};
+use rn_core::vault::config::{load_config, save_config, AppConfig, AppPaths, VaultSettings};
 use rn_core::vault::{VaultCssEntry, VaultEntry, VaultEventSink, VaultFontEntry, VaultWatcher, MovedEntry};
 use rn_core::SyncHooks;
 
@@ -28,6 +29,14 @@ fn app_paths(app: &AppHandle) -> AppPaths {
             .app_data_dir()
             .unwrap_or_else(|_| PathBuf::from(".")),
     )
+}
+
+fn watcher_of(app: &AppHandle) -> Arc<VaultWatcher> {
+    app.state::<Arc<VaultWatcher>>().inner().clone()
+}
+
+fn plugin_pool_of(app: &AppHandle) -> Arc<PluginDbPool> {
+    app.state::<Arc<PluginDbPool>>().inner().clone()
 }
 
 fn engine_of(app: &AppHandle) -> CollabEngine {
@@ -87,7 +96,7 @@ fn index_sink(app: &AppHandle) -> Option<IndexEventSink> {
 
 #[tauri::command]
 pub fn get_app_config(app: AppHandle) -> Result<AppConfig, String> {
-    let watcher = app.state::<VaultWatcher>();
+    let watcher = watcher_of(&app);
     rn_core::vault::get_app_config(&app_paths(&app), &watcher, &vault_sink(&app))
 }
 
@@ -103,7 +112,7 @@ pub fn create_vault(
     parent_dir: Option<String>,
     seed_defaults: Option<bool>,
 ) -> Result<AppConfig, String> {
-    let watcher = app.state::<VaultWatcher>();
+    let watcher = watcher_of(&app);
     rn_core::vault::create_vault(
         &app_paths(&app),
         &watcher,
@@ -116,13 +125,13 @@ pub fn create_vault(
 
 #[tauri::command]
 pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
-    let watcher = app.state::<VaultWatcher>();
+    let watcher = watcher_of(&app);
     rn_core::vault::open_vault(&app_paths(&app), &watcher, &vault_sink(&app), path)
 }
 
 #[tauri::command]
 pub fn close_vault(app: AppHandle) -> Result<AppConfig, String> {
-    let watcher = app.state::<VaultWatcher>();
+    let watcher = watcher_of(&app);
     rn_core::vault::close_vault(&app_paths(&app), &watcher)
 }
 
@@ -132,7 +141,7 @@ pub fn forget_vault(
     path: String,
     delete_files: Option<bool>,
 ) -> Result<AppConfig, String> {
-    let watcher = app.state::<VaultWatcher>();
+    let watcher = watcher_of(&app);
     rn_core::vault::forget_vault(&app_paths(&app), &watcher, path, delete_files)
 }
 
@@ -773,37 +782,37 @@ pub fn vault_query(
 
 #[tauri::command]
 pub fn plugin_local_db_query(
-    pool: State<'_, PluginDbPool>,
+    pool: State<'_, Arc<PluginDbPool>>,
     vault_path: String,
     plugin_id: String,
     db_name: Option<String>,
     sql: String,
     params: Option<Vec<JsonValue>>,
 ) -> Result<rn_core::plugin_db::PluginDbQueryResult, String> {
-    rn_core::plugin_db::plugin_local_db_query(&pool, vault_path, plugin_id, db_name, sql, params)
+    rn_core::plugin_db::plugin_local_db_query(&*pool, vault_path, plugin_id, db_name, sql, params)
 }
 
 #[tauri::command]
 pub fn plugin_local_db_exec(
-    pool: State<'_, PluginDbPool>,
+    pool: State<'_, Arc<PluginDbPool>>,
     vault_path: String,
     plugin_id: String,
     db_name: Option<String>,
     sql: String,
     params: Option<Vec<JsonValue>>,
 ) -> Result<rn_core::plugin_db::PluginDbExecResult, String> {
-    rn_core::plugin_db::plugin_local_db_exec(&pool, vault_path, plugin_id, db_name, sql, params)
+    rn_core::plugin_db::plugin_local_db_exec(&*pool, vault_path, plugin_id, db_name, sql, params)
 }
 
 #[tauri::command]
 pub fn plugin_local_db_batch(
-    pool: State<'_, PluginDbPool>,
+    pool: State<'_, Arc<PluginDbPool>>,
     vault_path: String,
     plugin_id: String,
     db_name: Option<String>,
     sql: String,
 ) -> Result<(), String> {
-    rn_core::plugin_db::plugin_local_db_batch(&pool, vault_path, plugin_id, db_name, sql)
+    rn_core::plugin_db::plugin_local_db_batch(&*pool, vault_path, plugin_id, db_name, sql)
 }
 
 // ---- misc ----
@@ -918,4 +927,236 @@ pub fn toggle_devtools(window: tauri::WebviewWindow) {
     {
         let _ = window;
     }
+}
+
+// ---- embedded daemon API server (Settings > Developer options) ----
+
+pub struct EmbeddedRunning {
+    handle: rn_daemon::EmbeddedHandle,
+    _lock: rn_daemon::DataDirLock,
+    bind: String,
+}
+
+#[derive(Default)]
+struct EmbeddedInner {
+    running: Option<EmbeddedRunning>,
+    last_error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct EmbeddedDaemon {
+    inner: Mutex<EmbeddedInner>,
+}
+
+impl EmbeddedDaemon {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, EmbeddedInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeveloperStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub bind: String,
+    pub actual_bind: Option<String>,
+    pub error: Option<String>,
+    pub has_password: bool,
+}
+
+fn log_capacity() -> usize {
+    std::env::var("RN_DAEMON_LOG_CAPACITY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(rn_daemon::DEFAULT_CAPACITY)
+}
+
+struct EmbeddedVaultSink {
+    app: AppHandle,
+    events: rn_daemon::EventBus,
+    hooks: SyncHooks,
+    logs: Arc<rn_daemon::LogStore>,
+}
+
+impl VaultEventSink for EmbeddedVaultSink {
+    fn emit(&self, event: &str, payload: JsonValue) {
+        rn_daemon::record_event(&self.logs, event, &payload);
+        let _ = self.app.emit(event, payload.clone());
+        let _ = self.events.send((event.to_string(), payload));
+    }
+
+    fn on_external_change(&self, vault_path: &str, _paths: &[String]) {
+        rn_core::collab::notify_fs_change(&self.hooks.engine, &self.hooks.host, vault_path);
+    }
+}
+
+fn developer_status(app: &AppHandle) -> DeveloperStatus {
+    let paths = app_paths(app);
+    let cfg = load_config(&paths).unwrap_or_default();
+    let emb = app.state::<EmbeddedDaemon>();
+    let mut inner = emb.lock_inner();
+    let running = match &inner.running {
+        Some(r) if r.handle.is_running() => Some(r.bind.clone()),
+        _ => {
+            inner.running = None;
+            None
+        }
+    };
+    DeveloperStatus {
+        enabled: cfg.developer.api_enabled,
+        running: running.is_some(),
+        bind: cfg.developer.api_bind.clone(),
+        actual_bind: running,
+        error: inner.last_error.clone(),
+        has_password: rn_daemon::AuthStore::load(&paths.data_dir)
+            .map(|a| a.has_password())
+            .unwrap_or(false),
+    }
+}
+
+async fn start_embedded_server(app: &AppHandle) -> Result<(), String> {
+    let paths = app_paths(app);
+    let cfg = load_config(&paths)?;
+    let bind_str = cfg.developer.api_bind.clone();
+    let bind: SocketAddr = bind_str
+        .parse()
+        .map_err(|e| format!("invalid bind address '{bind_str}': {e}"))?;
+
+    {
+        let emb = app.state::<EmbeddedDaemon>();
+        let inner = emb.lock_inner();
+        if let Some(r) = &inner.running {
+            if r.handle.is_running() && r.bind == bind.to_string() {
+                return Ok(());
+            }
+        }
+    }
+
+    let lock = rn_daemon::DataDirLock::acquire(&paths.data_dir)?;
+    let logs = Arc::new(rn_daemon::LogStore::new(log_capacity()));
+    let (events_tx, _) = tokio::sync::broadcast::channel::<(String, JsonValue)>(1024);
+    let db_pool = db_pool_of(app);
+    let host: Arc<dyn CollabHost> = Arc::new(LocalCollabHost::new(
+        paths.data_dir.clone(),
+        Arc::new({
+            let app_c = app.clone();
+            let tx = events_tx.clone();
+            let logs_c = logs.clone();
+            move |event: &str, payload: JsonValue| {
+                rn_daemon::record_event(&logs_c, event, &payload);
+                let _ = app_c.emit(event, payload.clone());
+                let _ = tx.send((event.to_string(), payload));
+            }
+        }),
+        Some(db_pool.clone()),
+    ));
+    let engine = engine_of(app);
+    let hooks = SyncHooks::new(engine.clone(), host);
+    let sink: Arc<dyn VaultEventSink> = Arc::new(EmbeddedVaultSink {
+        app: app.clone(),
+        events: events_tx.clone(),
+        hooks: hooks.clone(),
+        logs: logs.clone(),
+    });
+    let index_sink: Option<IndexEventSink> = {
+        let app_c = app.clone();
+        let tx = events_tx.clone();
+        let logs_c = logs.clone();
+        Some(Arc::new(move |event: &str, status: TagIndexStatus| {
+            let payload = serde_json::to_value(&status).unwrap_or(JsonValue::Null);
+            rn_daemon::record_event(&logs_c, event, &payload);
+            let _ = app_c.emit(event, payload.clone());
+            let _ = tx.send((event.to_string(), payload));
+        }))
+    };
+    let auth = Arc::new(rn_daemon::AuthStore::load(&paths.data_dir)?);
+    let state = rn_daemon::DaemonState {
+        paths: paths.clone(),
+        hooks,
+        db_pool,
+        plugin_pool: plugin_pool_of(app),
+        engine,
+        watcher: watcher_of(app),
+        sink,
+        index_sink,
+        auth,
+        events: events_tx,
+        limiter: Arc::new(rn_daemon::RateLimiter::default()),
+        logs: logs.clone(),
+        metrics: Arc::new(rn_daemon::Metrics::default()),
+        started_at_ms: rn_daemon::now_ms(),
+        bind: bind_str.clone(),
+    };
+
+    match rn_daemon::start_embedded(state, bind).await {
+        Ok(handle) => {
+            let actual = handle.addr().to_string();
+            logs.info("daemon", format!("embedded API server listening on {actual}"));
+            let emb = app.state::<EmbeddedDaemon>();
+            let mut inner = emb.lock_inner();
+            inner.running = Some(EmbeddedRunning {
+                handle,
+                _lock: lock,
+                bind: actual,
+            });
+            inner.last_error = None;
+            Ok(())
+        }
+        Err(e) => {
+            let emb = app.state::<EmbeddedDaemon>();
+            emb.lock_inner().last_error = Some(e.clone());
+            logs.error("daemon", format!("embedded API server failed to start: {e}"));
+            Err(e)
+        }
+    }
+}
+
+async fn stop_embedded_server(app: &AppHandle) {
+    let running = {
+        let emb = app.state::<EmbeddedDaemon>();
+        emb.lock_inner().running.take()
+    };
+    if let Some(r) = running {
+        let EmbeddedRunning { handle, .. } = r;
+        handle.shutdown().await;
+    }
+}
+
+pub(crate) async fn maybe_autostart(app: &AppHandle) {
+    let paths = app_paths(app);
+    let Ok(cfg) = load_config(&paths) else { return };
+    if cfg.developer.api_enabled {
+        if let Err(e) = start_embedded_server(app).await {
+            eprintln!("riddlenote: embedded API server autostart failed: {e}");
+        }
+    }
+}
+
+#[tauri::command]
+pub fn developer_get_status(app: AppHandle) -> DeveloperStatus {
+    developer_status(&app)
+}
+
+#[tauri::command]
+pub async fn developer_set_enabled(
+    app: AppHandle,
+    enabled: bool,
+    bind: Option<String>,
+) -> Result<DeveloperStatus, String> {
+    {
+        let paths = app_paths(&app);
+        let mut cfg = load_config(&paths)?;
+        cfg.developer.api_enabled = enabled;
+        if let Some(b) = bind.filter(|s| !s.trim().is_empty()) {
+            cfg.developer.api_bind = b;
+        }
+        save_config(&paths, &cfg)?;
+    }
+    if enabled {
+        let _ = start_embedded_server(&app).await;
+    } else {
+        stop_embedded_server(&app).await;
+    }
+    Ok(developer_status(&app))
 }
