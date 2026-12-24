@@ -503,6 +503,8 @@ pub(crate) struct DocRenameOp {
     pub is_dir: bool,
     pub sender_node_id: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub update_links: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

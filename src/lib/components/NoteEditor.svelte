@@ -16,6 +16,12 @@
   } from "@codemirror/commands";
   import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
   import { foldedRanges, unfoldEffect } from "@codemirror/language";
+  import {
+    highlightSelectionMatches,
+    openSearchPanel,
+    search,
+    searchKeymap,
+  } from "@codemirror/search";
   import { languages } from "@codemirror/language-data";
   import {
     collabStore,
@@ -1626,8 +1632,11 @@
             },
           })
         ),
+        search({ top: true }),
+        highlightSelectionMatches(),
         keymap.of([
           indentWithTab,
+          ...searchKeymap,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -2779,6 +2788,18 @@
       onclick={runRedo}
     >
       <ArrowClockwise size={17} />
+    </button>
+    <button
+      type="button"
+      class="rn-format-btn"
+      aria-label="Find in note"
+      title="Find in note"
+      onpointerdown={(event) => event.preventDefault()}
+      onclick={() => {
+        if (cmView) openSearchPanel(cmView);
+      }}
+    >
+      Find
     </button>
     <span class="rn-format-sep" aria-hidden="true"></span>
     <button

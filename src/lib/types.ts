@@ -90,6 +90,7 @@ export interface VaultSettings {
   hotkeys?: Record<string, string>;
   showProperties: boolean;
   confirmDelete: boolean;
+  updateLinksOnRename?: "ask" | "always" | "never";
   attachmentsFolder: string;
   imagePasteLocation: "attachments" | "same-folder";
   customCss: string;

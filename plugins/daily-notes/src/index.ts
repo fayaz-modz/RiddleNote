@@ -124,10 +124,18 @@ function isSameDay(a: Date, b: Date): boolean {
   );
 }
 
+const calendarRefreshListeners = new Set<() => void>();
+
 const dailyNotesPlugin = {
   onCommand: async (commandId: string, ctx: PluginContext) => {
     if (commandId === "open-today") {
       await openDailyNote(ctx, new Date());
+    }
+  },
+
+  onEvent: (event: string) => {
+    if (event === "file:created" || event === "file:deleted" || event === "file:renamed") {
+      for (const cb of calendarRefreshListeners) cb();
     }
   },
 
@@ -251,19 +259,25 @@ const dailyNotesPlugin = {
 
     render();
 
-    void Promise.all([
-      viewCtx.plugin.settings.load().catch(() => ({})),
-      listVaultFiles(viewCtx.vaultPath).catch(() => new Set<string>()),
-    ]).then(([raw, files]) => {
-      if (disposed) return;
-      const s = mergeDailyNotesSettings(raw);
-      format = s.format;
-      existingFiles = files;
-      render();
-    });
+    function refreshFiles() {
+      void Promise.all([
+        viewCtx.plugin.settings.load().catch(() => ({})),
+        listVaultFiles(viewCtx.vaultPath).catch(() => new Set<string>()),
+      ]).then(([raw, files]) => {
+        if (disposed) return;
+        const s = mergeDailyNotesSettings(raw);
+        format = s.format;
+        existingFiles = files;
+        render();
+      });
+    }
+
+    refreshFiles();
+    calendarRefreshListeners.add(refreshFiles);
 
     return () => {
       disposed = true;
+      calendarRefreshListeners.delete(refreshFiles);
       root.remove();
     };
   },

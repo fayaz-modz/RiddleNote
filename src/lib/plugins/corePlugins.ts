@@ -152,6 +152,7 @@ export const CORE_PLUGINS: PluginManifest[] = [
     defaultEnabled: true,
     hasSettings: true,
     activatesOn: ["command:open-today", "view:calendar", "settings"],
+    events: ["file:created", "file:deleted", "file:renamed"],
     commands: [
       {
         id: "open-today",

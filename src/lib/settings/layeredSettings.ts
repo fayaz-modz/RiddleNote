@@ -58,6 +58,7 @@ export const ALL_SETTINGS_KEYS = [
   "hotkeys",
   "showProperties",
   "confirmDelete",
+  "updateLinksOnRename",
   "attachmentsFolder",
   "imagePasteLocation",
   "customCss",

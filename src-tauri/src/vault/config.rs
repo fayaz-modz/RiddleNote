@@ -310,6 +310,8 @@ pub struct VaultSettings {
     pub hotkeys: std::collections::BTreeMap<String, String>,
     pub show_properties: bool,
     pub confirm_delete: bool,
+    #[serde(default = "default_update_links_on_rename")]
+    pub update_links_on_rename: String,
     pub attachments_folder: String,
     pub image_paste_location: String,
     pub custom_css: String,
@@ -317,6 +319,10 @@ pub struct VaultSettings {
     pub allow_inline_js: bool,
     #[serde(default)]
     pub show_dev_tools_in_quick_menu: bool,
+}
+
+fn default_update_links_on_rename() -> String {
+    "ask".to_string()
 }
 
 impl Default for VaultSettings {
@@ -338,6 +344,7 @@ impl Default for VaultSettings {
             hotkeys: std::collections::BTreeMap::new(),
             show_properties: true,
             confirm_delete: true,
+            update_links_on_rename: default_update_links_on_rename(),
             attachments_folder: "attachments".to_string(),
             image_paste_location: "same-folder".to_string(),
             custom_css: String::new(),

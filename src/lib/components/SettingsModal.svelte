@@ -1770,6 +1770,30 @@
                 </Switch>
               </div>
 
+              <div data-setting-id="update-links-on-rename" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Update links on rename</div>
+                  <div class="rn-setting-desc">
+                    Automatically rewrite wikilinks and markdown links when a note is renamed.
+                  </div>
+                </div>
+                <select
+                  class="rn-setting-control"
+                  aria-label="Update links on rename"
+                  value={settings.updateLinksOnRename ?? "ask"}
+                  onchange={(e) =>
+                    patchSettings({
+                      updateLinksOnRename: (e.currentTarget as HTMLSelectElement)
+                        .value as "ask" | "always" | "never",
+                    })
+                  }
+                >
+                  <option value="ask">Always ask</option>
+                  <option value="always">Always update</option>
+                  <option value="never">Never update</option>
+                </select>
+              </div>
+
               <div data-setting-id="attachments-folder" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Attachments folder</div>

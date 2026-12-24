@@ -48,6 +48,87 @@ fn external_links_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMetadata {
+    name: String,
+    rel_path: String,
+    abs_path: String,
+    is_dir: bool,
+    size_bytes: u64,
+    modified_ms: Option<u64>,
+    created_ms: Option<u64>,
+    readonly: bool,
+    child_count: Option<usize>,
+    share_id: Option<String>,
+    owner_node_id: Option<String>,
+    peer_count: Option<usize>,
+    last_synced_hash: Option<String>,
+}
+
+#[tauri::command]
+fn get_file_metadata(vault_path: String, rel_path: String) -> Result<FileMetadata, String> {
+    let abs = std::path::Path::new(&vault_path).join(&rel_path);
+    let meta = std::fs::metadata(&abs).map_err(|e| e.to_string())?;
+    let name = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&rel_path)
+        .to_string();
+    let to_ms = |r: std::io::Result<std::time::SystemTime>| -> Option<u64> {
+        r.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+    };
+    let is_dir = meta.is_dir();
+    let child_count = if is_dir {
+        std::fs::read_dir(&abs).ok().map(|it| it.count())
+    } else {
+        None
+    };
+
+    let collab = crate::collab::store::load_collab_file(&vault_path).unwrap_or_default();
+    let matched_share = collab.shares.iter().find(|s| {
+        s.target_path.is_empty()
+            || rel_path == s.target_path
+            || rel_path.starts_with(&format!("{}/", s.target_path))
+    });
+    let (share_id, owner_node_id, peer_count, last_synced_hash) = if let Some(s) = matched_share {
+        let sync_state = crate::collab::store::load_docs_sync_state(&vault_path);
+        let key = format!("{}|{}", s.id, rel_path);
+        let hash = sync_state
+            .published_crdt_hashes
+            .get(&key)
+            .cloned()
+            .or_else(|| sync_state.published_blob_hashes.get(&key).cloned())
+            .or_else(|| sync_state.applied_blob_hashes.get(&key).cloned());
+        (
+            Some(s.id.clone()),
+            Some(s.owner_node_id.clone()),
+            Some(s.peers.len()),
+            hash,
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    Ok(FileMetadata {
+        name,
+        rel_path,
+        abs_path: abs.to_string_lossy().to_string(),
+        is_dir,
+        size_bytes: meta.len(),
+        modified_ms: to_ms(meta.modified()),
+        created_ms: to_ms(meta.created()),
+        readonly: meta.permissions().readonly(),
+        child_count,
+        share_id,
+        owner_node_id,
+        peer_count,
+        last_synced_hash,
+    })
+}
+
 #[tauri::command]
 fn open_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -187,6 +268,7 @@ pub fn run() {
             plugins::import_plugin_folder,
             plugins::read_plugin_file,
             plugins::remove_plugin_folder,
+            get_file_metadata,
             open_folder,
             toggle_devtools,
         ])

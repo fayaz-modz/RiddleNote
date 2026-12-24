@@ -172,9 +172,12 @@ async function v(e, t = /* @__PURE__ */ new Date(), n) {
 function y(e, t) {
 	return e.getFullYear() === t.getFullYear() && e.getMonth() === t.getMonth() && e.getDate() === t.getDate();
 }
-var b = {
+var b = /* @__PURE__ */ new Set(), x = {
 	onCommand: async (e, t) => {
 		e === "open-today" && await v(t, /* @__PURE__ */ new Date());
+	},
+	onEvent: (e) => {
+		if (e === "file:created" || e === "file:deleted" || e === "file:renamed") for (let e of b) e();
 	},
 	mountView(e, t) {
 		let n = /* @__PURE__ */ new Date(), r = n.getFullYear(), i = n.getMonth(), a = "Daily/YYYY-MM-DD", o = /* @__PURE__ */ new Set(), c = !1, l = document.createElement("div");
@@ -224,10 +227,14 @@ var b = {
 			}
 			l.append(e, _, b);
 		}
-		return p(), Promise.all([t.plugin.settings.load().catch(() => ({})), m(t.vaultPath).catch(() => /* @__PURE__ */ new Set())]).then(([e, t]) => {
-			c || (a = u(e).format, o = t, p());
-		}), () => {
-			c = !0, l.remove();
+		p();
+		function h() {
+			Promise.all([t.plugin.settings.load().catch(() => ({})), m(t.vaultPath).catch(() => /* @__PURE__ */ new Set())]).then(([e, t]) => {
+				c || (a = u(e).format, o = t, p());
+			});
+		}
+		return h(), b.add(h), () => {
+			c = !0, b.delete(h), l.remove();
 		};
 	},
 	mountSettings(e, t) {
@@ -272,4 +279,4 @@ var b = {
 		};
 	}
 };
-export { b as default };
+export { x as default };

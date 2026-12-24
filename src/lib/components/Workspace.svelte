@@ -3480,6 +3480,9 @@
     }
     try {
       await deleteVaultEntries(vaultPath, rels);
+      for (const rel of rels) {
+        void emitPluginEvent("file:deleted", { vaultPath, relPath: rel });
+      }
       for (const tab of tabs) {
         if (isDeleted(tab.relPath)) index.forget(tab.relPath);
       }
@@ -3531,8 +3534,190 @@
       applyPathRemapping([{ oldRel, newRel }]);
       await refreshTree();
       statusMsg = `Renamed to ${newRel}`;
+      void handlePostRenameLinks(oldRel, newRel);
     }
     renamingEntry = null;
+  }
+
+  interface FileMetadataInfo {
+    name: string;
+    relPath: string;
+    absPath: string;
+    isDir: boolean;
+    sizeBytes: number;
+    modifiedMs: number | null;
+    createdMs: number | null;
+    readonly: boolean;
+    childCount: number | null;
+    shareId: string | null;
+    ownerNodeId: string | null;
+    peerCount: number | null;
+    lastSyncedHash: string | null;
+  }
+  let filePropsOpen = $state(false);
+  let filePropsLoading = $state(false);
+  let filePropsSyncing = $state(false);
+  let filePropsSyncStatus = $state<string | null>(null);
+  let filePropsData = $state<FileMetadataInfo | null>(null);
+  let filePropsError = $state<string | null>(null);
+
+  async function openFileProperties(entry: VaultEntry) {
+    if (!vaultPath) return;
+    filePropsOpen = true;
+    filePropsLoading = true;
+    filePropsSyncing = false;
+    filePropsSyncStatus = null;
+    filePropsError = null;
+    filePropsData = null;
+    try {
+      filePropsData = await invoke<FileMetadataInfo>("get_file_metadata", {
+        vaultPath,
+        relPath: entry.relPath,
+      });
+    } catch (e) {
+      filePropsError = String(e);
+    } finally {
+      filePropsLoading = false;
+    }
+  }
+
+  async function syncFileFromProperties() {
+    if (!vaultPath || !filePropsData?.shareId || filePropsSyncing) return;
+    const shareId = filePropsData.shareId;
+    const relPath = filePropsData.relPath;
+    filePropsSyncing = true;
+    filePropsSyncStatus = "Syncing…";
+    try {
+      const res = await syncCollabShare(vaultPath, shareId);
+      const up = res?.pushedFiles?.length ?? 0;
+      const down = res?.updatedFiles?.length ?? 0;
+      const merged = res?.mergedFiles?.length ?? 0;
+      const conflicts = res?.conflictFiles?.length ?? 0;
+      const errors = res?.errors ?? [];
+      if (errors.length > 0) {
+        filePropsSyncStatus = `Error: ${errors[0]}`;
+      } else if (conflicts > 0) {
+        filePropsSyncStatus = `${conflicts} conflict${conflicts === 1 ? "" : "s"} found`;
+      } else if (up + down + merged > 0) {
+        filePropsSyncStatus = `Synced (up: ${up}, down: ${down}, merged: ${merged})`;
+      } else {
+        filePropsSyncStatus = "Up to date";
+      }
+      filePropsData = await invoke<FileMetadataInfo>("get_file_metadata", {
+        vaultPath,
+        relPath,
+      });
+    } catch (e) {
+      filePropsSyncStatus = `Sync failed: ${String(e)}`;
+    } finally {
+      filePropsSyncing = false;
+    }
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatTimeMs(ms: number | null): string {
+    if (!ms) return "—";
+    return new Date(ms).toLocaleString();
+  }
+
+  let renameLinksPrompt = $state<{ oldRel: string; newRel: string } | null>(null);
+  let renameLinksDontAsk = $state(false);
+  let renameLinksOpen = $state(false);
+
+  async function rewriteLinksAcrossVault(oldRel: string, newRel: string): Promise<number> {
+    if (!vaultPath) return 0;
+    const oldBase = (oldRel.split("/").pop() ?? oldRel).replace(/\.md$/i, "");
+    const newBase = (newRel.split("/").pop() ?? newRel).replace(/\.md$/i, "");
+    const oldNoExt = oldRel.replace(/\.md$/i, "");
+    const newNoExt = newRel.replace(/\.md$/i, "");
+    if (!oldBase || oldBase === newBase && oldNoExt === newNoExt) return 0;
+
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wikiRe = new RegExp(
+      `(\\[\\[)(${esc(oldNoExt)}|${esc(oldRel)}|${esc(oldBase)})((?:#[^\\]|]*)?(?:\\|[^\\]]*)?)(\\]\\])`,
+      "gi"
+    );
+    const mdRe = new RegExp(
+      `(\\]\\()(<)?(${esc(oldRel)}|${esc(oldNoExt)})(>)?(\\))`,
+      "gi"
+    );
+
+    const replaceText = (text: string) =>
+      text
+        .replace(wikiRe, (_m, open, target: string, suffix, close) => {
+          const replacement =
+            target.toLowerCase() === oldRel.toLowerCase()
+              ? newRel
+              : target.toLowerCase() === oldNoExt.toLowerCase()
+                ? newNoExt
+                : newBase;
+          return `${open}${replacement}${suffix}${close}`;
+        })
+        .replace(mdRe, (_m, open, lt = "", target: string, gt = "", close) => {
+          const replacement =
+            target.toLowerCase() === oldRel.toLowerCase() ? newRel : newNoExt;
+          return `${open}${lt}${replacement}${gt}${close}`;
+        });
+
+    let updatedCount = 0;
+    const mdFiles = entries.filter((e) => !e.isDir && /\.md$/i.test(e.relPath));
+    for (const file of mdFiles) {
+      try {
+        const openTab = tabs.find((t) => t.relPath === file.relPath);
+        const content = openTab ? openTab.content : await readVaultFile(vaultPath, file.relPath);
+        const next = replaceText(content);
+        if (next !== content) {
+          await writeVaultFile(vaultPath, file.relPath, next);
+          if (openTab) {
+            tabs = tabs.map((t) =>
+              t.relPath === file.relPath ? { ...t, content: next, savedContent: next, dirty: false } : t
+            );
+          }
+          index.setContent(file.relPath, next);
+          updatedCount += 1;
+        }
+      } catch {
+        // Ignore unreadable note during bulk link rewrite
+      }
+    }
+    return updatedCount;
+  }
+
+  async function handlePostRenameLinks(oldRel: string, newRel: string) {
+    if (!/\.md$/i.test(oldRel) || !/\.md$/i.test(newRel)) return;
+    const pref = settings.updateLinksOnRename ?? "ask";
+    if (pref === "never") return;
+    if (pref === "always") {
+      const count = await rewriteLinksAcrossVault(oldRel, newRel);
+      if (count > 0) statusMsg = `Updated links in ${count} note${count === 1 ? "" : "s"}`;
+      return;
+    }
+    renameLinksDontAsk = false;
+    renameLinksPrompt = { oldRel, newRel };
+    renameLinksOpen = true;
+  }
+
+  async function resolveRenameLinksPrompt(shouldUpdate: boolean) {
+    const prompt = renameLinksPrompt;
+    const dontAsk = renameLinksDontAsk;
+    renameLinksOpen = false;
+    renameLinksPrompt = null;
+    if (dontAsk) {
+      void handleUpdateSettings({
+        ...settings,
+        updateLinksOnRename: shouldUpdate ? "always" : "never",
+      });
+    }
+    if (shouldUpdate && prompt) {
+      const count = await rewriteLinksAcrossVault(prompt.oldRel, prompt.newRel);
+      if (count > 0) statusMsg = `Updated links in ${count} note${count === 1 ? "" : "s"}`;
+    }
   }
 
   function requestRenameFile(relPath: string) {
@@ -3552,9 +3737,11 @@
     const newRel = parts.join("/");
     if (newRel === oldRel) return;
     await renameVaultEntry(vaultPath, oldRel, newRel);
+    void emitPluginEvent("file:renamed", { vaultPath, oldRel, newRel });
     applyPathRemapping([{ oldRel, newRel }]);
     await refreshTree();
     statusMsg = `Renamed to ${newRel}`;
+    void handlePostRenameLinks(oldRel, newRel);
   }
 
   async function renameNoteTitle(oldRel: string, nextTitle: string) {
@@ -3573,6 +3760,7 @@
       applyPathRemapping([{ oldRel, newRel }]);
       await refreshTree();
       statusMsg = `Renamed to ${newRel}`;
+      void handlePostRenameLinks(oldRel, newRel);
     } catch (e) {
       statusMsg = `Rename failed: ${String(e)}`;
     }
@@ -5446,6 +5634,9 @@
           <PencilSimple size={15} />
           <span>Rename…</span>
         </MenuItem>
+        <MenuItem class="rn-ctx-item" onSelect={() => void openFileProperties(item)}>
+          <span>Properties</span>
+        </MenuItem>
         {#if canMoveRoot}
           <MenuItem class="rn-ctx-item" onSelect={() => moveSelectedEntries([item.relPath], "")}>
             <Folder size={15} />
@@ -5724,6 +5915,99 @@
         </Button>
       </div>
     </form>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={filePropsOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-command-dialog" data-rn-modal="file-properties" aria-label="File properties">
+    <div style="padding: 16px; display: flex; flex-direction: column; gap: 10px; max-width: 460px;">
+      <div style="font-size: 14px; font-weight: 600;">
+        {filePropsData ? filePropsData.name : "Properties"}
+      </div>
+      {#if filePropsLoading}
+        <div style="font-size: 12px; color: var(--rn-text-muted, var(--ui-muted-foreground));">Loading metadata…</div>
+      {:else if filePropsError}
+        <div style="font-size: 12px; color: var(--rn-red, #ef4444);">{filePropsError}</div>
+      {:else if filePropsData}
+        <div style="display: grid; grid-template-columns: 120px 1fr; gap: 6px 12px; font-size: 12px; word-break: break-all;">
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Type</span>
+          <span>{filePropsData.isDir ? "Folder" : "File"}</span>
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Path</span>
+          <code>{filePropsData.relPath}</code>
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Size</span>
+          <span>{formatBytes(filePropsData.sizeBytes)} ({filePropsData.sizeBytes.toLocaleString()} bytes)</span>
+          {#if filePropsData.childCount !== null}
+            <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Items</span>
+            <span>{filePropsData.childCount}</span>
+          {/if}
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Modified</span>
+          <span>{formatTimeMs(filePropsData.modifiedMs)}</span>
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Created</span>
+          <span>{formatTimeMs(filePropsData.createdMs)}</span>
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Read-only</span>
+          <span>{filePropsData.readonly ? "Yes" : "No"}</span>
+          <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Share ID</span>
+          <code>{filePropsData.shareId ?? "Local only"}</code>
+          {#if filePropsData.ownerNodeId}
+            <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Owner</span>
+            <code>{filePropsData.ownerNodeId}</code>
+          {/if}
+          {#if filePropsData.peerCount !== null}
+            <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Peers</span>
+            <span>{filePropsData.peerCount}</span>
+          {/if}
+          {#if filePropsData.lastSyncedHash}
+            <span style="color: var(--rn-text-muted, var(--ui-muted-foreground));">Sync hash</span>
+            <code>{filePropsData.lastSyncedHash.slice(0, 16)}…</code>
+          {/if}
+        </div>
+      {/if}
+      {#if filePropsSyncStatus}
+        <div style="font-size: 12px; color: var(--rn-text-muted, var(--ui-muted-foreground));">
+          {filePropsSyncStatus}
+        </div>
+      {/if}
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px;">
+        {#if filePropsData?.shareId}
+          <button
+            type="button"
+            class="rn-sel-btn"
+            disabled={filePropsSyncing}
+            onclick={() => void syncFileFromProperties()}
+          >
+            {filePropsSyncing ? "Syncing…" : "Sync now"}
+          </button>
+        {/if}
+        <button type="button" class="rn-sel-btn" onclick={() => (filePropsOpen = false)}>Close</button>
+      </div>
+    </div>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={renameLinksOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-command-dialog" data-rn-modal="rename-links" aria-label="Update links on rename">
+    <div style="padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+      <div style="font-size: 14px; font-weight: 600;">Update links to renamed note?</div>
+      <div style="font-size: 13px; color: var(--rn-text-muted, var(--ui-fg-muted));">
+        Rewrite wikilinks and markdown links pointing to
+        <code>{renameLinksPrompt?.oldRel}</code> to use
+        <code>{renameLinksPrompt?.newRel}</code>?
+      </div>
+      <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer;">
+        <input type="checkbox" bind:checked={renameLinksDontAsk} />
+        Don't ask again (saved in Settings → Files)
+      </label>
+      <div style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button type="button" class="rn-sel-btn" onclick={() => void resolveRenameLinksPrompt(false)}>
+          Skip
+        </button>
+        <button type="button" class="rn-sel-btn" onclick={() => void resolveRenameLinksPrompt(true)}>
+          Update links
+        </button>
+      </div>
+    </div>
   </DialogContent>
 </Dialog>
 

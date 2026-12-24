@@ -530,6 +530,7 @@ pub fn notify_local_rename(
                 is_dir,
                 sender_node_id: node.node_id_str.clone(),
                 created_at,
+                update_links: false,
             };
             pending_renames.push((share.clone(), op));
         }
