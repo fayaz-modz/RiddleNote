@@ -114,26 +114,78 @@ fn extract_tags_from_markdown(content: &str) -> Vec<(String, &'static str)> {
         }
     }
 
+    let mut in_html_raw: Option<&'static str> = None;
+
     for line in lines {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if in_html_raw.is_none() && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             in_fence = !in_fence;
             continue;
         }
         if in_fence {
             continue;
         }
-        let mut in_inline_code = false;
+        let mut inline_code_ticks: usize = 0;
+        let mut in_html_tag = false;
         let bytes = line.as_bytes();
+        let lower = line.to_ascii_lowercase();
+        let lower_bytes = lower.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
+            if let Some(close) = in_html_raw {
+                if lower_bytes[i..].starts_with(close.as_bytes()) {
+                    i += close.len();
+                    in_html_raw = None;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             if bytes[i] == b'`' {
-                in_inline_code = !in_inline_code;
+                let mut count = 0usize;
+                while i + count < bytes.len() && bytes[i + count] == b'`' {
+                    count += 1;
+                }
+                if inline_code_ticks == 0 {
+                    inline_code_ticks = count;
+                } else if count == inline_code_ticks {
+                    inline_code_ticks = 0;
+                }
+                i += count;
+                continue;
+            }
+            if inline_code_ticks > 0 {
                 i += 1;
                 continue;
             }
-            if !in_inline_code
-                && bytes[i] == b'#'
+            if lower_bytes[i..].starts_with(b"<!--") {
+                in_html_raw = Some("-->");
+                i += 4;
+                continue;
+            }
+            if lower_bytes[i..].starts_with(b"<script") {
+                in_html_raw = Some("</script>");
+                i += 7;
+                continue;
+            }
+            if lower_bytes[i..].starts_with(b"<style") {
+                in_html_raw = Some("</style>");
+                i += 6;
+                continue;
+            }
+            if bytes[i] == b'<' {
+                in_html_tag = true;
+                i += 1;
+                continue;
+            }
+            if in_html_tag {
+                if bytes[i] == b'>' {
+                    in_html_tag = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'#'
                 && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(')
             {
                 let start = i + 1;

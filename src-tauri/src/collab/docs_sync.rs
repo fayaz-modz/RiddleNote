@@ -483,6 +483,17 @@ impl CollabEngine {
         entry: &Entry,
         peer_ids: &[EndpointId],
     ) -> Result<Vec<u8>, String> {
+        self.read_entry_bytes_or_fetch_timeout(host, entry, peer_ids, 2500)
+            .await
+    }
+
+    pub(crate) async fn read_entry_bytes_or_fetch_timeout(
+        &self,
+        host: &dyn CollabHost,
+        entry: &Entry,
+        peer_ids: &[EndpointId],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
         let node = self.ensure_node_with_host(host).await?;
         let hash: BlobHash = entry.content_hash();
         if !node.blob_store.blobs().has(hash).await.unwrap_or(false) {
@@ -491,7 +502,7 @@ impl CollabEngine {
             }
             let dl = iroh_blobs::api::downloader::Downloader::new(&node.blob_store, &node.endpoint);
             match tokio::time::timeout(
-                Duration::from_millis(2500),
+                Duration::from_millis(timeout_ms),
                 dl.download(hash, peer_ids.to_vec()),
             )
             .await

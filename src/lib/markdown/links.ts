@@ -84,7 +84,11 @@ export function extractLinks(body: string): string[] {
 }
 
 export function extractTags(body: string): string[] {
-  const text = stripCode(body);
+  const text = stripCode(body)
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
   const tags = new Set<string>();
   for (const match of text.matchAll(/(?:^|[\s(])#([\w/-]*[A-Za-z][\w/-]*)/g)) {
     const normalized = normalizeTag(match[1]);

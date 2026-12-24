@@ -142,6 +142,58 @@ export const CORE_PLUGINS: PluginManifest[] = [
       }
     },
   },
+  {
+    id: "daily-notes",
+    name: "Daily notes",
+    version: "1.0.0",
+    author: "RiddleNote",
+    tier: "core",
+    description: "Daily notes with customizable date-based path syntax, templates, and a right-sidebar calendar.",
+    defaultEnabled: true,
+    hasSettings: true,
+    activatesOn: ["command:open-today", "view:calendar", "settings"],
+    commands: [
+      {
+        id: "open-today",
+        label: "Daily notes: Open today's daily note",
+      },
+    ],
+    views: [
+      {
+        id: "calendar",
+        title: "Calendar",
+        placement: "right-sidebar",
+        singleton: true,
+      },
+    ],
+    load: async () => {
+      const bust = import.meta.env.DEV ? `?t=${Date.now()}` : "";
+      await ensureStaticPluginStyle("daily-notes", `/plugins/daily-notes/styles.css${bust}`);
+      const res = await fetch(`/plugins/daily-notes/main.js${bust}`, {
+        cache: import.meta.env.DEV ? "no-store" : "default",
+      });
+      if (!res.ok) throw new Error(`Failed to fetch Daily notes bundle (${res.status})`);
+      const code = await res.text();
+      const blob = new Blob([code], { type: "application/javascript" });
+      const blobUrl = URL.createObjectURL(blob);
+      try {
+        const mod = (await import(/* @vite-ignore */ blobUrl)) as {
+          default?: PluginModule;
+        } & PluginModule;
+        const resolved = mod.default ?? mod;
+        const origDeactivate = resolved.deactivate;
+        return {
+          ...resolved,
+          deactivate: async () => {
+            removeStaticPluginStyle("daily-notes");
+            await origDeactivate?.();
+          },
+        };
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    },
+  },
 ];
 
 export function registerCorePlugins(): void {

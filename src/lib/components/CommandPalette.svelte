@@ -32,6 +32,7 @@
     open?: boolean;
     notes?: string[];
     presets?: { name: string }[];
+    showDevTools?: boolean;
     onAction: (value: string) => void;
   }
 
@@ -39,6 +40,7 @@
     open = $bindable(false),
     notes = [],
     presets = [],
+    showDevTools = false,
     onAction,
   }: Props = $props();
 
@@ -52,6 +54,7 @@
     { value: "action:hotkeys", label: "Open hotkey settings", hotkeyId: "app:open-hotkeys" },
     { value: "action:toggle-theme", label: "Toggle light / dark theme", hotkeyId: "app:toggle-theme" },
     { value: "action:toggle-fullscreen", label: "Toggle fullscreen mode", hotkeyId: "app:toggle-fullscreen" },
+    { value: "action:toggle-devtools", label: "Toggle developer tools", hotkeyId: "", devOnly: true },
     { value: "action:graph", label: "Open local graph", hotkeyId: "app:open-graph" },
     { value: "action:global-graph", label: "Open global graph", hotkeyId: "app:open-global-graph" },
     { value: "action:links", label: "Open links panel", hotkeyId: "app:open-links" },
@@ -62,7 +65,7 @@
   ];
   const actions = $derived(
     baseActions
-      .filter((a) => !a.plugin || pluginManager.isEnabled(a.plugin))
+      .filter((a) => (!a.plugin || pluginManager.isEnabled(a.plugin)) && (!a.devOnly || showDevTools))
       .map((a) => ({
         ...a,
         shortcut: a.hotkeyId ? hotkeyRegistry.getHotkey(a.hotkeyId) : "",

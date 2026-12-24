@@ -140,6 +140,7 @@
     | "files"
     | "layout"
     | "security"
+    | "developer"
     | "sync"
     | "core-plugins"
     | "community-plugins";
@@ -306,6 +307,11 @@
       id: "security",
       label: "Security",
       keywords: "javascript js html script iframe sandbox security inline",
+    },
+    {
+      id: "developer",
+      label: "Developer options",
+      keywords: "developer devtools console inspect debug quick menu",
     },
     {
       id: "sync",
@@ -1873,6 +1879,26 @@
                   checked={settings.allowInlineJs}
                   onCheckedChange={(checked) =>
                     patchSettings({ allowInlineJs: checked })
+                  }
+                >
+                  <SwitchThumb />
+                </Switch>
+              </div>
+            </div>
+          {:else if displaySection === "developer"}
+            <div class="rn-settings-group">
+              <div data-setting-id="devtools-quick-menu" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Dev tools in quick menu</div>
+                  <div class="rn-setting-desc">
+                    Show "Toggle developer tools" in the command palette (Ctrl/Cmd+P) on desktop.
+                  </div>
+                </div>
+                <Switch
+                  aria-label="Dev tools in quick menu"
+                  checked={Boolean(settings.showDevToolsInQuickMenu)}
+                  onCheckedChange={(checked) =>
+                    patchSettings({ showDevToolsInQuickMenu: checked })
                   }
                 >
                   <SwitchThumb />

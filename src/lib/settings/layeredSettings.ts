@@ -38,6 +38,7 @@ export const DEVICE_SETTINGS_KEYS = [
   "tabSize",
   "vimMode",
   "showProperties",
+  "showDevToolsInQuickMenu",
 ] as const satisfies readonly (keyof VaultSettings)[];
 
 export const ALL_SETTINGS_KEYS = [
@@ -62,6 +63,7 @@ export const ALL_SETTINGS_KEYS = [
   "customCss",
   "layoutPresets",
   "allowInlineJs",
+  "showDevToolsInQuickMenu",
 ] as const satisfies readonly (keyof VaultSettings)[];
 
 export const DEVICE_SETTINGS_FILES: Record<SettingsDeviceOverride, string> = {

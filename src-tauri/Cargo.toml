@@ -20,7 +20,7 @@ brotli = "9"
 typst-assets = { version = "0.15.1", features = ["fonts"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"

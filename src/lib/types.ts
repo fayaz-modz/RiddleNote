@@ -95,6 +95,7 @@ export interface VaultSettings {
   customCss: string;
   layoutPresets: LayoutPreset[];
   allowInlineJs: boolean;
+  showDevToolsInQuickMenu?: boolean;
 }
 
 export type ShareScope = "vault" | "folder" | "file";

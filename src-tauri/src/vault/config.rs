@@ -315,6 +315,8 @@ pub struct VaultSettings {
     pub custom_css: String,
     pub layout_presets: Vec<LayoutPreset>,
     pub allow_inline_js: bool,
+    #[serde(default)]
+    pub show_dev_tools_in_quick_menu: bool,
 }
 
 impl Default for VaultSettings {
@@ -341,6 +343,7 @@ impl Default for VaultSettings {
             custom_css: String::new(),
             layout_presets: Vec::new(),
             allow_inline_js: false,
+            show_dev_tools_in_quick_menu: false,
         }
     }
 }

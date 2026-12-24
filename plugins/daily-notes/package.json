@@ -1,0 +1,11 @@
+{
+  "name": "riddlenote-daily-notes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build && mkdir -p ../../static/plugins/daily-notes && cp dist/manifest.json dist/main.js dist/styles.css ../../static/plugins/daily-notes/",
+    "dev": "vite build --watch",
+    "check": "tsc --noEmit"
+  }
+}

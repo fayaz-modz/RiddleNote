@@ -3,6 +3,7 @@
   import { pushState } from "$app/navigation";
   import { MediaQuery } from "svelte/reactivity";
   import { exit, onBackButtonPress } from "@tauri-apps/api/app";
+  import { invoke } from "@tauri-apps/api/core";
   import {
     vaultIndexRebuild,
     vaultIndexUpdateFile,
@@ -389,6 +390,11 @@
   let selectedPaths = $state<string[]>([]);
   let leftExplorerMode = $state<"files" | "collab" | "tags">("files");
   let multiSelectMode = $state(false);
+  $effect(() => {
+    if (multiSelectMode && selectedPaths.length === 0) {
+      multiSelectMode = false;
+    }
+  });
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
   let importFileInput = $state<HTMLInputElement | null>(null);
   let importDestDir = $state("");
@@ -1444,6 +1450,8 @@
           leftDrawerOpen = false;
           rightDrawerOpen = false;
           vaultMenuOpen = false;
+          multiSelectMode = false;
+          selectedPaths = [];
           return;
         }
         if (navIndex > 0) {
@@ -2175,7 +2183,22 @@
     if (existing) {
       layout.setActive(pane.id, existing.id);
     } else {
-      layout.addTab(pane.id, makeNoteTab(relPath));
+      const activeIdx = pane.activeTabId
+        ? pane.tabs.findIndex((t) => t.id === pane.activeTabId)
+        : -1;
+      const activeTab = activeIdx >= 0 ? pane.tabs[activeIdx] : null;
+      const activeNote =
+        activeTab && activeTab.kind === "note"
+          ? tabs.find((t) => t.relPath === activeTab.relPath)
+          : null;
+      if (activeTab && activeTab.kind === "note" && activeNote && !activeNote.dirty) {
+        const nextTab = makeNoteTab(relPath);
+        layout.addTab(pane.id, nextTab, activeIdx);
+        layout.removeTab(activeTab.id, true);
+        layout.setActive(pane.id, nextTab.id);
+      } else {
+        layout.addTab(pane.id, makeNoteTab(relPath));
+      }
     }
     activeNotePath = relPath;
     if (ext !== "md" && ext !== "typ") {
@@ -2503,6 +2526,11 @@
       case "action:toggle-fullscreen":
         void toggleFullscreen();
         break;
+      case "action:toggle-devtools":
+        void invoke("toggle_devtools").catch((err) => {
+          statusMsg = `Failed to toggle developer tools: ${String(err)}`;
+        });
+        break;
       case "action:graph":
         openView("graph");
         break;
@@ -2528,28 +2556,19 @@
     }
   }
 
-  function dailyNotePath(date = new Date()): string {
-    const stamp = [
-      date.getFullYear(),
-      String(date.getMonth() + 1).padStart(2, "0"),
-      String(date.getDate()).padStart(2, "0"),
-    ].join("-");
-    return `Daily/${stamp}.md`;
-  }
-
   async function openDailyNote() {
     if (!vaultPath) return;
-    const rel = dailyNotePath();
-    if (!entries.some((entry) => !entry.isDir && entry.relPath === rel)) {
-      try {
-        await createVaultEntry(vaultPath, rel, false);
-      } catch (error) {
-        statusMsg = String(error);
-        return;
-      }
-      await refreshTree();
+    const lease = await pluginManager.acquire("daily-notes");
+    if (!lease) {
+      statusMsg = "Daily notes plugin is disabled.";
+      return;
     }
-    await openFile(rel, layout.focusedPaneId);
+    try {
+      await lease.module.onCommand?.("open-today", lease.ctx);
+      await refreshTree();
+    } finally {
+      lease.release();
+    }
   }
 
   function nextAvailableNotebookPath(): string {
@@ -3167,6 +3186,9 @@
     if (e.ctrlKey || e.metaKey || multiSelectMode) {
       if (selectedPaths.includes(entry.relPath)) {
         selectedPaths = selectedPaths.filter((p) => p !== entry.relPath);
+        if (selectedPaths.length === 0) {
+          multiSelectMode = false;
+        }
       } else {
         selectedPaths = [...selectedPaths, entry.relPath];
       }
@@ -3468,6 +3490,9 @@
       }
       syncActiveNote();
       selectedPaths = selectedPaths.filter((p) => !isDeleted(p));
+      if (selectedPaths.length === 0) {
+        multiSelectMode = false;
+      }
       await refreshTree();
       statusMsg =
         targets.length === 1
@@ -3853,14 +3878,32 @@
         </MenuTrigger>
         <MenuContent class="rn-vault-menu">
           {#each config.recentVaults as vault (vault.path)}
-            <MenuItem
-              class="rn-vault-menu-item"
-              data-rn-active={vault.path === vaultPath}
-              onSelect={() => void switchVault(vault.path)}
-            >
-              <span class="rn-vault-menu-name">{vault.name}</span>
-              <span class="rn-vault-menu-path">{vault.path}</span>
-            </MenuItem>
+            <div class="rn-row" style="align-items: center; gap: 0.15rem;">
+              <MenuItem
+                class="rn-vault-menu-item"
+                style="flex: 1; min-width: 0;"
+                data-rn-active={vault.path === vaultPath}
+                onSelect={() => void switchVault(vault.path)}
+              >
+                <span class="rn-vault-menu-name">{vault.name}</span>
+                <span class="rn-vault-menu-path">{vault.path}</span>
+              </MenuItem>
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="Open folder in file manager"
+                aria-label={`Open ${vault.name} folder`}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  vaultMenuOpen = false;
+                  void invoke("open_folder", { path: vault.path }).catch((err) => {
+                    statusMsg = `Failed to open folder: ${String(err)}`;
+                  });
+                }}
+              >
+                <FolderOpen size={14} />
+              </button>
+            </div>
           {/each}
           <MenuSeparator class="rn-ctx-sep" />
           <MenuItem class="rn-ctx-item" onSelect={() => void openVaultManager()}>
@@ -4044,11 +4087,22 @@
               </button>
             {:else if leftExplorerMode === "tags"}
               <span class="rn-sidebar-title">Tags</span>
+              <button
+                type="button"
+                class="rn-icon-btn"
+                title="Reindex tags"
+                aria-label="Reindex tags"
+                onclick={() => {
+                  if (vaultPath) void vaultIndexRebuild(vaultPath).catch(() => {});
+                }}
+              >
+                <ArrowsClockwise size="1em" />
+              </button>
             {/if}
           </div>
         </div>
 
-        {#if selectedPaths.length > 1}
+        {#if selectedPaths.length > 1 || multiSelectMode}
           {@const selectedTop = topLevelPaths(selectedPaths)}
           {@const canMoveToRoot = selectedTop.some((p) => p.includes("/"))}
           <div class="rn-selection-bar" data-rn-selection-count={selectedPaths.length}>
@@ -4099,9 +4153,15 @@
           aria-multiselectable="true"
           data-rn-drop-root={dropTarget === "" ? "true" : "false"}
           data-rn-drop-dir=""
-          onclick={() => (selectedPaths = [])}
+          onclick={() => {
+            multiSelectMode = false;
+            selectedPaths = [];
+          }}
           onkeydown={(e) => {
-            if (e.key === "Escape") selectedPaths = [];
+            if (e.key === "Escape") {
+              multiSelectMode = false;
+              selectedPaths = [];
+            }
           }}
           ondragover={(e) => handleTreeDragOver(e, "")}
           ondragleave={(e) => {
@@ -4411,6 +4471,17 @@
           </button>
         {:else if leftExplorerMode === "tags"}
           <span class="rn-sidebar-title">Tags</span>
+          <button
+            type="button"
+            class="rn-icon-btn"
+            title="Reindex tags"
+            aria-label="Reindex tags"
+            onclick={() => {
+              if (vaultPath) void vaultIndexRebuild(vaultPath).catch(() => {});
+            }}
+          >
+            <ArrowsClockwise size={15} />
+          </button>
         {/if}
       </div>
       <button
@@ -4418,7 +4489,11 @@
         class="rn-icon-btn"
         title="Collapse drawer"
         aria-label="Collapse drawer"
-        onclick={() => (leftDrawerOpen = false)}
+        onclick={() => {
+          leftDrawerOpen = false;
+          multiSelectMode = false;
+          selectedPaths = [];
+        }}
       >
         <SidebarSimple size={15} />
       </button>
@@ -4706,6 +4781,7 @@
   bind:open={paletteOpen}
   notes={paletteNotes}
   presets={layoutPresets}
+  showDevTools={Boolean(settings.showDevToolsInQuickMenu)}
   onAction={runPaletteAction}
 />
 
@@ -5733,6 +5809,19 @@
             >
               <span class="rn-setting-title">{vault.name}</span>
               <span class="rn-note-path">{vault.path}</span>
+            </button>
+            <button
+              type="button"
+              class="rn-icon-btn"
+              title="Open folder in file manager"
+              aria-label={`Open ${vault.name} folder`}
+              onclick={() => {
+                void invoke("open_folder", { path: vault.path }).catch((err) => {
+                  statusMsg = `Failed to open folder: ${String(err)}`;
+                });
+              }}
+            >
+              <FolderOpen size={14} />
             </button>
             {#if vault.path === vaultPath}
               <span class="rn-vault-current">Current</span>

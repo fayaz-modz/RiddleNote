@@ -873,9 +873,20 @@ impl CollabEngine {
                     if !already_applied {
                         has_new_remote_entry = true;
                     }
-                    if let Some(bytes) = self.read_entry_bytes_with_host(host, entry).await {
-                        updates_to_apply.push(bytes);
-                        newly_applied_keys.push((cache_key, hash_hex));
+                    match self
+                        .read_entry_bytes_or_fetch_timeout(host, entry, &member_peer_ids, 5_000)
+                        .await
+                    {
+                        Ok(bytes) => {
+                            updates_to_apply.push(bytes);
+                            newly_applied_keys.push((cache_key, hash_hex));
+                        }
+                        Err(reason) => {
+                            crate::collab::store::append_sync_log(
+                                vault_path,
+                                &format!("reconcile: skip crdt/{rel} ({reason})"),
+                            );
+                        }
                     }
                 }
             }
@@ -1005,11 +1016,13 @@ impl CollabEngine {
                 Some(doc_text(&ydoc))
             };
             let should_write_disk = !is_open_locally
-                && !doc_is_empty_sv(&ydoc)
                 && match (&merged_text_opt, &disk_str_opt) {
                     (None, _) => false,
-                    (Some(_), None) => remote_entries_count > 0,
-                    (Some(m), Some(d)) => d != m && (remote_changed || !local_disk_changed_crdt),
+                    // Allow creating brand-new remote empty text files (e.g. newly created .typ/.md).
+                    (Some(_), None) => remote_entries_count > 0 && (!doc_is_empty_sv(&ydoc) || !is_json_rel_path(&rel)),
+                    (Some(m), Some(d)) => {
+                        !doc_is_empty_sv(&ydoc) && d != m && (remote_changed || !local_disk_changed_crdt)
+                    }
                 };
 
             if should_write_disk
@@ -1071,7 +1084,12 @@ impl CollabEngine {
             // Publish our updated Yrs state snapshot into iroh-docs only when this
             // device actually authored a local change (or no remote entry exists yet).
             // Never re-publish a peer's incoming update back as "1 up".
-            if !doc_is_empty_sv(&ydoc) && is_authorized_for_path(&share, &local_id, &rel, true) {
+            let is_new_empty_local = disk_str_opt.as_deref() == Some("")
+                && remote_entries_count == 0
+                && !is_json_rel_path(&rel);
+            if (!doc_is_empty_sv(&ydoc) || is_new_empty_local)
+                && is_authorized_for_path(&share, &local_id, &rel, true)
+            {
                 let state_bytes = doc_full_state(&ydoc);
                 let state_hash = blake3::hash(&state_bytes).to_hex().to_string();
                 let pub_key = format!("{}|{}", share.id, rel);
@@ -1123,17 +1141,24 @@ impl CollabEngine {
                 if !is_authorized_for_path(&share, &local_id, rel, true) {
                     continue;
                 }
+                let pub_key = format!("{}|{}", share.id, rel);
+                // `.rdb` databases sync mutations via `dbops:`; only upload the initial
+                // snapshot blob once so SQLite checkpoint/open header churn doesn't re-upload it.
+                if rel.to_lowercase().ends_with(".rdb")
+                    && local_sync_state.published_blob_hashes.contains_key(&pub_key)
+                {
+                    continue;
+                }
                 let abs = base.join(rel);
                 let Ok(bytes) = fs::read(&abs) else {
                     continue;
                 };
                 let blake = blake3::hash(&bytes).to_hex().to_string();
-                let pub_key = format!("{}|{}", share.id, rel);
                 if local_sync_state.published_blob_hashes.get(&pub_key) == Some(&blake) {
                     continue;
                 }
                 let doc_key = format!("{PREFIX_BLOB}{rel}");
-                if let Ok(progress) = doc
+                match doc
                     .import_file(
                         &node.blob_store,
                         my_author,
@@ -1143,12 +1168,26 @@ impl CollabEngine {
                     )
                     .await
                 {
-                    if progress.await.is_ok() {
-                        local_sync_state
-                            .published_blob_hashes
-                            .insert(pub_key.clone(), blake.clone());
-                        local_sync_state.applied_blob_hashes.insert(pub_key, blake);
-                        pushed_files.push(rel.clone());
+                    Ok(progress) => match progress.await {
+                        Ok(_) => {
+                            local_sync_state
+                                .published_blob_hashes
+                                .insert(pub_key.clone(), blake.clone());
+                            local_sync_state.applied_blob_hashes.insert(pub_key, blake);
+                            pushed_files.push(rel.clone());
+                        }
+                        Err(e) => {
+                            crate::collab::store::append_sync_log(
+                                vault_path,
+                                &format!("reconcile: blob import failed for {rel}: {e}"),
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        crate::collab::store::append_sync_log(
+                            vault_path,
+                            &format!("reconcile: blob import_file error for {rel}: {e}"),
+                        );
                     }
                 }
             }
@@ -1198,8 +1237,18 @@ impl CollabEngine {
                 if local_sync_state.applied_blob_hashes.get(&app_key) == Some(&remote_hash) {
                     continue;
                 }
-                let Some(bytes) = self.read_entry_bytes_with_host(host, &entry).await else {
-                    continue;
+                let bytes = match self
+                    .read_entry_bytes_or_fetch_timeout(host, &entry, &member_peer_ids, 15_000)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        crate::collab::store::append_sync_log(
+                            vault_path,
+                            &format!("reconcile: skip blob/{rel} ({reason})"),
+                        );
+                        continue;
+                    }
                 };
                 let abs = base.join(&rel);
                 if !abs.exists()

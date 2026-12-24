@@ -1,0 +1,29 @@
+{
+  "id": "daily-notes",
+  "name": "Daily notes",
+  "version": "1.0.0",
+  "author": "RiddleNote",
+  "description": "Daily notes with customizable date-based path syntax, templates, and a right-sidebar calendar.",
+  "main": "main.js",
+  "styles": "styles.css",
+  "hasSettings": true,
+  "activatesOn": [
+    "command:open-today",
+    "view:calendar",
+    "settings"
+  ],
+  "commands": [
+    {
+      "id": "open-today",
+      "label": "Daily notes: Open today's daily note"
+    }
+  ],
+  "views": [
+    {
+      "id": "calendar",
+      "title": "Calendar",
+      "placement": "right-sidebar",
+      "singleton": true
+    }
+  ]
+}

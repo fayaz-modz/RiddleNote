@@ -578,7 +578,7 @@
     } catch (e) {
       const msg = String(e);
       error = msg;
-      needsInit = /does not exist|not a database|no such|invalid/i.test(msg);
+      needsInit = /does not exist|not a database|no such table: _rn_meta/i.test(msg);
     } finally {
       loading = false;
       onLayout?.();
@@ -755,6 +755,7 @@
 
   async function initDatabase() {
     loading = true;
+    error = "";
     try {
       await dbCreate(dbPath);
       await loadSchema(true);
@@ -2458,6 +2459,9 @@
   {:else if needsInit}
     <div class="rn-db-empty">
       <p>This file is not an initialized RiddleNote database.</p>
+      {#if error}
+        <p class="rn-db-error">{error}</p>
+      {/if}
       <Button onclick={() => void initDatabase()}>Initialize database</Button>
     </div>
   {:else if error && !schema}
