@@ -502,6 +502,9 @@ fn resolve_vault_rel_target(vault_path: &str, rel_path: &str) -> Option<PathBuf>
 
 
 #[cfg(test)]
+mod tests_integration;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

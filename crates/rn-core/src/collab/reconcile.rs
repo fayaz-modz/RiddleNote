@@ -991,6 +991,31 @@ impl CollabEngine {
                             if disk_edited_locally {
                                 local_disk_changed_crdt |= if is_json_rel_path(&rel) {
                                     apply_json_diff(&ydoc, disk_str)
+                                } else if remote_changed {
+                                    // Both sides changed since the last synced
+                                    // snapshot: three-way merge instead of
+                                    // diffing the CRDT state straight to disk
+                                    // text (which would erase the remote edit
+                                    // and break convergence).
+                                    let base_text = self
+                                        .inner
+                                        .doc_registry
+                                        .lock()
+                                        .await
+                                        .last_disk_text(&doc_key);
+                                    match base_text {
+                                        Some(base) => {
+                                            let remote_text = doc_text(&ydoc);
+                                            let merged =
+                                                crate::collab::crdt::merge_text_three_way(
+                                                    &base,
+                                                    disk_str,
+                                                    &remote_text,
+                                                );
+                                            apply_text_diff(&ydoc, &merged)
+                                        }
+                                        None => apply_text_diff(&ydoc, disk_str),
+                                    }
                                 } else {
                                     apply_text_diff(&ydoc, disk_str)
                                 };
@@ -1045,12 +1070,11 @@ impl CollabEngine {
                     );
                     emitted_busy = true;
                     host.mark_recent_local_write(&abs);
-                    let disk_hash = blake3::hash(merged_text.as_bytes()).to_hex().to_string();
                     self.inner
                         .doc_registry
                         .lock()
                         .await
-                        .ack_disk_hash(&doc_key, &local_id, disk_hash);
+                        .ack_disk_snapshot(&doc_key, &local_id, merged_text);
                     disk_changed = true;
                     if remote_changed && local_disk_changed_crdt {
                         merged_files.push(rel.clone());
@@ -1062,12 +1086,11 @@ impl CollabEngine {
                 (&merged_text_opt, &disk_str_opt)
             {
                 if disk_str == merged_text {
-                    let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();
                     self.inner
                         .doc_registry
                         .lock()
                         .await
-                        .ack_disk_hash(&doc_key, &local_id, disk_hash);
+                        .ack_disk_snapshot(&doc_key, &local_id, disk_str);
                 }
             }
 

@@ -6,3 +6,17 @@ members = [
     "crates/rn-daemon",
     "crates/rn-mcp",
 ]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 1
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -91,7 +91,7 @@ pub struct MemoryCollabHost {
     pub device_name: String,
     pub avatar_id: String,
     pub events: Mutex<Vec<(String, Value)>>,
-    pub recent_writes: Mutex<HashSet<PathBuf>>,
+    pub recent_writes: Mutex<HashMap<PathBuf, std::time::Instant>>,
     db_pool: Option<DatabasePool>,
 }
 
@@ -102,7 +102,7 @@ impl MemoryCollabHost {
             device_name: "Test Device".to_string(),
             avatar_id: "orbit-01".to_string(),
             events: Mutex::new(Vec::new()),
-            recent_writes: Mutex::new(HashSet::new()),
+            recent_writes: Mutex::new(HashMap::new()),
             db_pool: None,
         }
     }
@@ -129,13 +129,17 @@ impl CollabHost for MemoryCollabHost {
         }
     }
 
-    fn is_recently_written_locally(&self, path: &Path, _within: Duration) -> bool {
-        self.recent_writes.lock().map(|g| g.contains(path)).unwrap_or(false)
+    fn is_recently_written_locally(&self, path: &Path, within: Duration) -> bool {
+        // Mirror LocalCollabHost/vault semantics: entries expire after `within`.
+        self.recent_writes
+            .lock()
+            .map(|g| g.get(path).map(|t| t.elapsed() <= within).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     fn mark_recent_local_write(&self, path: &Path) {
         if let Ok(mut g) = self.recent_writes.lock() {
-            g.insert(path.to_path_buf());
+            g.insert(path.to_path_buf(), std::time::Instant::now());
         }
     }
 

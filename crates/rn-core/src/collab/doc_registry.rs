@@ -10,6 +10,7 @@ struct DocEntry {
     dirty: bool,
     remote_only: bool,
     last_disk_hash: Option<String>,
+    last_disk_text: Option<String>,
     last_flush_at: u64,
 }
 
@@ -25,6 +26,7 @@ impl CrdtDocRegistry {
             dirty: false,
             remote_only: false,
             last_disk_hash: None,
+            last_disk_text: None,
             last_flush_at: 0,
         })
     }
@@ -97,10 +99,23 @@ impl CrdtDocRegistry {
         self.entry_mut(key, local_node_id).last_disk_hash = Some(hash);
     }
 
+    /// Last synced disk text snapshot (three-way merge base). Kept in sync
+    /// with `last_disk_hash` by `ack_disk_snapshot`.
+    pub fn last_disk_text(&self, key: &DocKey) -> Option<String> {
+        self.entries.get(key).and_then(|e| e.last_disk_text.clone())
+    }
+
+    pub fn ack_disk_snapshot(&mut self, key: &DocKey, local_node_id: &str, text: &str) {
+        let entry = self.entry_mut(key, local_node_id);
+        entry.last_disk_hash = Some(blake3::hash(text.as_bytes()).to_hex().to_string());
+        entry.last_disk_text = Some(text.to_string());
+    }
+
     pub fn clear_share_hashes(&mut self, vault_path: &str, share_id: &str) {
         for (k, entry) in self.entries.iter_mut() {
             if k.0 == vault_path && k.1 == share_id {
                 entry.last_disk_hash = None;
+                entry.last_disk_text = None;
             }
         }
     }

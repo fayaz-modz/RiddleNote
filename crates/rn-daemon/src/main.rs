@@ -1,5 +1,7 @@
 mod auth;
+mod dashboard;
 mod http;
+mod logstore;
 mod mcp;
 mod state;
 
@@ -23,7 +25,8 @@ use rn_core::vault::{VaultEventSink, VaultWatcher};
 use rn_core::SyncHooks;
 
 use auth::AuthStore;
-use state::{DaemonState, RateLimiter};
+use logstore::{record_event, LogStore, DEFAULT_CAPACITY};
+use state::{DaemonState, Metrics, RateLimiter};
 
 const HELP: &str = r#"riddlenote-daemon — headless RiddleNote sync engine + API + MCP
 
@@ -83,10 +86,12 @@ fn flag_present(args: &[String], name: &str) -> bool {
 struct DaemonVaultSink {
     events: broadcast::Sender<(String, JsonValue)>,
     hooks: SyncHooks,
+    logs: Arc<LogStore>,
 }
 
 impl VaultEventSink for DaemonVaultSink {
     fn emit(&self, event: &str, payload: JsonValue) {
+        record_event(&self.logs, event, &payload);
         let _ = self.events.send((event.to_string(), payload));
     }
 
@@ -147,6 +152,11 @@ async fn serve(args: &[String]) -> Result<(), String> {
 
     let _lock = InstanceLock::acquire(&data_dir)?;
     let paths = AppPaths::new(data_dir.clone());
+    let log_capacity: usize = std::env::var("RN_DAEMON_LOG_CAPACITY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_CAPACITY);
+    let logs = Arc::new(LogStore::new(log_capacity));
 
     let (events_tx, _) = broadcast::channel::<(String, JsonValue)>(1024);
     let db_pool = DatabasePool::default();
@@ -154,7 +164,9 @@ async fn serve(args: &[String]) -> Result<(), String> {
         data_dir.clone(),
         Arc::new({
             let tx = events_tx.clone();
+            let logs_c = logs.clone();
             move |event: &str, payload: JsonValue| {
+                record_event(&logs_c, event, &payload);
                 let _ = tx.send((event.to_string(), payload));
             }
         }),
@@ -165,15 +177,16 @@ async fn serve(args: &[String]) -> Result<(), String> {
     let sink: Arc<dyn VaultEventSink> = Arc::new(DaemonVaultSink {
         events: events_tx.clone(),
         hooks: hooks.clone(),
+        logs: logs.clone(),
     });
     let watcher = Arc::new(VaultWatcher::default());
     let index_sink: Option<IndexEventSink> = {
         let tx = events_tx.clone();
+        let logs_c = logs.clone();
         Some(Arc::new(move |event: &str, status| {
-            let _ = tx.send((
-                event.to_string(),
-                serde_json::to_value(status).unwrap_or(JsonValue::Null),
-            ));
+            let payload = serde_json::to_value(&status).unwrap_or(JsonValue::Null);
+            record_event(&logs_c, event, &payload);
+            let _ = tx.send((event.to_string(), payload));
         }))
     };
     let auth = Arc::new(AuthStore::load(&data_dir)?);
@@ -209,7 +222,10 @@ async fn serve(args: &[String]) -> Result<(), String> {
                     let _ = rn_core::tag_index::vault_index_rebuild(sink2, vp2).await;
                 });
             }
-            Err(e) => eprintln!("riddlenote-daemon: collab startup failed (continuing headless): {e}"),
+            Err(e) => {
+                eprintln!("riddlenote-daemon: collab startup failed (continuing headless): {e}");
+                logs.error("collab", format!("collab startup failed: {e}"));
+            }
         }
     }
 
@@ -225,6 +241,10 @@ async fn serve(args: &[String]) -> Result<(), String> {
         auth,
         events: events_tx,
         limiter: Arc::new(RateLimiter::default()),
+        logs: logs.clone(),
+        metrics: Arc::new(Metrics::default()),
+        started_at_ms: state::now_ms(),
+        bind: bind.to_string(),
     };
 
     let app = Router::new()
@@ -240,9 +260,17 @@ async fn serve(args: &[String]) -> Result<(), String> {
             app_state.clone(),
             http::rate_limit_middleware,
         ))
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            http::log_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(app_state);
 
+    logs.info("daemon", format!("riddlenote-daemon {} listening on {bind} (data-dir {})", http::VERSION, data_dir.display()));
+    if let Some(vp) = &active_vault {
+        logs.info("vault", format!("active vault: {vp}"));
+    }
     eprintln!("riddlenote-daemon listening on {bind} (data-dir {})", data_dir.display());
 
     let shutdown = async {

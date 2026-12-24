@@ -93,7 +93,36 @@ fn need(user: &AuthUser, scope: &str) -> ApiResult<()> {
 // ---- middleware ----
 
 fn is_public(path: &str) -> bool {
-    matches!(path, "/health" | "/v1/health" | "/v1/auth/login")
+    // /dashboard is a public shell page; its data APIs require auth.
+    matches!(path, "/health" | "/v1/health" | "/v1/auth/login" | "/dashboard")
+}
+
+/// Records request metrics and logs failures (4xx/5xx). Login attempts
+/// are logged explicitly by the login handler (source=auth), so this
+/// middleware skips that path to avoid duplicates. Successful requests
+/// are counted but not logged (the ring buffer is for issues, not noise).
+pub async fn log_middleware(
+    State(state): State<DaemonState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let ip = client_ip_of(&req);
+    let is_login = path == "/v1/auth/login";
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    state.metrics.record_status(status);
+    if !is_login && status >= 400 {
+        let source = if status == 401 || path.starts_with("/v1/auth") { "auth" } else { "http" };
+        let message = format!("{method} {path} -> {status} from {ip}");
+        if status >= 500 {
+            state.logs.error(source, message);
+        } else {
+            state.logs.warn(source, message);
+        }
+    }
+    resp
 }
 
 pub async fn rate_limit_middleware(
@@ -169,6 +198,7 @@ async fn login(
 ) -> ApiResult<Json<JsonValue>> {
     let ip = client_ip(&connect);
     if state.limiter.login_locked(ip) {
+        state.logs.error("auth", format!("login attempt from {ip} while locked out"));
         return Err(ApiError::too_many("too many failed attempts; login locked for 15 minutes"));
     }
     // 5 attempts per minute per IP.
@@ -182,9 +212,11 @@ async fn login(
         .unwrap_or(false);
     if !ok {
         state.limiter.login_failed(ip);
+        state.logs.warn("auth", format!("failed login from {ip}"));
         return Err(ApiError::unauthorized("invalid password"));
     }
     state.limiter.login_succeeded(ip);
+    state.logs.info("auth", format!("successful login from {ip}"));
     let (record, token) = state
         .auth
         .create_token(&format!("login-{ip}"), vec!["admin".to_string()], None)
@@ -1221,6 +1253,98 @@ async fn sync_restore_rejected_delete(
     Ok(Json(serde_json::to_value(r).unwrap_or(JsonValue::Null)))
 }
 
+// ---- dashboard / admin handlers ----
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsQuery {
+    level: Option<String>,
+    source: Option<String>,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+}
+
+fn valid_level(l: &str) -> bool {
+    matches!(l, "info" | "warn" | "error")
+}
+
+async fn admin_status(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "admin")?;
+    let cfg = rn_core::vault::load_config(&state.paths).unwrap_or_default();
+    let active_vault = cfg.active_vault_path.clone();
+    let (shares, peers) = match &active_vault {
+        Some(vp) => {
+            let file = rn_core::collab::store::load_collab_file(vp).unwrap_or_default();
+            let peers: usize = file.shares.iter().map(|s| s.peers.len()).sum();
+            (file.shares.len(), peers)
+        }
+        None => (0, 0),
+    };
+    let uptime_secs = (now_secs()).saturating_sub(state.started_at_ms / 1000);
+    Ok(Json(json!({
+        "version": VERSION,
+        "bind": state.bind,
+        "startedAt": state.started_at_ms,
+        "uptimeSecs": uptime_secs,
+        "activeVault": active_vault,
+        "nodeId": cfg.sync.local_node_id,
+        "syncEnabled": cfg.sync.enabled,
+        "deviceName": cfg.sync.device_name,
+        "shares": shares,
+        "peers": peers,
+        "tokens": state.auth.list_tokens().len(),
+        "requests": {
+            "total": state.metrics.total.load(std::sync::atomic::Ordering::Relaxed),
+            "status4xx": state.metrics.status_4xx.load(std::sync::atomic::Ordering::Relaxed),
+            "status5xx": state.metrics.status_5xx.load(std::sync::atomic::Ordering::Relaxed),
+        },
+        "logs": state.logs.stats(),
+    })))
+}
+
+async fn admin_logs(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+    Query(q): Query<LogsQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "admin")?;
+    if let Some(level) = &q.level {
+        if !level.is_empty() && !valid_level(level) {
+            return Err(ApiError::bad("level must be info, warn, or error"));
+        }
+    }
+    let entries = state.logs.query(
+        q.level.as_deref(),
+        q.source.as_deref(),
+        q.after_seq,
+        q.limit.unwrap_or(200),
+    );
+    Ok(Json(json!({
+        "entries": serde_json::to_value(entries).unwrap_or(JsonValue::Null),
+        "stats": state.logs.stats(),
+    })))
+}
+
+async fn admin_clear_logs(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "admin")?;
+    state.logs.clear();
+    state.logs.info("daemon", format!("log buffer cleared by {}", user.name));
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Dashboard page shell (public; all data APIs behind it require auth).
+/// The page itself contains no secrets — it prompts for a password/token
+/// and keeps the token in localStorage.
+async fn dashboard_page() -> axum::response::Html<&'static str> {
+    axum::response::Html(crate::dashboard::DASHBOARD_HTML)
+}
+
 // ---- WebSocket events ----
 
 async fn events_ws(
@@ -1338,10 +1462,13 @@ pub fn protected_routes() -> Router<DaemonState> {
         .route("/v1/sync/respond-delete-notice", post(sync_respond_delete_notice))
         .route("/v1/sync/restore-rejected-delete", post(sync_restore_rejected_delete))
         .route("/v1/events", get(events_ws))
+        .route("/v1/admin/status", get(admin_status))
+        .route("/v1/admin/logs", get(admin_logs).delete(admin_clear_logs))
 }
 
 pub fn public_routes() -> Router<DaemonState> {
     Router::new()
+        .route("/dashboard", get(dashboard_page))
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/auth/login", post(login))

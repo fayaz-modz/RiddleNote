@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRecord {
     pub id: String,
@@ -29,7 +29,7 @@ pub struct TokenRecord {
     pub last_used_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthFile {
     pub password_hash: Option<String>,
@@ -224,7 +224,33 @@ impl AuthStore {
         Ok(removed)
     }
 
+    /// Reload from disk (picks up tokens created/revoked via the CLI
+    /// while the daemon is running). Returns true if the file changed.
+    fn reload(&self) -> bool {
+        let Ok(raw) = std::fs::read_to_string(&self.path) else { return false };
+        let Ok(parsed) = serde_json::from_str::<AuthFile>(&raw) else { return false };
+        if let Ok(mut guard) = self.file.lock() {
+            if guard.password_hash != parsed.password_hash || guard.tokens.len() != parsed.tokens.len() {
+                let changed = *guard != parsed;
+                *guard = parsed;
+                return changed;
+            }
+        }
+        false
+    }
+
     pub fn authenticate(&self, token: &str) -> Option<AuthUser> {
+        self.authenticate_inner(token).or_else(|| {
+            // Token may have been minted/stored via CLI after startup.
+            if self.reload() {
+                self.authenticate_inner(token)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn authenticate_inner(&self, token: &str) -> Option<AuthUser> {
         let presented = token_hash(token.trim());
         if let Some(bootstrap) = &self.bootstrap_hash {
             if presented == *bootstrap {

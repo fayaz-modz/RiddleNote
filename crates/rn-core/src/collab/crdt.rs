@@ -137,6 +137,130 @@ fn minimal_utf8_diff<'a>(prev: &str, next: &'a str) -> (usize, usize, &'a str) {
     (prefix, to, insert)
 }
 
+/// Line-based diff of `other` against `base` as hunks `(base_start, base_end, replacement)`.
+fn line_diff_hunks(base: &[&str], other: &[&str]) -> Vec<(usize, usize, Vec<String>)> {
+    // Fallback for very large inputs: one whole-file replace hunk.
+    if (base.len() as u64) * (other.len() as u64) > 4_000_000 {
+        return vec![(0, base.len(), other.iter().map(|s| s.to_string()).collect())];
+    }
+    let (n, m) = (base.len(), other.len());
+    // LCS lengths table.
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if base[i] == other[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    // Backtrack into a forward op list: (base_index or insert position, replacement lines).
+    let mut hunks: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n || j < m {
+        if i < n && j < m && base[i] == other[j] {
+            i += 1;
+            j += 1;
+        } else {
+            let start = i;
+            let mut replacement: Vec<String> = Vec::new();
+            while i < n || j < m {
+                if i < n && j < m && base[i] == other[j] {
+                    break;
+                }
+                if j < m && (i >= n || dp[i][j + 1] >= dp[i + 1][j]) {
+                    replacement.push(other[j].to_string());
+                    j += 1;
+                } else if i < n {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            hunks.push((start, i, replacement));
+        }
+    }
+    hunks
+}
+
+/// Three-way line merge of simultaneously edited text.
+/// `base` is the last commonly synced text, `local` is the disk text and
+/// `remote` is the CRDT-merged text. Disjoint edits merge cleanly; edits
+/// at the same position are unioned (remote first, then local lines not
+/// already present) so neither side's lines are silently lost.
+pub fn merge_text_three_way(base: &str, local: &str, remote: &str) -> String {
+    if local == remote {
+        return local.to_string();
+    }
+    if base == local {
+        return remote.to_string();
+    }
+    if base == remote {
+        return local.to_string();
+    }
+    fn split_lines(s: &str) -> Vec<&str> {
+        s.split_inclusive('\n').collect()
+    }
+    let b = split_lines(base);
+    let l = split_lines(local);
+    let r = split_lines(remote);
+    let lh = line_diff_hunks(&b, &l);
+    let rh = line_diff_hunks(&b, &r);
+
+    let mut out: Vec<String> = Vec::new();
+    let (mut i, mut li, mut ri) = (0usize, 0usize, 0usize);
+    loop {
+        let l_only = lh.get(li);
+        let r_only = rh.get(ri);
+        match (l_only, r_only) {
+            (None, None) => {
+                out.extend(b[i..].iter().map(|s| s.to_string()));
+                break;
+            }
+            (Some(lh_), Some(rh_)) if lh_.0 <= i && rh_.0 <= i => {
+                // Overlapping/conflicting region: emit remote replacement,
+                // then local lines not already in it (no silent loss).
+                out.extend(rh_.2.iter().cloned());
+                let mut remote_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+                for line in &rh_.2 {
+                    *remote_counts.entry(line.as_str()).or_insert(0) += 1;
+                }
+                for line in &lh_.2 {
+                    match remote_counts.get_mut(line.as_str()) {
+                        Some(count) if *count > 0 => *count -= 1,
+                        _ => out.push(line.clone()),
+                    }
+                }
+                i = lh_.1.max(rh_.1);
+                li += 1;
+                ri += 1;
+            }
+            (Some(lh_), _) if lh_.0 <= i => {
+                out.extend(lh_.2.iter().cloned());
+                i = lh_.1;
+                li += 1;
+            }
+            (_, Some(rh_)) if rh_.0 <= i => {
+                out.extend(rh_.2.iter().cloned());
+                i = rh_.1;
+                ri += 1;
+            }
+            _ => {
+                let next = [lh.get(li).map(|h| h.0), rh.get(ri).map(|h| h.0)]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(b.len());
+                let next = next.max(i);
+                out.extend(b[i..next].iter().map(|s| s.to_string()));
+                i = next;
+            }
+        }
+    }
+    out.concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +302,30 @@ mod tests {
 
         assert_eq!(doc_text(&doc_a), doc_text(&doc_b));
         assert_eq!(doc_text(&doc_b), doc_text(&doc_c));
+    }
+
+    #[test]
+    fn three_way_merge_disjoint_and_conflicting_appends() {
+        let base = "base\n";
+        // Disjoint edits merge cleanly.
+        assert_eq!(
+            merge_text_three_way("a\nb\nc\n", "a\nB\nc\n", "a\nb\nC\n"),
+            "a\nB\nC\n"
+        );
+        // Both append different lines at the same spot: union, no loss.
+        let merged = merge_text_three_way(base, "base\nfrom B\n", "base\nfrom A\n");
+        assert!(merged.contains("from A") && merged.contains("from B"), "{merged:?}");
+        // One side already contains the other's addition: no duplication.
+        assert_eq!(
+            merge_text_three_way(base, "base\nfrom B\n", "base\nfrom A\nfrom B\n"),
+            "base\nfrom A\nfrom B\n"
+        );
+        // Unchanged shortcuts.
+        assert_eq!(merge_text_three_way(base, base, "base\nx\n"), "base\nx\n");
+        assert_eq!(merge_text_three_way(base, "base\nx\n", base), "base\nx\n");
+        // Same line edited differently: both versions survive.
+        let merged = merge_text_three_way("v1\n", "local\n", "remote\n");
+        assert!(merged.contains("local") && merged.contains("remote"), "{merged:?}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Dev utility: build the demo vault's syncable SQLite database.
 //!
 //! Usage: cargo run --offline --example make_demo_db -- <path-to-.rdb>
-use riddlenote_lib::database::{ColumnSpec, Database};
+use rn_core::database::{ColumnSpec, Database};
 
 fn col(name: &str, kind: &str) -> ColumnSpec {
     ColumnSpec {

@@ -74,6 +74,20 @@ RN_DAEMON_TOKEN=rn_… riddlenote-mcp            # → http://127.0.0.1:7432/mcp
 RN_DAEMON_URL=http://nas:7432 riddlenote-mcp --token-file ~/.config/riddlenote/token
 ```
 
+## Dashboard
+
+`GET /dashboard` serves a self-contained monitoring page (no external
+assets): daemon status/uptime, vault + node info, request counters,
+token count, recent issues, and live logs. Sign in with the login
+password or an admin token (kept in browser localStorage). Data comes
+from admin-only APIs: `GET /v1/admin/status`, `GET|DELETE /v1/admin/logs`.
+
+Logs are kept in a **bounded in-memory ring buffer** — fixed capacity
+(`RN_DAEMON_LOG_CAPACITY`, default 1000, clamped 50–100000), oldest
+entries evicted and counted as `dropped`, so memory stays flat forever.
+Entries are volatile (restart clears them); durable retention stays with
+journald/syslog capturing stderr.
+
 ## systemd example
 
 ```ini
