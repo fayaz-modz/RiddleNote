@@ -170,6 +170,8 @@ pub fn run() {
             commands::developer_set_enabled,
             commands::developer_get_background_sync,
             commands::developer_set_background_sync,
+            android_bg::android_bg_request_notification_permission,
+            android_bg::android_bg_open_notification_settings,
             commands::get_file_metadata,
             commands::open_folder,
             commands::toggle_devtools,

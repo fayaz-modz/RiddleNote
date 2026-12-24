@@ -318,6 +318,7 @@ export interface BackgroundSyncStatus {
   periodicWindowMins: number;
   serviceEnabled: boolean;
   serviceRunning: boolean;
+  notificationPermission: boolean;
 }
 
 export async function getBackgroundSync(): Promise<BackgroundSyncStatus> {
@@ -340,4 +341,12 @@ export async function setBackgroundSync(input: {
     periodicWindowMins: input.periodicWindowMins,
     serviceEnabled: input.serviceEnabled,
   });
+}
+
+export async function requestBgNotificationPermission(): Promise<boolean> {
+  return invoke<boolean>("android_bg_request_notification_permission");
+}
+
+export async function openBgNotificationSettings(): Promise<void> {
+  return invoke<void>("android_bg_open_notification_settings");
 }

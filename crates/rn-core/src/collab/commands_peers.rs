@@ -538,6 +538,14 @@ pub fn notify_fs_change(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault
             return;
         }
         let engine = eng_c;
+        // Power-aware scheduling: outside a sync window, watcher events
+        // only queue the shares for the next window — no reconcile scan
+        // and no network traffic until then. (Receiving changes via
+        // iroh-docs subscriptions is unaffected and stays live.)
+        if engine.should_defer_sync().await {
+            engine.mark_pending_sync(&vp).await;
+            return;
+        }
         let Ok(node) = engine.ensure_node(&app_c).await else {
             return;
         };

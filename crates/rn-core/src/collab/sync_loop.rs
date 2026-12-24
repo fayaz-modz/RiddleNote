@@ -706,6 +706,69 @@ impl CollabEngine {
         self.inner.last_topic_rx.lock().await.clear();
     }
 
+    /// True when watcher-triggered reconcile should be deferred until
+    /// the next sync window (scheduled/periodic mode, not due now).
+    pub(crate) async fn should_defer_sync(&self) -> bool {
+        let sched = self.sync_schedule().await;
+        !sched.is_always() && !sched.is_due(now_unix_secs())
+    }
+
+    /// Queue all shares of a vault for the next sync window. Called by
+    /// the fs watcher path when a reconcile is deferred — the watcher
+    /// stays the only disk-change detector (event-driven, no polling
+    /// or full scans outside windows).
+    pub(crate) async fn mark_pending_sync(&self, vault_path: &str) {
+        if let Ok(state) = load_collab_file(vault_path) {
+            let mut pending = self.inner.pending_sync.lock().await;
+            for share in &state.shares {
+                pending.insert((vault_path.to_string(), share.id.clone()));
+            }
+        }
+    }
+
+    /// Reconcile only shares queued via `mark_pending_sync` (watcher
+    /// events observed outside a window), without scanning the vault
+    /// for shares that have no pending changes.
+    async fn reconcile_pending_shares(&self, host: &Arc<dyn CollabHost>, vp: &str) {
+        let share_ids: Vec<String> = {
+            let mut pending = self.inner.pending_sync.lock().await;
+            let taken: Vec<(String, String)> = pending
+                .iter()
+                .filter(|(v, _)| v == vp)
+                .cloned()
+                .collect();
+            for key in &taken {
+                pending.remove(key);
+            }
+            taken.into_iter().map(|(_, s)| s).collect()
+        };
+        if share_ids.is_empty() {
+            return;
+        }
+        let node_id = {
+            let guard = self.inner.node.lock().await;
+            guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
+        };
+        let state = load_collab_file(vp).unwrap_or_default();
+        for share_id in share_ids {
+            let Some(share) = state.shares.iter().find(|s| s.id == share_id) else {
+                continue;
+            };
+            if is_share_pending_mount(&state, share, &node_id) {
+                continue;
+            }
+            if let Ok(res) = self.reconcile_share_doc(host, vp, &share_id).await {
+                if !res.updated_files.is_empty()
+                    || !res.merged_files.is_empty()
+                    || !res.pushed_files.is_empty()
+                    || !res.conflict_files.is_empty()
+                {
+                    let _ = host.emit_event("collab-sync-result", serde_json::to_value(res).unwrap_or(serde_json::Value::Null));
+                }
+            }
+        }
+    }
+
     async fn reconcile_all_shares(&self, host: &Arc<dyn CollabHost>, vp: &str) {
         if let Ok(state) = load_collab_file(vp) {
             let node_id = {
@@ -738,6 +801,7 @@ impl CollabEngine {
         crate::spawn(async move {
             let mut tick: u64 = 0;
             let mut was_due = false;
+            let mut first_window = true;
             let mut last_poll = std::time::Instant::now();
             let mut last_ping = std::time::Instant::now();
             loop {
@@ -789,7 +853,16 @@ impl CollabEngine {
                         engine.ping_all_peers(&app_c, &vp).await;
                         last_ping = std::time::Instant::now();
                         engine.ensure_all_shares_ready(&app_c, &vp).await;
-                        engine.reconcile_all_shares(&app_c, &vp).await;
+                        if first_window {
+                            // One catch-up scan on the first window after
+                            // startup (covers disk edits made while the
+                            // process was down, which no watcher saw).
+                            // Later windows only flush watcher-queued shares.
+                            first_window = false;
+                            engine.reconcile_all_shares(&app_c, &vp).await;
+                        } else {
+                            engine.reconcile_pending_shares(&app_c, &vp).await;
+                        }
                     } else {
                         engine.flush_dirty_crdt_docs(&app_c).await;
                         if last_poll.elapsed() >= Duration::from_secs(60) {
@@ -800,7 +873,7 @@ impl CollabEngine {
                             engine.ping_all_peers(&app_c, &vp).await;
                             last_ping = std::time::Instant::now();
                         }
-                        engine.reconcile_all_shares(&app_c, &vp).await;
+                        engine.reconcile_pending_shares(&app_c, &vp).await;
                     }
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 } else {

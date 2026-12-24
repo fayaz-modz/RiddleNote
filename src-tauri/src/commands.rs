@@ -1237,6 +1237,7 @@ pub struct BackgroundSyncStatus {
     pub periodic_window_mins: u32,
     pub service_enabled: bool,
     pub service_running: bool,
+    pub notification_permission: bool,
 }
 
 async fn bg_status(app: &AppHandle, cfg: &AppConfig) -> BackgroundSyncStatus {
@@ -1248,6 +1249,7 @@ async fn bg_status(app: &AppHandle, cfg: &AppConfig) -> BackgroundSyncStatus {
         periodic_window_mins: cfg.developer.bg_periodic_window_mins,
         service_enabled: cfg.developer.bg_service_enabled,
         service_running: crate::android_bg::is_running(app).await,
+        notification_permission: crate::android_bg::notification_permission_granted(app).await,
     }
 }
 

@@ -11,6 +11,21 @@
   } from "@ui-sdk/svelte/dialog";
   import { Input } from "@ui-sdk/svelte/input";
   import {
+    Select,
+    SelectContent,
+    SelectItem,
+    SelectTrigger,
+    SelectValue,
+  } from "@ui-sdk/svelte/select";
+  import { TimeInput } from "@ui-sdk/svelte/time-input";
+  import {
+    NumberInput,
+    NumberInputControl,
+    NumberInputDecrement,
+    NumberInputGroup,
+    NumberInputIncrement,
+  } from "@ui-sdk/svelte/number-input";
+  import {
     ColorPicker,
     ColorPickerArea,
     ColorPickerAreaThumb,
@@ -37,6 +52,7 @@
     FolderPlus,
     Keyboard,
     MagnifyingGlass,
+    Minus,
     Palette,
     PencilSimple,
     Plus,
@@ -47,7 +63,7 @@
     UploadSimple,
     X,
   } from "phosphor-svelte";
-  import { configureSyncOnboarding, getBackgroundSync, getDeveloperStatus, setBackgroundSync, setDeveloperApi, type BackgroundSyncStatus, type DeveloperStatus } from "$lib/api/vault";
+  import { configureSyncOnboarding, getBackgroundSync, getDeveloperStatus, openBgNotificationSettings, requestBgNotificationPermission, setBackgroundSync, setDeveloperApi, type BackgroundSyncStatus, type DeveloperStatus } from "$lib/api/vault";
   import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
   import { collabStore, refreshCollabState } from "$lib/collab/collab.svelte";
   import { deleteVaultFontFile, uploadVaultFontFiles } from "$lib/styles/vaultFonts";
@@ -279,12 +295,23 @@
     typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   let bgStatus = $state<BackgroundSyncStatus | null>(null);
   let bgMode = $state("always");
-  let bgTimeLocal = $state("22:00");
-  let bgWindowDur = $state("6");
-  let bgPeriodMins = $state("60");
-  let bgPeriodWindow = $state("1");
+  let bgTimeLocal = $state<string | null>("22:00");
+  let bgWindowDur = $state<number | null>(6);
+  let bgPeriodMins = $state<number | null>(60);
+  let bgPeriodWindow = $state<number | null>(1);
   let bgServiceEnabled = $state(false);
   let bgBusy = $state(false);
+  const BG_MODES = [
+    { value: "always", label: "Always" },
+    { value: "scheduled", label: "Daily window" },
+    { value: "periodic", label: "Periodic" },
+  ];
+
+  async function handleRequestBgNotification() {
+    await requestBgNotificationPermission();
+    // The system dialog resolves asynchronously; re-check shortly after.
+    setTimeout(() => void refreshBgStatus(), 800);
+  }
 
   function utcMinsToLocalTime(utcMins: number): string {
     const offset = new Date().getTimezoneOffset();
@@ -299,9 +326,9 @@
       bgStatus = await getBackgroundSync();
       bgMode = bgStatus.mode;
       bgTimeLocal = utcMinsToLocalTime(bgStatus.windowStartUtcMins);
-      bgWindowDur = String(bgStatus.windowDurationMins);
-      bgPeriodMins = String(bgStatus.periodicIntervalMins);
-      bgPeriodWindow = String(bgStatus.periodicWindowMins);
+      bgWindowDur = bgStatus.windowDurationMins;
+      bgPeriodMins = bgStatus.periodicIntervalMins;
+      bgPeriodWindow = bgStatus.periodicWindowMins;
       bgServiceEnabled = bgStatus.serviceEnabled;
     } catch {
       // Keep previous values.
@@ -312,16 +339,16 @@
     if (bgBusy) return;
     bgBusy = true;
     try {
-      const [h, m] = bgTimeLocal.split(":").map(Number);
+      const [h, m] = (bgTimeLocal ?? "22:00").split(":").map(Number);
       const localMins = (h || 0) * 60 + (m || 0);
       const utcMins =
         ((localMins + new Date().getTimezoneOffset()) % 1440 + 1440) % 1440;
       bgStatus = await setBackgroundSync({
         mode: bgMode,
         windowStartUtcMins: utcMins,
-        windowDurationMins: Math.max(1, parseInt(bgWindowDur, 10) || 1),
-        periodicIntervalMins: Math.max(1, parseInt(bgPeriodMins, 10) || 60),
-        periodicWindowMins: Math.max(1, parseInt(bgPeriodWindow, 10) || 1),
+        windowDurationMins: Math.max(1, bgWindowDur ?? 1),
+        periodicIntervalMins: Math.max(1, bgPeriodMins ?? 60),
+        periodicWindowMins: Math.max(1, bgPeriodWindow ?? 1),
         serviceEnabled: bgServiceEnabled,
       });
     } catch {
@@ -2081,9 +2108,11 @@
                     <div class="rn-setting-title">Background sync service</div>
                     <div class="rn-setting-desc">
                       Keeps RiddleNote alive in the background with a persistent notification.
-                      Outside sync windows nothing is polled — the engine sleeps and only
-                      bursts sync (one peer ping + reconcile) inside the window, then
-                      suspends gossip until the next one. Very light on battery.
+                      Outside sync windows nothing is polled and nothing network-related
+                      runs: the event-driven file watcher just queues changed shares,
+                      and at the next window the engine bursts (one peer ping + syncing
+                      queued shares) then suspends gossip until the following window.
+                      Very light on battery.
                     </div>
                     <div class="rn-setting-desc">
                       {bgStatus?.serviceRunning
@@ -2099,6 +2128,29 @@
                     <SwitchThumb />
                   </Switch>
                 </div>
+                {#if bgStatus && !bgStatus.notificationPermission}
+                  <div data-setting-id="android-bg-notification-permission" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Notification permission</div>
+                      <div class="rn-setting-desc">
+                        Android is hiding the persistent sync notification because the
+                        Notifications permission is off.
+                      </div>
+                    </div>
+                    <div class="rn-row" style="display:flex;gap:8px">
+                      <Button size="sm" variant="outline" onclick={() => void handleRequestBgNotification()}>
+                        Grant
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onclick={() => void openBgNotificationSettings()}
+                      >
+                        Settings
+                      </Button>
+                    </div>
+                  </div>
+                {/if}
                 <div data-setting-id="android-bg-mode" class="rn-setting-row">
                   <div>
                     <div class="rn-setting-title">Sync schedule</div>
@@ -2109,16 +2161,16 @@
                       wait for the other device.
                     </div>
                   </div>
-                  <select
-                    class="rn-setting-control"
-                    aria-label="Background sync schedule"
-                    value={bgMode}
-                    onchange={(e) => (bgMode = (e.currentTarget as HTMLSelectElement).value)}
-                  >
-                    <option value="always">Always</option>
-                    <option value="scheduled">Daily window</option>
-                    <option value="periodic">Periodic</option>
-                  </select>
+                  <Select bind:value={bgMode} items={BG_MODES}>
+                    <SelectTrigger aria-label="Background sync schedule">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {#each BG_MODES as m (m.value)}
+                        <SelectItem value={m.value}>{m.label}</SelectItem>
+                      {/each}
+                    </SelectContent>
+                  </Select>
                 </div>
                 {#if bgMode === "scheduled"}
                   <div data-setting-id="android-bg-window-start" class="rn-setting-row">
@@ -2126,12 +2178,10 @@
                       <div class="rn-setting-title">Window start</div>
                       <div class="rn-setting-desc">Local time the daily sync window begins.</div>
                     </div>
-                    <input
-                      type="time"
-                      class="rn-setting-control"
-                      aria-label="Daily window start"
+                    <TimeInput
                       value={bgTimeLocal}
-                      onchange={(e) => (bgTimeLocal = (e.currentTarget as HTMLInputElement).value)}
+                      onValueChange={(v) => (bgTimeLocal = v)}
+                      aria-label="Daily window start"
                     />
                   </div>
                   <div data-setting-id="android-bg-window-duration" class="rn-setting-row">
@@ -2139,7 +2189,17 @@
                       <div class="rn-setting-title">Window length (minutes)</div>
                       <div class="rn-setting-desc">How long to stay awake syncing in the daily window.</div>
                     </div>
-                    <Input bind:value={bgWindowDur} aria-label="Window length in minutes" />
+                    <NumberInput bind:value={bgWindowDur} min={1} aria-label="Window length in minutes">
+                      <NumberInputGroup>
+                        <NumberInputDecrement aria-label="Decrease">
+                          <Minus size={14} weight="regular" />
+                        </NumberInputDecrement>
+                        <NumberInputControl />
+                        <NumberInputIncrement aria-label="Increase">
+                          <Plus size={14} weight="regular" />
+                        </NumberInputIncrement>
+                      </NumberInputGroup>
+                    </NumberInput>
                   </div>
                 {/if}
                 {#if bgMode === "periodic"}
@@ -2148,14 +2208,34 @@
                       <div class="rn-setting-title">Check every (minutes)</div>
                       <div class="rn-setting-desc">How often to wake, ping the other device and sync.</div>
                     </div>
-                    <Input bind:value={bgPeriodMins} aria-label="Periodic interval in minutes" />
+                    <NumberInput bind:value={bgPeriodMins} min={1} aria-label="Periodic interval in minutes">
+                      <NumberInputGroup>
+                        <NumberInputDecrement aria-label="Decrease">
+                          <Minus size={14} weight="regular" />
+                        </NumberInputDecrement>
+                        <NumberInputControl />
+                        <NumberInputIncrement aria-label="Increase">
+                          <Plus size={14} weight="regular" />
+                        </NumberInputIncrement>
+                      </NumberInputGroup>
+                    </NumberInput>
                   </div>
                   <div data-setting-id="android-bg-period-window" class="rn-setting-row">
                     <div>
                       <div class="rn-setting-title">Wait window (minutes)</div>
                       <div class="rn-setting-desc">How long to stay awake per check waiting for the other device.</div>
                     </div>
-                    <Input bind:value={bgPeriodWindow} aria-label="Periodic window in minutes" />
+                    <NumberInput bind:value={bgPeriodWindow} min={1} aria-label="Periodic window in minutes">
+                      <NumberInputGroup>
+                        <NumberInputDecrement aria-label="Decrease">
+                          <Minus size={14} weight="regular" />
+                        </NumberInputDecrement>
+                        <NumberInputControl />
+                        <NumberInputIncrement aria-label="Increase">
+                          <Plus size={14} weight="regular" />
+                        </NumberInputIncrement>
+                      </NumberInputGroup>
+                    </NumberInput>
                   </div>
                 {/if}
                 <div data-setting-id="android-bg-save" class="rn-setting-row">
