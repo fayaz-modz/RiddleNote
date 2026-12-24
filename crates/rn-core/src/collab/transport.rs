@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,31 +24,22 @@ use base64::Engine;
 use futures_lite::StreamExt;
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::BlobsProtocol;
 use iroh_docs::protocol::Docs;
 use iroh_gossip::api::{Event as GossipEvent, GossipSender};
 use iroh_gossip::net::Gossip;
-use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
-use yrs::updates::encoder::Encode;
-use yrs::{ReadTxn, StateVector, Transact};
+use yrs::ReadTxn;
 
-use super::crdt::{
-    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
-    new_device_doc, seed_client_id, seed_doc_if_empty,
-};
-use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
 use super::paths::*;
-use super::crdt;
 use super::store::*;
 use super::types::*;
-use super::host::{CollabHost, TauriCollabHost};
+use super::host::CollabHost;
 use super::{
-    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key_in, parse_invite,
-    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
-    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, SyncProtocolHandler, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+    load_or_create_secret_key_in,
+    parse_topic_id, CollabEngine, IrohNode, SyncProtocolHandler, BLOBS_DIR_NAME, DOCS_DIR_NAME,
 };
 
 impl CollabEngine {
@@ -76,11 +66,11 @@ impl CollabEngine {
             .clone()
     }
 
-    pub(crate) async fn ensure_node(&self, app: &AppHandle) -> Result<Arc<IrohNode>, String> {
-        self.ensure_node_with_host(&TauriCollabHost(app.clone())).await
+    pub(crate) async fn ensure_node(&self, host: &Arc<dyn CollabHost>) -> Result<Arc<IrohNode>, String> {
+        self.ensure_node_with_host(host).await
     }
 
-    pub(crate) async fn ensure_node_with_host(&self, host: &dyn CollabHost) -> Result<Arc<IrohNode>, String> {
+    pub(crate) async fn ensure_node_with_host(&self, host: &Arc<dyn CollabHost>) -> Result<Arc<IrohNode>, String> {
         let mut guard = self.inner.node.lock().await;
         if let Some(existing) = guard.as_ref() {
             return Ok(existing.clone());
@@ -88,7 +78,7 @@ impl CollabEngine {
 
         let app_data = host
             .app_data_dir()
-            .map_err(|e| format!("Missing app data dir: {e}"))?;
+            .map_err(|e| format!("Missing host data dir: {e}"))?;
         let blobs_dir = app_data.join(BLOBS_DIR_NAME);
         let docs_dir = app_data.join(DOCS_DIR_NAME);
         fs::create_dir_all(&blobs_dir).map_err(|e| e.to_string())?;
@@ -119,7 +109,7 @@ impl CollabEngine {
             .map_err(|e| format!("Failed to load iroh-docs default author: {e}"))?;
 
         let sync_handler = SyncProtocolHandler {
-            app: host.tauri_app().cloned(),
+            host: Some(host.clone()),
             engine: self.clone(),
         };
 
@@ -163,7 +153,7 @@ impl CollabEngine {
 
     pub(crate) async fn mark_peer_online(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: Option<&str>,
         peer_id: &str,
         open_file: Option<(&str, &str)>,
@@ -206,7 +196,7 @@ impl CollabEngine {
         }
         if changed {
             if let Some(vp) = vault_path {
-                self.emit_state(app, vp).await;
+                self.emit_state(host, vp).await;
             }
         }
     }
@@ -237,11 +227,11 @@ impl CollabEngine {
 
     pub(super) async fn send_live_preview(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         share: &ShareEntry,
         msg: GossipMessage,
     ) {
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         let Ok(bytes) = serde_json::to_vec(&msg) else {
@@ -272,7 +262,7 @@ impl CollabEngine {
             }
             let eng = self.clone();
             let node_c = node.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::spawn(async move {
                 loop {
                     let next = slot.pending.lock().await.take();
                     let Some(frame) = next else {
@@ -511,7 +501,7 @@ impl CollabEngine {
         Self::send_request_with_timeout(node, peer, req, 15_000).await
     }
 
-    pub(crate) async fn force_rejoin_share(&self, app: &AppHandle, share: &ShareEntry) {
+    pub(crate) async fn force_rejoin_share(&self, host: &Arc<dyn CollabHost>, share: &ShareEntry) {
         self.inner.topics.lock().await.remove(&share.topic_id);
         self.inner.joined_topic_peers.lock().await.remove(&share.topic_id);
         self.inner.gossip_neighbors.lock().await.remove(&share.topic_id);
@@ -520,15 +510,15 @@ impl CollabEngine {
             .lock()
             .await
             .insert(share.topic_id.clone(), now_unix_secs());
-        let _ = self.ensure_topic_sender(app, share).await;
+        let _ = self.ensure_topic_sender(host, share).await;
     }
 
     pub(crate) async fn ensure_topic_sender(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         share: &ShareEntry,
     ) -> Result<Arc<Mutex<GossipSender>>, String> {
-        let node = self.ensure_node(app).await?;
+        let node = self.ensure_node(host).await?;
         let peer_ids = Self::peer_ids_for_share(share, &node.node_id_str);
         let existing_sender = {
             let topics = self.inner.topics.lock().await;
@@ -608,11 +598,11 @@ impl CollabEngine {
             .await
             .insert(share.topic_id.clone(), now_unix_secs());
 
-        let app_clone = app.clone();
+        let app_clone = host.clone();
         let engine = self.clone();
         let topic_hex = share.topic_id.clone();
         let my_sender = sender_arc.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::spawn(async move {
             while let Some(item) = receiver.next().await {
                 let is_current = {
                     let topics = engine.inner.topics.lock().await;
@@ -663,7 +653,7 @@ impl CollabEngine {
                         if let Ok(gossip_msg) = serde_json::from_slice::<GossipMessage>(&msg.content) {
                             let eng = engine.clone();
                             let app_c = app_clone.clone();
-                            tauri::async_runtime::spawn(async move {
+                            crate::spawn(async move {
                                 eng.handle_live_message(&app_c, gossip_msg).await;
                             });
                         }
@@ -693,8 +683,8 @@ impl CollabEngine {
         Ok(sender_arc)
     }
 
-    pub(super) async fn broadcast_live_message(&self, app: &AppHandle, share: &ShareEntry, msg: GossipMessage) {
-        let Ok(node) = self.ensure_node(app).await else {
+    pub(super) async fn broadcast_live_message(&self, host: &Arc<dyn CollabHost>, share: &ShareEntry, msg: GossipMessage) {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         let is_ephemeral = matches!(msg, GossipMessage::Awareness { .. });
@@ -707,7 +697,7 @@ impl CollabEngine {
                 let eng = self.clone();
                 let node_c = node.clone();
                 let msg_c = msg.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::spawn(async move {
                     eng.send_cursor_datagram(&node_c, peer, &msg_c).await;
                 });
             }
@@ -720,7 +710,7 @@ impl CollabEngine {
                 | GossipMessage::Presence { .. }
         );
         let mut gossip_sent = false;
-        if let Ok(sender_arc) = self.ensure_topic_sender(app, share).await {
+        if let Ok(sender_arc) = self.ensure_topic_sender(host, share).await {
             if let Ok(bytes) = serde_json::to_vec(&msg) {
                 let sender = sender_arc.lock().await;
                 let bres = tokio::time::timeout(
@@ -759,7 +749,7 @@ impl CollabEngine {
                 let eng = self.clone();
                 let node_c = node.clone();
                 let req_c = req.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::spawn(async move {
                     let _permit = permit;
                     let _ = eng
                         .send_request_with_timeout_pooled(&node_c, peer, &req_c, 2_500)
@@ -771,7 +761,7 @@ impl CollabEngine {
 
     pub(super) async fn broadcast_presence(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
         rel_path: &str,
@@ -782,7 +772,7 @@ impl CollabEngine {
         let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
             return;
         };
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         let sender_name = self.inner.local_device_name.read().await.clone();
@@ -792,10 +782,10 @@ impl CollabEngine {
             sender_id: node.node_id_str.clone(),
             sender_name,
         };
-        self.broadcast_live_message(app, share, msg).await;
+        self.broadcast_live_message(host, share, msg).await;
     }
 
-    pub(super) async fn handle_live_message(&self, app: &AppHandle, msg: GossipMessage) {
+    pub(super) async fn handle_live_message(&self, host: &Arc<dyn CollabHost>, msg: GossipMessage) {
         let local_id = {
             let guard = self.inner.node.lock().await;
             guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
@@ -823,7 +813,7 @@ impl CollabEngine {
                     if !is_authorized_for_path(share, &sender_id, &clean_p, true) {
                         return;
                     }
-                    self.mark_peer_online(app, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
+                    self.mark_peer_online(host, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
                         .await;
                     let did_change;
                     match BASE64.decode(&update_b64) {
@@ -848,15 +838,12 @@ impl CollabEngine {
                         return;
                     }
                 }
-                let _ = app.emit(
-                    "collab-doc-update",
-                    serde_json::json!({
+                let _ = host.emit_event("collab-doc-update", serde_json::to_value(serde_json::json!({
                         "shareId": share_id,
                         "relPath": clean_p,
                         "senderId": sender_id,
                         "updateB64": update_b64,
-                    }),
-                );
+                    }),).unwrap_or(serde_json::Value::Null));
             }
             GossipMessage::Awareness {
                 share_id,
@@ -880,21 +867,18 @@ impl CollabEngine {
                 }
                 let clean_p = clean_rel(&rel_path);
                 self.mark_peer_online(
-                    app,
+                    host,
                     vault_path.as_deref(),
                     &sender_id,
                     Some((&share_id, &clean_p)),
                 )
                 .await;
-                let _ = app.emit(
-                    "collab-awareness",
-                    serde_json::json!({
+                let _ = host.emit_event("collab-awareness", serde_json::to_value(serde_json::json!({
                         "shareId": share_id,
                         "relPath": clean_p,
                         "senderId": sender_id,
                         "updateB64": update_b64,
-                    }),
-                );
+                    }),).unwrap_or(serde_json::Value::Null));
             }
             GossipMessage::LivePreview {
                 share_id,
@@ -918,21 +902,18 @@ impl CollabEngine {
                 }
                 let clean_p = clean_rel(&rel_path);
                 self.mark_peer_online(
-                    app,
+                    host,
                     vault_path.as_deref(),
                     &sender_id,
                     Some((&share_id, &clean_p)),
                 )
                 .await;
-                let _ = app.emit(
-                    "collab-live-preview",
-                    serde_json::json!({
+                let _ = host.emit_event("collab-live-preview", serde_json::to_value(serde_json::json!({
                         "shareId": share_id,
                         "relPath": clean_p,
                         "senderId": sender_id,
                         "payloadJson": payload_json,
-                    }),
-                );
+                    }),).unwrap_or(serde_json::Value::Null));
             }
             GossipMessage::Presence {
                 share_id,
@@ -962,21 +943,18 @@ impl CollabEngine {
                     }
                 }
                 self.mark_peer_online(
-                    app,
+                    host,
                     vault_path.as_deref(),
                     &sender_id,
                     Some((&share_id, &clean_p)),
                 )
                 .await;
-                let _ = app.emit(
-                    "collab-presence",
-                    serde_json::json!({
+                let _ = host.emit_event("collab-presence", serde_json::to_value(serde_json::json!({
                         "shareId": share_id,
                         "relPath": clean_p,
                         "senderId": sender_id,
                         "senderName": sender_name,
-                    }),
-                );
+                    }),).unwrap_or(serde_json::Value::Null));
             }
             GossipMessage::DbOps {
                 share_id,
@@ -1000,10 +978,10 @@ impl CollabEngine {
                 if !is_authorized_for_path(share, &sender_id, &clean_p, true) {
                     return;
                 }
-                self.mark_peer_online(app, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
+                self.mark_peer_online(host, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
                     .await;
                 if let Ok(ops) = serde_json::from_str::<Vec<crate::database::Op>>(&ops_json) {
-                    self.apply_remote_db_ops_to_share(app, &vp, share, &local_id, &clean_p, &ops)
+                    self.apply_remote_db_ops_to_share(host, &vp, share, &local_id, &clean_p, &ops)
                         .await;
                 }
             }
@@ -1022,15 +1000,13 @@ impl CollabEngine {
                 }
                 let clean_p = clean_rel(&rel_path);
                 self.mark_peer_online(
-                    app,
+                    host,
                     vault_path.as_deref(),
                     &sender_id,
                     Some((&share_id, &clean_p)),
                 )
                 .await;
-                let _ = app.emit(
-                    "collab-db-cursor",
-                    serde_json::json!({
+                let _ = host.emit_event("collab-db-cursor", serde_json::to_value(serde_json::json!({
                         "shareId": share_id,
                         "relPath": clean_p,
                         "senderId": sender_id,
@@ -1039,8 +1015,7 @@ impl CollabEngine {
                         "rowId": row_id,
                         "columnId": column_id,
                         "seq": seq,
-                    }),
-                );
+                    }),).unwrap_or(serde_json::Value::Null));
             }
         }
     }

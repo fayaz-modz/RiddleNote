@@ -1,38 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
+use super::host::CollabHost;
+use std::time::Duration;
+
 use futures_lite::StreamExt;
-use iroh::endpoint::Connection;
-use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobsProtocol;
-use iroh_docs::protocol::Docs;
-use iroh_gossip::api::{Event as GossipEvent, GossipSender};
-use iroh_gossip::net::Gossip;
-use tauri::{AppHandle, Emitter, Manager, State};
-use yrs::updates::encoder::Encode;
-use yrs::{ReadTxn, StateVector, Transact};
+use iroh::{EndpointAddr, EndpointId};
+use yrs::ReadTxn;
 
-use super::crdt::{
-    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
-    new_device_doc, seed_client_id, seed_doc_if_empty,
-};
-use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
 use super::paths::*;
-use super::crdt;
 use super::store::*;
 use super::types::*;
 use super::{
-    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
-    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
-    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+    apply_share_ticket_updates, share_ticket_sync_for_peer,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine,
 };
 
 impl CollabEngine {
@@ -141,17 +123,17 @@ impl CollabEngine {
         })
     }
 
-    pub(crate) async fn emit_state(&self, app: &AppHandle, vault_path: &str) {
-        if let Ok(node) = self.ensure_node(app).await {
+    pub(crate) async fn emit_state(&self, host: &Arc<dyn CollabHost>, vault_path: &str) {
+        if let Ok(node) = self.ensure_node(host).await {
             if let Ok(resp) = self.state_response_full(vault_path, &node.node_id_str).await {
-                let _ = app.emit("collab-state-changed", resp);
+                let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp).unwrap_or(serde_json::Value::Null));
             }
         }
     }
 
     pub(crate) async fn emit_sync_status(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         state_name: &str,
         bytes_per_sec: u64,
         completed_files: usize,
@@ -166,7 +148,7 @@ impl CollabEngine {
             message,
         };
         *self.inner.sync_status.lock().await = payload.clone();
-        let _ = app.emit("collab-sync-status", payload);
+        let _ = host.emit_event("collab-sync-status", serde_json::to_value(payload).unwrap_or(serde_json::Value::Null));
     }
 
     pub(super) fn apply_join_accepted(
@@ -267,8 +249,8 @@ impl CollabEngine {
         }
     }
 
-    pub(super) async fn poll_outgoing_joins(&self, app: &AppHandle, vault_path: &str) {
-        let Ok(node) = self.ensure_node(app).await else {
+    pub(super) async fn poll_outgoing_joins(&self, host: &Arc<dyn CollabHost>, vault_path: &str) {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         let Ok(mut state) = load_collab_file(vault_path) else {
@@ -330,12 +312,12 @@ impl CollabEngine {
         }
         if changed {
             let _ = save_collab_file(vault_path, &state);
-            self.emit_state(app, vault_path).await;
+            self.emit_state(host, vault_path).await;
         }
     }
 
-    pub(super) async fn ping_all_peers(&self, app: &AppHandle, vault_path: &str) {
-        let Ok(node) = self.ensure_node(app).await else {
+    pub(super) async fn ping_all_peers(&self, host: &Arc<dyn CollabHost>, vault_path: &str) {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         let Ok(state) = load_collab_file(vault_path) else {
@@ -408,7 +390,7 @@ impl CollabEngine {
                 if !was_online {
                     reconnected_peers.insert(peer_str.clone());
                 }
-                self.mark_peer_online(app, Some(vault_path), &peer_str, None)
+                self.mark_peer_online(host, Some(vault_path), &peer_str, None)
                     .await;
                 let mut status_dirty = false;
                 {
@@ -458,12 +440,12 @@ impl CollabEngine {
                     }
                     if dirty {
                         let _ = save_collab_file(vault_path, &fresh);
-                        self.emit_state(app, vault_path).await;
+                        self.emit_state(host, vault_path).await;
                     } else if status_dirty {
-                        self.emit_state(app, vault_path).await;
+                        self.emit_state(host, vault_path).await;
                     }
                     for sid in updated_shares {
-                        let _ = self.reconcile_share_doc(app, vault_path, &sid).await;
+                        let _ = self.reconcile_share_doc(host, vault_path, &sid).await;
                     }
                 }
             } else {
@@ -475,7 +457,7 @@ impl CollabEngine {
                     if st.online {
                         st.online = false;
                         drop(map);
-                        self.emit_state(app, vault_path).await;
+                        self.emit_state(host, vault_path).await;
                         node.endpoint.network_change().await;
                     }
                 }
@@ -487,20 +469,17 @@ impl CollabEngine {
         }
 
         if !reconnected_peers.is_empty() {
-            let _ = app.emit(
-                "collab-peer-reconnected",
-                serde_json::json!({ "peers": reconnected_peers }),
-            );
+            let _ = host.emit_event("collab-peer-reconnected", serde_json::to_value(serde_json::json!({ "peers": reconnected_peers }),).unwrap_or(serde_json::Value::Null));
             for s in &shares_snapshot {
                 let involves = reconnected_peers.contains(&s.owner_node_id)
                     || s.peers.iter().any(|p| reconnected_peers.contains(&p.node_id));
                 if !involves {
                     continue;
                 }
-                self.force_rejoin_share(app, s).await;
+                self.force_rejoin_share(host, s).await;
                 if let Some(open_rel) = presence.get(&s.id) {
                     if !open_rel.is_empty() {
-                        self.broadcast_presence(app, vault_path, &s.id, open_rel).await;
+                        self.broadcast_presence(host, vault_path, &s.id, open_rel).await;
                     }
                 }
             }
@@ -531,8 +510,8 @@ impl CollabEngine {
         }
     }
 
-    pub(super) async fn ensure_all_shares_ready(&self, app: &AppHandle, vault_path: &str) {
-        let Ok(node) = self.ensure_node(app).await else {
+    pub(super) async fn ensure_all_shares_ready(&self, host: &Arc<dyn CollabHost>, vault_path: &str) {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         let Ok(state) = load_collab_file(vault_path) else {
@@ -548,14 +527,14 @@ impl CollabEngine {
             if is_share_pending_mount(&state, share, &node.node_id_str) {
                 continue;
             }
-            let _ = self.ensure_topic_sender(app, share).await;
-            let _ = self.ensure_share_doc(app, vault_path, &share.id).await;
+            let _ = self.ensure_topic_sender(host, share).await;
+            let _ = self.ensure_share_doc(host, vault_path, &share.id).await;
         }
     }
 
     pub(super) async fn sync_share_internal(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
@@ -573,13 +552,13 @@ impl CollabEngine {
             .sync_now_depth
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _sync_guard = SyncGuard(self.clone());
-        self.flush_dirty_crdt_docs(app).await;
-        let (doc, share) = self.ensure_share_doc(app, vault_path, share_id).await?;
-        let node = self.ensure_node(app).await?;
+        self.flush_dirty_crdt_docs(host).await;
+        let (doc, share) = self.ensure_share_doc(host, vault_path, share_id).await?;
+        let node = self.ensure_node(host).await?;
         let (scan_files, scan_folders) =
             count_share_files_and_folders(vault_path, &share, &node.node_id_str);
         self.emit_sync_status(
-            app,
+            host,
             "indexing",
             0,
             0,
@@ -618,7 +597,7 @@ impl CollabEngine {
             }
         }
         self.emit_sync_status(
-            app,
+            host,
             "syncing",
             0,
             0,
@@ -626,7 +605,7 @@ impl CollabEngine {
             format!("Syncing \"{}\" (0/{scan_files} files)…", share.name),
         )
         .await;
-        let result = self.reconcile_share_doc(app, vault_path, share_id).await;
+        let result = self.reconcile_share_doc(host, vault_path, share_id).await;
         match &result {
             Ok(res) => {
                 let total = res.updated_files.len()
@@ -637,7 +616,7 @@ impl CollabEngine {
                 let bps = approx_bytes.saturating_mul(1000) / elapsed_ms;
                 if prev_depth == 0 {
                     self.emit_sync_status(
-                        app,
+                        host,
                         "idle",
                         bps,
                         total,
@@ -646,10 +625,10 @@ impl CollabEngine {
                     )
                     .await;
                 }
-                let _ = app.emit("collab-sync-result", res.clone());
+                let _ = host.emit_event("collab-sync-result", serde_json::to_value(res.clone()).unwrap_or(serde_json::Value::Null));
             }
             Err(err) => {
-                self.emit_sync_status(app, "error", 0, 0, 0, err.clone())
+                self.emit_sync_status(host, "error", 0, 0, 0, err.clone())
                     .await;
             }
         }
@@ -661,11 +640,11 @@ impl CollabEngine {
     /// ops, and runs a full `sync_share_internal`.
     pub(super) async fn rescan_and_sync_share(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
-        let node = self.ensure_node(app).await?;
+        let node = self.ensure_node(host).await?;
         self.inner
             .doc_registry
             .lock()
@@ -683,12 +662,13 @@ impl CollabEngine {
                             if rel.to_lowercase().ends_with(".rdb") {
                                 let abs = base.join(&rel);
                                 let abs_str = abs.to_string_lossy().replace('\\', "/");
-                                if let Ok(ops) = app
-                                    .state::<crate::database::DatabasePool>()
-                                    .with_db(&abs_str, &node.node_id_str, |db| db.all_delta_ops())
-                                {
+                                let ops = host.database_pool().and_then(|pool| {
+                                    pool.with_db(&abs_str, &node.node_id_str, |db| db.all_delta_ops())
+                                        .ok()
+                                });
+                                if let Some(ops) = ops {
                                     if !ops.is_empty() {
-                                        self.publish_db_ops(app, vault_path, share, &rel, &ops)
+                                        self.publish_db_ops(host, vault_path, share, &rel, &ops)
                                             .await;
                                     }
                                 }
@@ -699,19 +679,19 @@ impl CollabEngine {
             }
         }
 
-        let res = self.sync_share_internal(app, vault_path, share_id).await;
+        let res = self.sync_share_internal(host, vault_path, share_id).await;
         // Always refresh the vault tree on explicit rescan so files copied directly to disk show up.
-        let _ = app.emit("vault-fs-changed", serde_json::json!({}));
+        let _ = host.emit_event("vault-fs-changed", serde_json::to_value(serde_json::json!({})).unwrap_or(serde_json::Value::Null));
         res
     }
 
-    pub(super) fn start_background_loop(&self, app: &AppHandle) {
+    pub(super) fn start_background_loop(&self, host: &Arc<dyn CollabHost>) {
         if self.inner.loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
         let engine = self.clone();
-        let app_c = app.clone();
-        tauri::async_runtime::spawn(async move {
+        let app_c = host.clone();
+        crate::spawn(async move {
             let mut tick: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -744,7 +724,7 @@ impl CollabEngine {
                                     || !res.pushed_files.is_empty()
                                     || !res.conflict_files.is_empty()
                                 {
-                                    let _ = app_c.emit("collab-sync-result", res);
+                                    let _ = app_c.emit_event("collab-sync-result", serde_json::to_value(res).unwrap_or(serde_json::Value::Null));
                                 }
                             }
                         }

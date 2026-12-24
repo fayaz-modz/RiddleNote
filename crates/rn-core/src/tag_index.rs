@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,28 +234,32 @@ fn collect_note_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// Receives ("vault-index-status", status) notifications, if the host wants them.
+pub type IndexEventSink = Arc<dyn Fn(&str, TagIndexStatus) + Send + Sync>;
+
 fn count_distinct_tags(conn: &Connection) -> usize {
     conn.query_row("SELECT COUNT(DISTINCT tag) FROM note_tags", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0) as usize
 }
 
-#[tauri::command]
-pub async fn vault_index_rebuild(app: AppHandle, vault_path: String) -> Result<TagIndexStatus, String> {
-    let app_for_task = app.clone();
+pub async fn vault_index_rebuild(sink: Option<IndexEventSink>, vault_path: String) -> Result<TagIndexStatus, String> {
+    let app_for_task = sink;
     tokio::task::spawn_blocking(move || {
+        let emit_status = |status: TagIndexStatus| {
+            if let Some(sink) = &app_for_task {
+                sink("vault-index-status", status);
+            }
+        };
         let root = Path::new(&vault_path);
         let mut files = Vec::new();
         collect_note_files(root, root, &mut files);
         let total = files.len();
-        let _ = app_for_task.emit(
-            "vault-index-status",
-            TagIndexStatus {
+        emit_status(TagIndexStatus {
                 state: "indexing".to_string(),
                 indexed: 0,
                 total,
                 tag_count: 0,
-            },
-        );
+            });
         let mut conn = open_index_db(&vault_path)?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM note_tags", []).map_err(|e| e.to_string())?;
@@ -269,15 +273,12 @@ pub async fn vault_index_rebuild(app: AppHandle, vault_path: String) -> Result<T
                 }
             }
             if (idx + 1) % 50 == 0 || idx + 1 == total {
-                let _ = app_for_task.emit(
-                    "vault-index-status",
-                    TagIndexStatus {
+                emit_status(TagIndexStatus {
                         state: "indexing".to_string(),
                         indexed: idx + 1,
                         total,
                         tag_count: 0,
-                    },
-                );
+                    });
             }
         }
         drop(stmt);
@@ -289,16 +290,15 @@ pub async fn vault_index_rebuild(app: AppHandle, vault_path: String) -> Result<T
             total,
             tag_count,
         };
-        let _ = app_for_task.emit("vault-index-status", status.clone());
+        emit_status(status.clone());
         Ok(status)
     })
     .await
     .map_err(|e| format!("Tag index worker failed: {e}"))?
 }
 
-#[tauri::command]
 pub fn vault_index_update_file(
-    app: AppHandle,
+    sink: Option<IndexEventSink>,
     vault_path: String,
     rel_path: String,
     content: String,
@@ -317,21 +317,17 @@ pub fn vault_index_update_file(
     }
     tx.commit().map_err(|e| e.to_string())?;
     let tag_count = count_distinct_tags(&conn);
-    let _ = app.emit(
-        "vault-index-status",
-        TagIndexStatus {
+    if let Some(sink_fn) = &sink { sink_fn("vault-index-status", TagIndexStatus {
             state: "idle".to_string(),
             indexed: 1,
             total: 1,
             tag_count,
-        },
-    );
+        }); }
     Ok(tag_count)
 }
 
-#[tauri::command]
 pub fn vault_index_remove_file(
-    app: AppHandle,
+    sink: Option<IndexEventSink>,
     vault_path: String,
     rel_path: String,
 ) -> Result<usize, String> {
@@ -339,19 +335,15 @@ pub fn vault_index_remove_file(
     conn.execute("DELETE FROM note_tags WHERE rel_path = ?1", params![rel_path])
         .map_err(|e| e.to_string())?;
     let tag_count = count_distinct_tags(&conn);
-    let _ = app.emit(
-        "vault-index-status",
-        TagIndexStatus {
+    if let Some(sink_fn) = &sink { sink_fn("vault-index-status", TagIndexStatus {
             state: "idle".to_string(),
             indexed: 0,
             total: 0,
             tag_count,
-        },
-    );
+        }); }
     Ok(tag_count)
 }
 
-#[tauri::command]
 pub fn vault_index_query_tags(
     vault_path: String,
     prefix: Option<String>,

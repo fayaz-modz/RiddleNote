@@ -1,10 +1,30 @@
 use super::seed::seed_welcome_vault;
-use super::{unwatch_vault, watch_vault};
+use super::{unwatch_vault, watch_vault, VaultEventSink, VaultWatcher};
+use crate::SyncHooks;
+
+/// Filesystem locations owned by the host (Tauri app data dir or the
+/// daemon's `--data-dir`). Replaces the old `AppHandle::path()` lookups so
+/// config loading works headless.
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    pub fn config_path(&self) -> Result<PathBuf, String> {
+        fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
+        Ok(self.data_dir.join("riddlenote-config.json"))
+    }
+}
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,26 +85,20 @@ pub(super) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("riddlenote-config.json"))
-}
-
-pub(crate) fn load_config(app: &AppHandle) -> Result<AppConfig, String> {
-    let path = config_path(app)?;
+pub fn load_config(paths: &AppPaths) -> Result<AppConfig, String> {
+    let path = paths.config_path()?;
     let mut cfg = if !path.exists() {
         let cfg = AppConfig::default();
-        save_config(app, &cfg)?;
+        save_config(paths, &cfg)?;
         cfg
     } else {
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
-    if let Ok(real_id) = crate::collab::local_endpoint_id(app) {
+    if let Ok(real_id) = crate::collab::local_endpoint_id(&paths.data_dir) {
         if cfg.sync.local_node_id != real_id {
             cfg.sync.local_node_id = real_id;
-            let _ = save_config(app, &cfg);
+            let _ = save_config(paths, &cfg);
         }
     }
     // If the active vault folder no longer exists (moved/deleted) but its
@@ -100,14 +114,14 @@ pub(crate) fn load_config(app: &AppHandle) -> Result<AppConfig, String> {
             .unwrap_or(false);
         if parent_reachable && !active_path.is_dir() {
             cfg.active_vault_path = None;
-            let _ = save_config(app, &cfg);
+            let _ = save_config(paths, &cfg);
         }
     }
     Ok(cfg)
 }
 
-fn save_config(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {
-    let path = config_path(app)?;
+pub fn save_config(paths: &AppPaths, cfg: &AppConfig) -> Result<(), String> {
+    let path = paths.config_path()?;
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
 }
@@ -126,32 +140,31 @@ fn upsert_recent_vault(cfg: &mut AppConfig, name: String, path: String) {
     cfg.active_vault_path = Some(path);
 }
 
-#[tauri::command]
-pub fn get_app_config(app: AppHandle) -> Result<AppConfig, String> {
-    let cfg = load_config(&app)?;
+pub fn get_app_config(
+    paths: &AppPaths,
+    watcher: &VaultWatcher,
+    sink: &Arc<dyn VaultEventSink>,
+) -> Result<AppConfig, String> {
+    let cfg = load_config(paths)?;
     match cfg.active_vault_path.clone() {
         Some(path) => {
-            let _ = watch_vault(&app, &path);
+            let _ = watch_vault(watcher, &path, sink.clone());
         }
-        None => unwatch_vault(&app),
+        None => unwatch_vault(watcher),
     }
     Ok(cfg)
 }
 
-#[tauri::command]
-pub fn get_default_vault_parent(app: AppHandle) -> Result<String, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("vaults");
+pub fn get_default_vault_parent(paths: &AppPaths) -> Result<String, String> {
+    let dir = paths.data_dir.join("vaults");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().to_string())
 }
 
-#[tauri::command]
 pub fn create_vault(
-    app: AppHandle,
+    paths: &AppPaths,
+    watcher: &VaultWatcher,
+    sink: &Arc<dyn VaultEventSink>,
     name: String,
     parent_dir: Option<String>,
     seed_defaults: Option<bool>,
@@ -163,7 +176,7 @@ pub fn create_vault(
 
     let base_dir = match parent_dir {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-        _ => PathBuf::from(get_default_vault_parent(app.clone())?),
+        _ => PathBuf::from(get_default_vault_parent(paths)?),
     };
 
     let vault_dir = base_dir.join(clean_name);
@@ -180,17 +193,21 @@ pub fn create_vault(
         .to_string_lossy()
         .to_string();
 
-    let mut cfg = load_config(&app)?;
+    let mut cfg = load_config(paths)?;
     upsert_recent_vault(&mut cfg, clean_name.to_string(), canon);
-    save_config(&app, &cfg)?;
+    save_config(paths, &cfg)?;
     if let Some(path) = cfg.active_vault_path.clone() {
-        let _ = watch_vault(&app, &path);
+        let _ = watch_vault(watcher, &path, sink.clone());
     }
     Ok(cfg)
 }
 
-#[tauri::command]
-pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
+pub fn open_vault(
+    paths: &AppPaths,
+    watcher: &VaultWatcher,
+    sink: &Arc<dyn VaultEventSink>,
+    path: String,
+) -> Result<AppConfig, String> {
     let p = PathBuf::from(path.trim());
     if !p.exists() || !p.is_dir() {
         return Err("Selected vault path is not a directory".to_string());
@@ -201,57 +218,55 @@ pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Vault".to_string());
 
-    let mut cfg = load_config(&app)?;
+    let mut cfg = load_config(paths)?;
     upsert_recent_vault(&mut cfg, name, canon.to_string_lossy().to_string());
-    save_config(&app, &cfg)?;
+    save_config(paths, &cfg)?;
     if let Some(path) = cfg.active_vault_path.clone() {
-        let _ = watch_vault(&app, &path);
+        let _ = watch_vault(watcher, &path, sink.clone());
     }
     Ok(cfg)
 }
 
-#[tauri::command]
 pub fn forget_vault(
-    app: AppHandle,
+    paths: &AppPaths,
+    watcher: &VaultWatcher,
     path: String,
     delete_files: Option<bool>,
 ) -> Result<AppConfig, String> {
     if delete_files.unwrap_or(false) {
-        let parent = get_default_vault_parent(app.clone())?;
+        let parent = get_default_vault_parent(paths)?;
         let target = PathBuf::from(&path);
         let parent_path = PathBuf::from(&parent);
         if target.starts_with(&parent_path) && target != parent_path && target.exists() {
             fs::remove_dir_all(&target).map_err(|e| format!("Failed to delete vault: {e}"))?;
         }
     }
-    let mut cfg = load_config(&app)?;
+    let mut cfg = load_config(paths)?;
     cfg.recent_vaults.retain(|vault| vault.path != path);
     if cfg.active_vault_path.as_deref() == Some(path.as_str()) {
         cfg.active_vault_path = None;
-        unwatch_vault(&app);
+        unwatch_vault(watcher);
     }
-    save_config(&app, &cfg)?;
+    save_config(paths, &cfg)?;
     Ok(cfg)
 }
 
-#[tauri::command]
-pub fn close_vault(app: AppHandle) -> Result<AppConfig, String> {
-    let mut cfg = load_config(&app)?;
+pub fn close_vault(paths: &AppPaths, watcher: &VaultWatcher) -> Result<AppConfig, String> {
+    let mut cfg = load_config(paths)?;
     cfg.active_vault_path = None;
-    save_config(&app, &cfg)?;
-    unwatch_vault(&app);
+    save_config(paths, &cfg)?;
+    unwatch_vault(watcher);
     Ok(cfg)
 }
 
-#[tauri::command]
 pub fn configure_sync_onboarding(
-    app: AppHandle,
+    paths: &AppPaths,
     enabled: bool,
     device_name: Option<String>,
     avatar_id: Option<String>,
     invite_ticket: Option<String>,
 ) -> Result<AppConfig, String> {
-    let mut cfg = load_config(&app)?;
+    let mut cfg = load_config(paths)?;
     cfg.sync.enabled = enabled;
     cfg.sync.onboarding_completed = true;
     if let Some(name) = device_name {
@@ -278,7 +293,7 @@ pub fn configure_sync_onboarding(
             });
         }
     }
-    save_config(&app, &cfg)?;
+    save_config(paths, &cfg)?;
     Ok(cfg)
 }
 
@@ -364,7 +379,6 @@ fn vault_settings_path(vault_path: &str) -> Result<PathBuf, String> {
     Ok(meta_dir.join("settings.json"))
 }
 
-#[tauri::command]
 pub fn read_vault_settings(vault_path: String) -> Result<VaultSettings, String> {
     let path = vault_settings_path(&vault_path)?;
     if !path.exists() {
@@ -377,15 +391,16 @@ pub fn read_vault_settings(vault_path: String) -> Result<VaultSettings, String> 
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub fn write_vault_settings(
-    app: tauri::AppHandle,
+    hooks: Option<&SyncHooks>,
     vault_path: String,
     settings: VaultSettings,
 ) -> Result<(), String> {
     let path = vault_settings_path(&vault_path)?;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())?;
-    crate::collab::notify_fs_change(&app, &vault_path);
+    if let Some(hooks) = hooks {
+        crate::collab::notify_fs_change(&hooks.engine, &hooks.host, &vault_path);
+    }
     Ok(())
 }

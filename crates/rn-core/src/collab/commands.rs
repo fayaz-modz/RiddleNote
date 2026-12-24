@@ -1,44 +1,29 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::host::CollabHost;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_lite::StreamExt;
-use iroh::endpoint::Connection;
-use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobsProtocol;
-use iroh_docs::protocol::Docs;
-use iroh_gossip::api::{Event as GossipEvent, GossipSender};
-use iroh_gossip::net::Gossip;
-use tauri::{AppHandle, Emitter, Manager, State};
+use iroh::EndpointId;
 use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, StateVector, Transact};
 
-use super::crdt::{
-    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
-    new_device_doc, seed_client_id, seed_doc_if_empty,
-};
 use super::json_crdt::is_json_rel_path;
-use super::docs_sync::{add_local_delete_tombstone, PREFIX_CRDT};
 use super::paths::*;
 use super::crdt;
 use super::store::*;
 use super::types::*;
 use super::{
-    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
-    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
-    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+    clear_removed_trusted, parse_invite,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine,
 };
 
-#[tauri::command]
 pub async fn collab_get_state(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     device_name: Option<String>,
     avatar_id: Option<String>,
@@ -55,7 +40,7 @@ pub async fn collab_get_state(
         }
     }
 
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let local_name_now = engine.inner.local_device_name.read().await.clone();
     if !local_name_now.trim().is_empty() {
         if let Ok(mut state) = load_collab_file(&vault_path) {
@@ -77,12 +62,12 @@ pub async fn collab_get_state(
             }
         }
     }
-    engine.start_background_loop(&app);
+    engine.start_background_loop(&host);
 
     let eng_c = engine.inner.clone();
-    let app_c = app.clone();
+    let app_c = host.clone();
     let vp_c = vault_path.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::spawn(async move {
         let eng = CollabEngine { inner: eng_c };
         eng.ensure_all_shares_ready(&app_c, &vp_c).await;
     });
@@ -93,15 +78,14 @@ pub async fn collab_get_state(
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_save_share(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     mut share: ShareEntry,
 ) -> Result<CollabStateResponse, String> {
     *engine.inner.active_vault.write().await = Some(vault_path.clone());
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let local_name_now = engine.inner.local_device_name.read().await.clone();
     if !local_name_now.trim().is_empty() {
         if let Ok(mut state) = load_collab_file(&vault_path) {
@@ -123,7 +107,7 @@ pub async fn collab_save_share(
             }
         }
     }
-    engine.start_background_loop(&app);
+    engine.start_background_loop(&host);
 
     if share.topic_id.trim().is_empty() {
         share.topic_id = deterministic_topic_hex(&share.id);
@@ -177,11 +161,11 @@ pub async fn collab_save_share(
     save_collab_file(&vault_path, &state)?;
 
     if share.owner_node_id == node.node_id_str {
-        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &share.id).await {
+        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &share.id).await {
             let _ = engine
                 .publish_members_manifest(&doc, node.my_author, &updated_share)
                 .await;
-            let _ = engine.ensure_topic_sender(&app, &updated_share).await;
+            let _ = engine.ensure_topic_sender(&host, &updated_share).await;
         }
         for peer_id in removed_peers {
             if let Ok(peer_ep) = peer_id.parse::<EndpointId>() {
@@ -190,13 +174,13 @@ pub async fn collab_save_share(
                     share_id: share.id.clone(),
                     owner_node_id: node.node_id_str.clone(),
                 };
-                tauri::async_runtime::spawn(async move {
+                crate::spawn(async move {
                     let _ = CollabEngine::send_request_with_timeout(&node_c, peer_ep, &req, 5_000)
                         .await;
                 });
             }
         }
-    } else if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &share.id).await {
+    } else if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &share.id).await {
         for peer in &added_peers {
             let _ = engine
                 .publish_member_add(&doc, node.my_author, &updated_share.id, peer, &node.node_id_str)
@@ -211,10 +195,10 @@ pub async fn collab_save_share(
     }
 
     let eng_c = engine.inner.clone();
-    let app_c = app.clone();
+    let app_c = host.clone();
     let vp_c = vault_path.clone();
     let sid_c = share.id.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::spawn(async move {
         let eng = CollabEngine { inner: eng_c };
         let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
     });
@@ -222,18 +206,17 @@ pub async fn collab_save_share(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_delete_share(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let mut state = load_collab_file(&vault_path)?;
     if let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() {
         if share.owner_node_id == node.node_id_str {
@@ -245,7 +228,7 @@ pub async fn collab_delete_share(
                             share_id: share.id.clone(),
                             owner_node_id: node.node_id_str.clone(),
                         };
-                        tauri::async_runtime::spawn(async move {
+                        crate::spawn(async move {
                             let _ = CollabEngine::send_request_with_timeout(
                                 &node_c,
                                 peer_ep,
@@ -281,14 +264,13 @@ pub async fn collab_delete_share(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_request_join(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     invite: String,
     device_name: String,
@@ -297,7 +279,7 @@ pub async fn collab_request_join(
     if !device_name.trim().is_empty() {
         *engine.inner.local_device_name.write().await = device_name.trim().to_string();
     }
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let payload = parse_invite(&invite)?;
     let inviter_node_id = if payload.inviter_node_id.trim().is_empty() {
         payload.owner_node_id.clone()
@@ -392,36 +374,34 @@ pub async fn collab_request_join(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_join_status(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     device_name: String,
 ) -> Result<CollabStateResponse, String> {
     if !device_name.trim().is_empty() {
         *engine.inner.local_device_name.write().await = device_name.trim().to_string();
     }
-    let node = engine.ensure_node(&app).await?;
-    engine.poll_outgoing_joins(&app, &vault_path).await;
+    let node = engine.ensure_node(&host).await?;
+    engine.poll_outgoing_joins(&host, &vault_path).await;
     engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await
 }
 
-#[tauri::command]
 pub async fn collab_respond_join(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     request_id: String,
     accept: bool,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let mut state = load_collab_file(&vault_path)?;
     let Some(idx) = state.pending_requests.iter().position(|r| r.id == request_id) else {
         return Err("Join request not found".to_string());
@@ -457,7 +437,7 @@ pub async fn collab_respond_join(
         save_collab_file(&vault_path, &state)?;
 
         if let Ok((doc, updated_share)) = engine
-            .ensure_share_doc(&app, &vault_path, &req_item.share_id)
+            .ensure_share_doc(&host, &vault_path, &req_item.share_id)
             .await
         {
             let is_owner = updated_share.owner_node_id == node.node_id_str
@@ -485,7 +465,7 @@ pub async fn collab_respond_join(
                     let _ = doc.start_sync(addrs).await;
                 }
             }
-            let _ = engine.ensure_topic_sender(&app, &updated_share).await;
+            let _ = engine.ensure_topic_sender(&host, &updated_share).await;
 
             if let Ok(peer_ep) = req_item.requester_node_id.parse::<EndpointId>() {
                 let true_owner_id = if updated_share.owner_node_id.is_empty() {
@@ -508,7 +488,7 @@ pub async fn collab_respond_join(
                     peers: updated_share.peers.clone(),
                 };
                 let node_c = node.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::spawn(async move {
                     let _ = CollabEngine::send_request_with_timeout(&node_c, peer_ep, &notify, 8_000)
                         .await;
                 });
@@ -516,10 +496,10 @@ pub async fn collab_respond_join(
         }
 
         let eng_c = engine.inner.clone();
-        let app_c = app.clone();
+        let app_c = host.clone();
         let vp_c = vault_path.clone();
         let sid_c = req_item.share_id.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::spawn(async move {
             let eng = CollabEngine { inner: eng_c };
             let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
         });
@@ -530,21 +510,20 @@ pub async fn collab_respond_join(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_mount_share(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
     local_path: String,
     supersede_share_ids: Option<Vec<String>>,
     target_vault_path: Option<String>,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let clean_mount = clean_rel(&local_path);
     let mut state = load_collab_file(&vault_path)?;
 
@@ -578,12 +557,12 @@ pub async fn collab_mount_share(
         save_collab_file(dest_vault, &dest_state)?;
 
         *engine.inner.active_vault.write().await = Some(dest_vault.to_string());
-        engine.ensure_all_shares_ready(&app, dest_vault).await;
-        let _ = engine.sync_share_internal(&app, dest_vault, &share_id).await;
+        engine.ensure_all_shares_ready(&host, dest_vault).await;
+        let _ = engine.sync_share_internal(&host, dest_vault, &share_id).await;
         let resp = engine
             .state_response_full(dest_vault, &node.node_id_str)
             .await?;
-        let _ = app.emit("collab-state-changed", resp.clone());
+        let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
         return Ok(resp);
     }
 
@@ -606,23 +585,22 @@ pub async fn collab_mount_share(
     }
     save_collab_file(&vault_path, &state)?;
 
-    let _ = engine.sync_share_internal(&app, &vault_path, &share_id).await;
+    let _ = engine.sync_share_internal(&host, &vault_path, &share_id).await;
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_set_open_file(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     rel_path: String,
 ) -> Result<(), String> {
     *engine.inner.active_vault.write().await = Some(vault_path.clone());
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let state = load_collab_file(&vault_path)?;
     let prev_shares: Vec<String> = {
         let presence = engine.inner.presence.lock().await;
@@ -669,29 +647,28 @@ pub async fn collab_set_open_file(
     for old_sid in prev_shares {
         if !active_shares.iter().any(|(sid, _)| sid == &old_sid) {
             engine
-                .broadcast_presence(&app, &vault_path, &old_sid, "")
+                .broadcast_presence(&host, &vault_path, &old_sid, "")
                 .await;
         }
     }
     for (share_id, rel) in active_shares {
         engine
-            .broadcast_presence(&app, &vault_path, &share_id, &rel)
+            .broadcast_presence(&host, &vault_path, &share_id, &rel)
             .await;
     }
     Ok(())
 }
 
-#[tauri::command]
 pub async fn collab_open_doc(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
     share_rel_path: String,
     seed_content: String,
 ) -> Result<CollabDocInit, String> {
     let clean_p = clean_rel(&share_rel_path);
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let file_state = load_collab_file(&vault_path)?;
     let share = file_state.shares.iter().find(|s| s.id == share_id).cloned();
 
@@ -700,12 +677,12 @@ pub async fn collab_open_doc(
     let mut peer_had_doc = false;
 
     if let Some(ref s) = share {
-        let _ = engine.ensure_topic_sender(&app, s).await;
-        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &share_id).await
+        let _ = engine.ensure_topic_sender(&host, s).await;
+        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &share_id).await
         {
             iroh_doc_updates = engine
                 .authorized_crdt_updates_for_path(
-                    &app,
+                    &host,
                     &doc,
                     &updated_share,
                     node.my_author,
@@ -815,7 +792,7 @@ pub async fn collab_open_doc(
             .await
             .insert(share_id.clone(), clean_p.clone());
         engine
-            .broadcast_presence(&app, &vault_path, &share_id, &clean_p)
+            .broadcast_presence(&host, &vault_path, &share_id, &clean_p)
             .await;
     }
     Ok(CollabDocInit {
@@ -824,17 +801,16 @@ pub async fn collab_open_doc(
     })
 }
 
-#[tauri::command]
 pub async fn collab_send_doc_update(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     rel_path: String,
     share_id: String,
     update_b64: String,
 ) -> Result<(), String> {
     let clean_p = clean_rel(&rel_path);
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     match BASE64.decode(&update_b64) {
         Ok(bytes) => {
             let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
@@ -861,14 +837,13 @@ pub async fn collab_send_doc_update(
         sender_id: node.node_id_str.clone(),
         update_b64,
     };
-    engine.broadcast_live_message(&app, share, msg).await;
+    engine.broadcast_live_message(&host, share, msg).await;
     Ok(())
 }
 
-#[tauri::command]
 pub async fn collab_ack_disk_saved(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
     rel_path: String,
@@ -876,7 +851,7 @@ pub async fn collab_ack_disk_saved(
 ) -> Result<(), String> {
     let clean_p = clean_rel(&rel_path);
     let node_id = engine
-        .ensure_node(&app)
+        .ensure_node(&host)
         .await
         .map(|n| n.node_id_str.clone())
         .unwrap_or_default();
@@ -889,10 +864,9 @@ pub async fn collab_ack_disk_saved(
     Ok(())
 }
 
-#[tauri::command]
 pub async fn collab_send_awareness(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     rel_path: String,
     share_id: String,
@@ -903,21 +877,20 @@ pub async fn collab_send_awareness(
     let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
         return Ok(());
     };
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let msg = GossipMessage::Awareness {
         share_id,
         rel_path: clean_p,
         sender_id: node.node_id_str.clone(),
         update_b64,
     };
-    engine.broadcast_live_message(&app, share, msg).await;
+    engine.broadcast_live_message(&host, share, msg).await;
     Ok(())
 }
 
-#[tauri::command]
 pub async fn collab_send_live_preview(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     rel_path: String,
     share_id: String,
@@ -928,21 +901,20 @@ pub async fn collab_send_live_preview(
     let Some(share) = file_state.shares.iter().find(|s| s.id == share_id) else {
         return Ok(());
     };
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let msg = GossipMessage::LivePreview {
         share_id,
         rel_path: clean_p,
         sender_id: node.node_id_str.clone(),
         payload_json,
     };
-    engine.send_live_preview(&app, share, msg).await;
+    engine.send_live_preview(&host, share, msg).await;
     Ok(())
 }
 
-#[tauri::command]
 pub async fn collab_send_db_cursor(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     rel_path: String,
     table_id: String,
@@ -950,7 +922,7 @@ pub async fn collab_send_db_cursor(
     column_id: Option<String>,
     seq: Option<u64>,
 ) -> Result<(), String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let state = load_collab_file(&vault_path)?;
     let clean_p = clean_rel(&rel_path);
     let sender_name = engine.inner.local_device_name.read().await.clone();
@@ -967,15 +939,14 @@ pub async fn collab_send_db_cursor(
                 column_id: column_id.clone(),
                 seq,
             };
-            engine.broadcast_live_message(&app, share, msg).await;
+            engine.broadcast_live_message(&host, share, msg).await;
         }
     }
     Ok(())
 }
 
-#[tauri::command]
 pub async fn collab_debug_stats(
-    engine: State<'_, CollabEngine>,
+    engine: &CollabEngine,
 ) -> Result<serde_json::Value, String> {
     let topics_count = engine.inner.topics.lock().await.len();
     let neighbors_count: usize = engine
@@ -1003,10 +974,9 @@ pub async fn collab_debug_stats(
     }))
 }
 
-#[tauri::command]
 pub async fn collab_sync_now(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
 ) -> Result<CollabSyncResult, String> {
@@ -1027,21 +997,21 @@ pub async fn collab_sync_now(
         .inner
         .sync_now_depth
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _sync_guard = SyncNowGuard(engine.inner().clone());
+    let _sync_guard = SyncNowGuard(engine.clone());
     engine
-        .emit_sync_status(&app, "indexing", 0, 0, 0, "Refreshing network & peers…".to_string())
+        .emit_sync_status(&host, "indexing", 0, 0, 0, "Refreshing network & peers…".to_string())
         .await;
-    if let Ok(node) = engine.ensure_node(&app).await {
+    if let Ok(node) = engine.ensure_node(&host).await {
         node.endpoint.network_change().await;
     }
-    engine.ping_all_peers(&app, &vault_path).await;
+    engine.ping_all_peers(&host, &vault_path).await;
     if let Ok(state) = load_collab_file(&vault_path) {
         if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
-            engine.force_rejoin_share(&app, share).await;
+            engine.force_rejoin_share(&host, share).await;
         }
     }
     let mut local_res = engine
-        .rescan_and_sync_share(&app, &vault_path, &share_id)
+        .rescan_and_sync_share(&host, &vault_path, &share_id)
         .await?;
     append_sync_log(
         &vault_path,
@@ -1058,7 +1028,7 @@ pub async fn collab_sync_now(
     let mut contacted_peers = 0usize;
     let mut acked_peers = 0usize;
     let mut offline_peers: Vec<String> = Vec::new();
-    if let Ok(node) = engine.ensure_node(&app).await {
+    if let Ok(node) = engine.ensure_node(&host).await {
         if let Ok(state) = load_collab_file(&vault_path) {
             if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
                 let peers = CollabEngine::peer_ids_for_share(share, &node.node_id_str);
@@ -1066,7 +1036,7 @@ pub async fn collab_sync_now(
                 if contacted_peers > 0 {
                     engine
                         .emit_sync_status(
-                            &app,
+                            &host,
                             "syncing",
                             0,
                             0,
@@ -1081,13 +1051,13 @@ pub async fn collab_sync_now(
                 );
                 let mut tasks = Vec::new();
                 for peer_ep in peers {
-                    let eng_c = engine.inner().clone();
+                    let eng_c = engine.clone();
                     let node_c = node.clone();
                     let sid = share_id.clone();
                     let peer_label = peer_ep.to_string();
                     tasks.push((
                         peer_label,
-                        tauri::async_runtime::spawn(async move {
+                        crate::spawn(async move {
                             let req = SyncWireRequest::SyncTrigger { share_id: sid };
                             eng_c
                                 .send_request_with_timeout_pooled(&node_c, peer_ep, &req, 6_000)
@@ -1163,10 +1133,10 @@ pub async fn collab_sync_now(
     // Pull any new files/edits that online peers discovered and published during SyncTrigger.
     if contacted_peers > 0 && (acked_peers > 0 || local_res.peers_contacted > 0) {
         engine
-            .emit_sync_status(&app, "syncing", 0, 0, 0, "Pulling updates from peers…".to_string())
+            .emit_sync_status(&host, "syncing", 0, 0, 0, "Pulling updates from peers…".to_string())
             .await;
         if let Ok(follow_up) = engine
-            .sync_share_internal(&app, &vault_path, &share_id)
+            .sync_share_internal(&host, &vault_path, &share_id)
             .await
         {
             append_sync_log(
@@ -1211,7 +1181,7 @@ pub async fn collab_sync_now(
     local_res.peers_contacted = local_res.peers_contacted.max(acked_peers);
 
     if local_res.errors.is_empty() {
-        engine.gc_share_databases(&app, &vault_path, &share_id).await;
+        engine.gc_share_databases(&host, &vault_path, &share_id).await;
     }
 
     let total_done = local_res.updated_files.len()
@@ -1224,12 +1194,12 @@ pub async fn collab_sync_now(
     };
     if !local_res.errors.is_empty() {
         engine
-            .emit_sync_status(&app, "error", 0, total_done, total_done, local_res.errors[0].clone())
+            .emit_sync_status(&host, "error", 0, total_done, total_done, local_res.errors[0].clone())
             .await;
     } else if !local_res.conflict_files.is_empty() {
         engine
             .emit_sync_status(
-                &app,
+                &host,
                 "conflict",
                 0,
                 total_done,
@@ -1240,7 +1210,7 @@ pub async fn collab_sync_now(
     } else if contacted_peers > 0 && acked_peers == 0 && !offline_peers.is_empty() {
         engine
             .emit_sync_status(
-                &app,
+                &host,
                 "offline",
                 0,
                 total_done,
@@ -1260,7 +1230,7 @@ pub async fn collab_sync_now(
             format!("Up to date{offline_note}")
         };
         engine
-            .emit_sync_status(&app, "idle", 0, total_done, total_done, msg)
+            .emit_sync_status(&host, "idle", 0, total_done, total_done, msg)
             .await;
     }
 
@@ -1275,6 +1245,6 @@ pub async fn collab_sync_now(
             local_res.errors
         ),
     );
-    let _ = app.emit("collab-sync-result", local_res.clone());
+    let _ = host.emit_event("collab-sync-result", serde_json::to_value(local_res.clone()).unwrap_or(serde_json::Value::Null));
     Ok(local_res)
 }

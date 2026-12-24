@@ -1,38 +1,32 @@
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::str::FromStr;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_lite::StreamExt as _;
 use iroh::{EndpointAddr, EndpointId, PublicKey, SecretKey, Signature};
-use iroh_blobs::api::blobs::ImportMode;
 use iroh_blobs::Hash as BlobHash;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::Doc as IrohDoc;
 use iroh_docs::engine::LiveEvent;
 use iroh_docs::store::{DownloadPolicy, Query};
 use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
-use tauri::{AppHandle, Emitter};
 
 use super::crdt::{
-    apply_text_diff, apply_updates, doc_full_state, doc_is_empty_sv, doc_text, new_device_doc,
-    seed_doc_if_empty,
+    doc_full_state, doc_is_empty_sv,
 };
-use super::paths::{clean_rel, share_base_dir, share_rel_to_vault_rel};
-use super::host::{CollabHost, TauriCollabHost};
+use super::host::CollabHost;
 use super::store::{
-    collect_share_files, conflict_duplicate_rel_path, is_authorized_for_path, is_text_rel_path,
-    load_collab_file, load_docs_sync_state, merge_json_settings,
+    is_authorized_for_path,
+    load_collab_file, load_docs_sync_state,
     now_unix_secs, save_collab_file, save_docs_sync_state, share_peer_set,
 };
 use super::types::{
-    CollabFileState, CollabSyncResult, DeleteTombstoneStatus, DocDeleteAck, DocDeleteOp,
-    DocMemberAddOp, DocMembersManifest, DocRenameOp, DocsSyncLocalState, IncomingDeleteNotice,
-    LocalDeleteTombstone, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
-    SyncWireRequest, TrustedDevice,
+    CollabFileState, DocDeleteAck, DocDeleteOp,
+    DocMemberAddOp, DocMembersManifest, DocRenameOp, DocsSyncLocalState, ShareEntry, SharePeerPermission, SignedAuthorClaim,
+    SyncWireRequest,
 };
-use super::is_share_pending_mount;
 use super::CollabEngine;
 
 pub(super) const KEY_MEMBERS: &[u8] = b"__meta__/members.json";
@@ -118,17 +112,17 @@ pub(super) fn all_member_addrs(share: &ShareEntry, local_node_id: &str) -> Vec<E
 impl CollabEngine {
     pub(crate) async fn ensure_share_doc(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
     ) -> Result<(IrohDoc, ShareEntry), String> {
-        self.ensure_share_doc_with_host(&TauriCollabHost(app.clone()), vault_path, share_id)
+        self.ensure_share_doc_with_host(host, vault_path, share_id)
             .await
     }
 
     pub(crate) async fn ensure_share_doc_with_host(
         &self,
-        host: &dyn CollabHost,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
     ) -> Result<(IrohDoc, ShareEntry), String> {
@@ -277,9 +271,7 @@ impl CollabEngine {
             subs.insert((vault_path.to_string(), share.id.clone()))
         };
         if first_subscribe {
-            if let Some(app) = host.tauri_app() {
-                self.spawn_doc_subscription(app, vault_path, &share.id, &doc);
-            }
+            self.spawn_doc_subscription(host, vault_path, &share.id, &doc);
         }
 
         if first_subscribe {
@@ -372,18 +364,18 @@ impl CollabEngine {
 
     fn spawn_doc_subscription(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
         doc: &IrohDoc,
     ) {
         let engine = self.clone();
-        let app_clone = app.clone();
+        let app_clone = host.clone();
         let vp = vault_path.to_string();
         let sid = share_id.to_string();
         let doc = doc.clone();
 
-        tokio::spawn(async move {
+        crate::spawn(async move {
             let Ok(mut stream) = doc.subscribe().await else {
                 engine
                     .inner
@@ -453,14 +445,14 @@ impl CollabEngine {
         });
     }
 
-    pub(crate) async fn read_entry_bytes(&self, app: &AppHandle, entry: &Entry) -> Option<Vec<u8>> {
-        self.read_entry_bytes_with_host(&TauriCollabHost(app.clone()), entry)
+    pub(crate) async fn read_entry_bytes(&self, host: &Arc<dyn CollabHost>, entry: &Entry) -> Option<Vec<u8>> {
+        self.read_entry_bytes_with_host(host, entry)
             .await
     }
 
     pub(crate) async fn read_entry_bytes_with_host(
         &self,
-        host: &dyn CollabHost,
+        host: &Arc<dyn CollabHost>,
         entry: &Entry,
     ) -> Option<Vec<u8>> {
         let node = self.ensure_node_with_host(host).await.ok()?;
@@ -479,7 +471,7 @@ impl CollabEngine {
 
     pub(crate) async fn read_entry_bytes_or_fetch(
         &self,
-        host: &dyn CollabHost,
+        host: &Arc<dyn CollabHost>,
         entry: &Entry,
         peer_ids: &[EndpointId],
     ) -> Result<Vec<u8>, String> {
@@ -489,7 +481,7 @@ impl CollabEngine {
 
     pub(crate) async fn read_entry_bytes_or_fetch_timeout(
         &self,
-        host: &dyn CollabHost,
+        host: &Arc<dyn CollabHost>,
         entry: &Entry,
         peer_ids: &[EndpointId],
         timeout_ms: u64,
@@ -540,7 +532,7 @@ impl CollabEngine {
 
     pub(crate) async fn authorized_crdt_updates_for_path(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         doc: &IrohDoc,
         share: &ShareEntry,
         my_author: AuthorId,
@@ -553,7 +545,7 @@ impl CollabEngine {
             author_to_node.insert(owner_auth, share.owner_node_id.clone());
         }
         for entry in self.read_entries_with_prefix(doc, PREFIX_AUTHOR).await {
-            if let Some(bytes) = self.read_entry_bytes(app, &entry).await {
+            if let Some(bytes) = self.read_entry_bytes(host, &entry).await {
                 if let Ok(claim) = serde_json::from_slice::<SignedAuthorClaim>(&bytes) {
                     if claim.author_id == entry.author().to_string()
                         && verify_author_claim(&share.id, &claim)
@@ -577,7 +569,7 @@ impl CollabEngine {
             if !is_authorized_for_path(share, sender_node, clean_p, true) {
                 continue;
             }
-            if let Some(bytes) = self.read_entry_bytes(app, &entry).await {
+            if let Some(bytes) = self.read_entry_bytes(host, &entry).await {
                 if !bytes.is_empty() {
                     updates.push(bytes);
                 }
@@ -603,7 +595,7 @@ impl CollabEngine {
     }
 
     /// Flush all open `yrs::Doc` states that have un-published edits into `iroh-docs`.
-    pub(crate) async fn flush_dirty_crdt_docs(&self, app: &AppHandle) {
+    pub(crate) async fn flush_dirty_crdt_docs(&self, host: &Arc<dyn CollabHost>) {
         let now = now_unix_secs();
         let presence_snapshot = self.inner.presence.lock().await.clone();
         let dirty: Vec<((String, String, String), yrs::Doc)> = {
@@ -620,10 +612,10 @@ impl CollabEngine {
             })
         };
         for ((vault_path, share_id, rel_path), ydoc) in dirty {
-            let Ok((doc, share)) = self.ensure_share_doc(app, &vault_path, &share_id).await else {
+            let Ok((doc, share)) = self.ensure_share_doc(host, &vault_path, &share_id).await else {
                 continue;
             };
-            let Ok(node) = self.ensure_node(app).await else {
+            let Ok(node) = self.ensure_node(host).await else {
                 continue;
             };
             let local_id = node.node_id_str.clone();
@@ -698,15 +690,15 @@ impl CollabEngine {
 
     pub(crate) async fn publish_delete_op(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share: &ShareEntry,
         op: &DocDeleteOp,
     ) {
-        let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, &share.id).await else {
+        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await else {
             return;
         };
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         if !is_authorized_for_path(share, &node.node_id_str, &op.rel_path, true) {
@@ -723,7 +715,7 @@ impl CollabEngine {
         if !addrs.is_empty() {
             let _ = doc.start_sync(addrs).await;
         }
-        let _ = self.reconcile_share_doc(app, vault_path, &share.id).await;
+        let _ = self.reconcile_share_doc(host, vault_path, &share.id).await;
     }
 
     /// Delete this device's own CRDT/blob entries for a path (or directory).
@@ -775,16 +767,16 @@ impl CollabEngine {
     /// so we do not republish the deleted file back to the space later.
     pub(crate) async fn erase_own_path_entries(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
         rel_path: &str,
         is_dir: bool,
     ) {
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
-        let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, share_id).await else {
+        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, share_id).await else {
             return;
         };
         let _ = self
@@ -794,16 +786,16 @@ impl CollabEngine {
 
     pub(crate) async fn publish_delete_ack(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share: &ShareEntry,
         sender_node_id: &str,
         ack: &DocDeleteAck,
     ) {
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
-        if let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, &share.id).await {
+        if let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await {
             if let Ok(bytes) = serde_json::to_vec(ack) {
                 let key = format!("{PREFIX_DELETE_ACK}{}/{}", ack.op_id, ack.peer_node_id);
                 let _ = doc.set_bytes(node.my_author, key.into_bytes(), bytes).await;
@@ -821,7 +813,7 @@ impl CollabEngine {
 
     pub(crate) async fn erase_own_delete_op(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
         op_id: &str,
@@ -829,10 +821,10 @@ impl CollabEngine {
         if op_id.is_empty() {
             return;
         }
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
-        let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, share_id).await else {
+        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, share_id).await else {
             return;
         };
         let key = format!("{PREFIX_DELETE}{op_id}");
@@ -841,15 +833,15 @@ impl CollabEngine {
 
     pub(crate) async fn publish_rename_op(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share: &ShareEntry,
         op: &DocRenameOp,
     ) {
-        let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, &share.id).await else {
+        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await else {
             return;
         };
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         if !is_authorized_for_path(share, &node.node_id_str, &op.old_path, true)
@@ -878,6 +870,6 @@ impl CollabEngine {
         if !addrs.is_empty() {
             let _ = doc.start_sync(addrs).await;
         }
-        let _ = self.reconcile_share_doc(app, vault_path, &share.id).await;
+        let _ = self.reconcile_share_doc(host, vault_path, &share.id).await;
     }
 }

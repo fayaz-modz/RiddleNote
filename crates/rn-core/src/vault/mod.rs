@@ -12,7 +12,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::Arc;
+
+use crate::collab::host::CollabHost;
+use crate::SyncHooks;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,18 +73,28 @@ fn is_asset_style_path(path: &str) -> bool {
 
 /// Keep a recursive filesystem watcher pointed at the active vault and emit
 /// `vault-fs-changed` so the UI can refresh when files change outside the app.
-pub fn watch_vault(app: &AppHandle, vault_path: &str) -> Result<(), String> {
-    let state = app.state::<VaultWatcher>();
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+/// Host sink for watcher notifications. The Tauri shell emits into the
+/// webview and forwards external changes to the sync engine; the daemon
+/// broadcasts to WebSocket clients and does the same forwarding.
+pub trait VaultEventSink: Send + Sync {
+    fn emit(&self, event: &str, payload: serde_json::Value);
+    fn on_external_change(&self, vault_path: &str, paths: &[String]);
+}
+
+pub fn watch_vault(
+    watcher: &VaultWatcher,
+    vault_path: &str,
+    sink: Arc<dyn VaultEventSink>,
+) -> Result<(), String> {
+    let mut guard = watcher.inner.lock().map_err(|e| e.to_string())?;
 
     if guard.as_ref().map(|(path, _)| path.as_str()) == Some(vault_path) {
         return Ok(());
     }
     *guard = None;
 
-    let app_handle = app.clone();
     let watched_vp = vault_path.to_string();
-    let mut watcher = notify::recommended_watcher(
+    let mut notify_watcher = notify::recommended_watcher(
         move |res: Result<notify::Event, notify::Error>| {
             let Ok(event) = res else { return };
             if !matches!(
@@ -98,39 +111,39 @@ pub fn watch_vault(app: &AppHandle, vault_path: &str) -> Result<(), String> {
                 .map(|p| p.to_string_lossy().to_string())
                 .collect();
             if paths.iter().any(|p| is_asset_style_path(p)) {
-                let _ = app_handle.emit("vault-assets-changed", &paths);
+                sink.emit("vault-assets-changed", serde_json::json!(paths));
             }
             if !paths.is_empty() && paths.iter().all(|p| is_metadata_path(p)) {
                 return;
             }
-            let _ = app_handle.emit("vault-fs-changed", &paths);
+            sink.emit("vault-fs-changed", serde_json::json!(paths));
             let external_change = paths.iter().any(|p| {
                 !is_metadata_path(p)
                     && !is_recently_written_locally(Path::new(p), std::time::Duration::from_secs(3))
             });
             if external_change {
-                crate::collab::notify_fs_change(&app_handle, &watched_vp);
+                sink.on_external_change(&watched_vp, &paths);
             }
         },
     )
     .map_err(|e| e.to_string())?;
 
-    watcher
+    notify_watcher
         .watch(Path::new(vault_path), RecursiveMode::Recursive)
         .map_err(|e| e.to_string())?;
 
-    *guard = Some((vault_path.to_string(), watcher));
+    *guard = Some((vault_path.to_string(), notify_watcher));
     Ok(())
 }
 
-pub(super) fn unwatch_vault(app: &AppHandle) {
-    if let Ok(mut guard) = app.state::<VaultWatcher>().inner.lock() {
+pub fn unwatch_vault(watcher: &VaultWatcher) {
+    if let Ok(mut guard) = watcher.inner.lock() {
         *guard = None;
     }
 }
 
 
-pub(crate) fn resolve_scoped_path(vault_root: &str, rel_path: &str) -> Result<PathBuf, String> {
+pub fn resolve_scoped_path(vault_root: &str, rel_path: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(vault_root)
         .canonicalize()
         .map_err(|e| format!("Invalid vault root: {e}"))?;
@@ -220,7 +233,6 @@ fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<VaultEntry>) -> Result
     Ok(())
 }
 
-#[tauri::command]
 pub fn list_vault_tree(vault_path: String) -> Result<Vec<VaultEntry>, String> {
     let root = PathBuf::from(&vault_path)
         .canonicalize()
@@ -230,13 +242,11 @@ pub fn list_vault_tree(vault_path: String) -> Result<Vec<VaultEntry>, String> {
     Ok(entries)
 }
 
-#[tauri::command]
 pub fn read_vault_file(vault_path: String, rel_path: String) -> Result<String, String> {
     let target = resolve_scoped_path(&vault_path, &rel_path)?;
     fs::read_to_string(target).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Result<String, String> {
     let target = resolve_scoped_path(&vault_path, &rel_path)?;
     let bytes = fs::read(&target).map_err(|e| e.to_string())?;
@@ -267,7 +277,6 @@ pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Resul
     Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
 }
 
-#[tauri::command]
 pub fn list_vault_fonts(vault_path: String) -> Result<Vec<VaultFontEntry>, String> {
     let root = PathBuf::from(&vault_path)
         .canonicalize()
@@ -339,12 +348,10 @@ fn list_vault_css_dir(vault_path: &str, subdir: &str) -> Result<Vec<VaultCssEntr
     Ok(out)
 }
 
-#[tauri::command]
 pub fn list_vault_themes(vault_path: String) -> Result<Vec<VaultCssEntry>, String> {
     list_vault_css_dir(&vault_path, "themes")
 }
 
-#[tauri::command]
 pub fn list_vault_snippets(vault_path: String) -> Result<Vec<VaultCssEntry>, String> {
     list_vault_css_dir(&vault_path, "snippets")
 }
@@ -387,7 +394,6 @@ pub(crate) fn is_recently_written_locally(path: &Path, within: Duration) -> bool
         .unwrap_or(false)
 }
 
-#[tauri::command]
 pub fn write_vault_file(
     vault_path: String,
     rel_path: String,
@@ -403,7 +409,6 @@ pub fn write_vault_file(
     res
 }
 
-#[tauri::command]
 pub fn write_vault_binary_file(
     vault_path: String,
     rel_path: String,
@@ -419,9 +424,8 @@ pub fn write_vault_binary_file(
     res
 }
 
-#[tauri::command]
 pub fn create_vault_entry(
-    app: AppHandle,
+    hooks: Option<&SyncHooks>,
     vault_path: String,
     rel_path: String,
     is_dir: bool,
@@ -448,7 +452,9 @@ pub fn create_vault_entry(
         mark_recent_local_write(&target);
         fs::write(&target, initial).map_err(|e| e.to_string())?;
     }
-    crate::collab::notify_local_create(&app, &vault_path, &rel_path, is_dir);
+    if let Some(hooks) = hooks {
+        crate::collab::notify_local_create(&hooks.engine, &hooks.host, &vault_path, &rel_path, is_dir);
+    }
     Ok(())
 }
 
@@ -469,9 +475,8 @@ fn dedupe_top_level_paths(paths: &[String]) -> Vec<String> {
     top
 }
 
-#[tauri::command]
 pub async fn delete_vault_entry(
-    app: AppHandle,
+    hooks: Option<&SyncHooks>,
     vault_path: String,
     rel_path: String,
 ) -> Result<(), String> {
@@ -484,18 +489,20 @@ pub async fn delete_vault_entry(
         fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
     } else {
         if rel_path.to_lowercase().ends_with(".rdb") {
-            app.state::<crate::database::DatabasePool>()
-                .evict(&target.to_string_lossy().replace('\\', "/"));
+            if let Some(pool) = hooks.and_then(|h| h.host.database_pool()) {
+                pool.evict(&target.to_string_lossy().replace('\\', "/"));
+            }
         }
         fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
-    crate::collab::notify_local_deletes(&app, &vault_path, &[(rel_path, is_dir)]).await;
+    if let Some(hooks) = hooks {
+        crate::collab::notify_local_deletes(&hooks.engine, &hooks.host, &vault_path, &[(rel_path, is_dir)]).await;
+    }
     Ok(())
 }
 
-#[tauri::command]
 pub async fn delete_vault_entries(
-    app: AppHandle,
+    hooks: Option<&SyncHooks>,
     vault_path: String,
     rel_paths: Vec<String>,
 ) -> Result<(), String> {
@@ -510,22 +517,24 @@ pub async fn delete_vault_entries(
             fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
         } else {
             if rel.to_lowercase().ends_with(".rdb") {
-                app.state::<crate::database::DatabasePool>()
-                    .evict(&target.to_string_lossy().replace('\\', "/"));
+                if let Some(pool) = hooks.and_then(|h| h.host.database_pool()) {
+                    pool.evict(&target.to_string_lossy().replace('\\', "/"));
+                }
             }
             fs::remove_file(&target).map_err(|e| e.to_string())?;
         }
         deleted.push((rel, is_dir));
     }
     if !deleted.is_empty() {
-        crate::collab::notify_local_deletes(&app, &vault_path, &deleted).await;
+        if let Some(hooks) = hooks {
+            crate::collab::notify_local_deletes(&hooks.engine, &hooks.host, &vault_path, &deleted).await;
+        }
     }
     Ok(())
 }
 
-#[tauri::command]
 pub fn rename_vault_entry(
-    app: AppHandle,
+    hooks: Option<&SyncHooks>,
     vault_path: String,
     old_rel: String,
     new_rel: String,
@@ -543,7 +552,9 @@ pub fn rename_vault_entry(
     }
     let is_dir = src.is_dir();
     fs::rename(src, dst).map_err(|e| e.to_string())?;
-    crate::collab::notify_local_rename(&app, &vault_path, &old_rel, &new_rel, is_dir);
+    if let Some(hooks) = hooks {
+        crate::collab::notify_local_rename(&hooks.engine, &hooks.host, &vault_path, &old_rel, &new_rel, is_dir);
+    }
     Ok(())
 }
 
@@ -586,7 +597,6 @@ fn copy_item_recursive(src: &Path, dest: &Path) -> Result<(), String> {
 /// file explorer's native drag-drop handling). Name collisions get a
 /// " (1)" suffix; dropping a file that's already in the target folder is
 /// a no-op. Returns the new vault-relative paths.
-#[tauri::command]
 pub fn copy_external_files(
     vault_path: String,
     sources: Vec<String>,
@@ -637,7 +647,6 @@ pub fn copy_external_files(
 /// Write one picked file (raw bytes from a WebView file input, e.g. on
 /// mobile where there are no filesystem paths) into a vault folder.
 /// Returns the new vault-relative path.
-#[tauri::command]
 pub fn import_file_bytes(
     vault_path: String,
     dest_dir: String,
@@ -669,9 +678,8 @@ pub fn import_file_bytes(
         .map_err(|_| "Imported file ended up outside the vault".to_string())
 }
 
-#[tauri::command]
 pub fn move_vault_entries(
-    app: AppHandle,
+    hooks: Option<&SyncHooks>,
     vault_path: String,
     sources: Vec<String>,
     dest_dir: String,
@@ -722,7 +730,9 @@ pub fn move_vault_entries(
         }
         let is_dir = src.is_dir();
         fs::rename(src, dst).map_err(|e| e.to_string())?;
-        crate::collab::notify_local_rename(&app, &vault_path, &old_rel, &new_rel, is_dir);
+        if let Some(hooks) = hooks {
+        crate::collab::notify_local_rename(&hooks.engine, &hooks.host, &vault_path, &old_rel, &new_rel, is_dir);
+    }
         moved.push(MovedEntry { old_rel, new_rel });
     }
 

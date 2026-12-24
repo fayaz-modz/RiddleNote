@@ -1,0 +1,921 @@
+//! Thin Tauri wrappers over `rn-core` service functions. All logic lives in
+//! the core crate; this module only adapts `AppHandle`/`State` into the
+//! host traits (`CollabHost`, `VaultEventSink`) the core expects.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Map, Value as JsonValue};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+use rn_core::collab::host::{CollabHost, LocalCollabHost};
+use rn_core::collab::{
+    CollabDocInit, CollabEngine, CollabStateResponse, CollabSyncResult, ShareEntry,
+};
+use rn_core::database::{
+    DatabasePool, ExecResult, QueryResult, RowsPage,
+};
+use rn_core::plugin_db::PluginDbPool;
+use rn_core::tag_index::{IndexEventSink, IndexedTagRow, TagIndexStatus};
+use rn_core::vault::config::{AppPaths, AppConfig, VaultSettings};
+use rn_core::vault::{VaultCssEntry, VaultEntry, VaultEventSink, VaultFontEntry, VaultWatcher, MovedEntry};
+use rn_core::SyncHooks;
+
+fn app_paths(app: &AppHandle) -> AppPaths {
+    AppPaths::new(
+        app.path()
+            .app_data_dir()
+            .unwrap_or_else(|_| PathBuf::from(".")),
+    )
+}
+
+fn engine_of(app: &AppHandle) -> CollabEngine {
+    let st = app.state::<CollabEngine>();
+    CollabEngine::clone(&*st)
+}
+
+fn db_pool_of(app: &AppHandle) -> DatabasePool {
+    DatabasePool::clone(&*app.state::<DatabasePool>())
+}
+
+pub(crate) fn collab_host(app: &AppHandle) -> Arc<dyn CollabHost> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        rn_core::init_runtime(handle);
+    }
+    let app_c = app.clone();
+    Arc::new(LocalCollabHost::new(
+        app_paths(app).data_dir,
+        Arc::new(move |event, payload| {
+            let _ = app_c.emit(event, payload);
+        }),
+        Some(db_pool_of(app)),
+    ))
+}
+
+fn sync_hooks(app: &AppHandle) -> SyncHooks {
+    SyncHooks::new(engine_of(app), collab_host(app))
+}
+
+struct TauriVaultSink {
+    app: AppHandle,
+}
+
+impl VaultEventSink for TauriVaultSink {
+    fn emit(&self, event: &str, payload: JsonValue) {
+        let _ = self.app.emit(event, payload);
+    }
+
+    fn on_external_change(&self, vault_path: &str, _paths: &[String]) {
+        let hooks = sync_hooks(&self.app);
+        rn_core::collab::notify_fs_change(&hooks.engine, &hooks.host, vault_path);
+    }
+}
+
+fn vault_sink(app: &AppHandle) -> Arc<dyn VaultEventSink> {
+    Arc::new(TauriVaultSink { app: app.clone() })
+}
+
+fn index_sink(app: &AppHandle) -> Option<IndexEventSink> {
+    let app_c = app.clone();
+    Some(Arc::new(move |event, status: TagIndexStatus| {
+        let _ = app_c.emit(event, status);
+    }))
+}
+
+// ---- vault / config ----
+
+#[tauri::command]
+pub fn get_app_config(app: AppHandle) -> Result<AppConfig, String> {
+    let watcher = app.state::<VaultWatcher>();
+    rn_core::vault::get_app_config(&app_paths(&app), &watcher, &vault_sink(&app))
+}
+
+#[tauri::command]
+pub fn get_default_vault_parent(app: AppHandle) -> Result<String, String> {
+    rn_core::vault::get_default_vault_parent(&app_paths(&app))
+}
+
+#[tauri::command]
+pub fn create_vault(
+    app: AppHandle,
+    name: String,
+    parent_dir: Option<String>,
+    seed_defaults: Option<bool>,
+) -> Result<AppConfig, String> {
+    let watcher = app.state::<VaultWatcher>();
+    rn_core::vault::create_vault(
+        &app_paths(&app),
+        &watcher,
+        &vault_sink(&app),
+        name,
+        parent_dir,
+        seed_defaults,
+    )
+}
+
+#[tauri::command]
+pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
+    let watcher = app.state::<VaultWatcher>();
+    rn_core::vault::open_vault(&app_paths(&app), &watcher, &vault_sink(&app), path)
+}
+
+#[tauri::command]
+pub fn close_vault(app: AppHandle) -> Result<AppConfig, String> {
+    let watcher = app.state::<VaultWatcher>();
+    rn_core::vault::close_vault(&app_paths(&app), &watcher)
+}
+
+#[tauri::command]
+pub fn forget_vault(
+    app: AppHandle,
+    path: String,
+    delete_files: Option<bool>,
+) -> Result<AppConfig, String> {
+    let watcher = app.state::<VaultWatcher>();
+    rn_core::vault::forget_vault(&app_paths(&app), &watcher, path, delete_files)
+}
+
+#[tauri::command]
+pub fn configure_sync_onboarding(
+    app: AppHandle,
+    enabled: bool,
+    device_name: Option<String>,
+    avatar_id: Option<String>,
+    invite_ticket: Option<String>,
+) -> Result<AppConfig, String> {
+    rn_core::vault::configure_sync_onboarding(
+        &app_paths(&app),
+        enabled,
+        device_name,
+        avatar_id,
+        invite_ticket,
+    )
+}
+
+#[tauri::command]
+pub fn list_vault_tree(vault_path: String) -> Result<Vec<VaultEntry>, String> {
+    rn_core::vault::list_vault_tree(vault_path)
+}
+
+#[tauri::command]
+pub fn list_vault_fonts(vault_path: String) -> Result<Vec<VaultFontEntry>, String> {
+    rn_core::vault::list_vault_fonts(vault_path)
+}
+
+#[tauri::command]
+pub fn list_vault_themes(vault_path: String) -> Result<Vec<VaultCssEntry>, String> {
+    rn_core::vault::list_vault_themes(vault_path)
+}
+
+#[tauri::command]
+pub fn list_vault_snippets(vault_path: String) -> Result<Vec<VaultCssEntry>, String> {
+    rn_core::vault::list_vault_snippets(vault_path)
+}
+
+#[tauri::command]
+pub fn read_vault_file(vault_path: String, rel_path: String) -> Result<String, String> {
+    rn_core::vault::read_vault_file(vault_path, rel_path)
+}
+
+#[tauri::command]
+pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Result<String, String> {
+    rn_core::vault::read_vault_binary_data_url(vault_path, rel_path)
+}
+
+#[tauri::command]
+pub fn write_vault_file(vault_path: String, rel_path: String, content: String) -> Result<(), String> {
+    rn_core::vault::write_vault_file(vault_path, rel_path, content)
+}
+
+#[tauri::command]
+pub fn write_vault_binary_file(vault_path: String, rel_path: String, data: Vec<u8>) -> Result<(), String> {
+    rn_core::vault::write_vault_binary_file(vault_path, rel_path, data)
+}
+
+#[tauri::command]
+pub fn create_vault_entry(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::vault::create_vault_entry(Some(&hooks), vault_path, rel_path, is_dir)
+}
+
+#[tauri::command]
+pub async fn delete_vault_entry(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::vault::delete_vault_entry(Some(&hooks), vault_path, rel_path).await
+}
+
+#[tauri::command]
+pub async fn delete_vault_entries(
+    app: AppHandle,
+    vault_path: String,
+    rel_paths: Vec<String>,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::vault::delete_vault_entries(Some(&hooks), vault_path, rel_paths).await
+}
+
+#[tauri::command]
+pub fn rename_vault_entry(
+    app: AppHandle,
+    vault_path: String,
+    old_rel: String,
+    new_rel: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::vault::rename_vault_entry(Some(&hooks), vault_path, old_rel, new_rel)
+}
+
+#[tauri::command]
+pub fn move_vault_entries(
+    app: AppHandle,
+    vault_path: String,
+    sources: Vec<String>,
+    dest_dir: String,
+) -> Result<Vec<MovedEntry>, String> {
+    let hooks = sync_hooks(&app);
+    rn_core::vault::move_vault_entries(Some(&hooks), vault_path, sources, dest_dir)
+}
+
+#[tauri::command]
+pub fn copy_external_files(
+    vault_path: String,
+    sources: Vec<String>,
+    dest_dir: String,
+) -> Result<Vec<String>, String> {
+    rn_core::vault::copy_external_files(vault_path, sources, dest_dir)
+}
+
+#[tauri::command]
+pub fn import_file_bytes(
+    vault_path: String,
+    dest_dir: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    rn_core::vault::import_file_bytes(vault_path, dest_dir, name, bytes)
+}
+
+#[tauri::command]
+pub fn read_vault_settings(vault_path: String) -> Result<VaultSettings, String> {
+    rn_core::vault::read_vault_settings(vault_path)
+}
+
+#[tauri::command]
+pub fn write_vault_settings(
+    app: AppHandle,
+    vault_path: String,
+    settings: VaultSettings,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::vault::write_vault_settings(Some(&hooks), vault_path, settings)
+}
+
+// ---- tag index ----
+
+#[tauri::command]
+pub async fn vault_index_rebuild(app: AppHandle, vault_path: String) -> Result<TagIndexStatus, String> {
+    rn_core::tag_index::vault_index_rebuild(index_sink(&app), vault_path).await
+}
+
+#[tauri::command]
+pub fn vault_index_update_file(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+    content: String,
+) -> Result<usize, String> {
+    rn_core::tag_index::vault_index_update_file(index_sink(&app), vault_path, rel_path, content)
+}
+
+#[tauri::command]
+pub fn vault_index_remove_file(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+) -> Result<usize, String> {
+    rn_core::tag_index::vault_index_remove_file(index_sink(&app), vault_path, rel_path)
+}
+
+#[tauri::command]
+pub fn vault_index_query_tags(
+    vault_path: String,
+    prefix: Option<String>,
+) -> Result<Vec<IndexedTagRow>, String> {
+    rn_core::tag_index::vault_index_query_tags(vault_path, prefix)
+}
+
+// ---- collab ----
+
+#[tauri::command]
+pub async fn collab_get_state(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    device_name: Option<String>,
+    avatar_id: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_get_state(collab_host(&app), &engine, vault_path, device_name, avatar_id).await
+}
+
+#[tauri::command]
+pub async fn collab_save_share(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share: ShareEntry,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_save_share(collab_host(&app), &engine, vault_path, share).await
+}
+
+#[tauri::command]
+pub async fn collab_delete_share(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_delete_share(collab_host(&app), &engine, vault_path, share_id).await
+}
+
+#[tauri::command]
+pub async fn collab_request_join(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    invite: String,
+    device_name: String,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_request_join(collab_host(&app), &engine, vault_path, invite, device_name).await
+}
+
+#[tauri::command]
+pub async fn collab_join_status(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    device_name: String,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_join_status(collab_host(&app), &engine, vault_path, device_name).await
+}
+
+#[tauri::command]
+pub async fn collab_respond_join(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    request_id: String,
+    accept: bool,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_respond_join(collab_host(&app), &engine, vault_path, request_id, accept).await
+}
+
+#[tauri::command]
+pub async fn collab_mount_share(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    local_path: String,
+    supersede_share_ids: Option<Vec<String>>,
+    target_vault_path: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_mount_share(
+        collab_host(&app),
+        &engine,
+        vault_path,
+        share_id,
+        local_path,
+        supersede_share_ids,
+        target_vault_path,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn collab_set_open_file(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+) -> Result<(), String> {
+    rn_core::collab::collab_set_open_file(collab_host(&app), &engine, vault_path, rel_path).await
+}
+
+#[tauri::command]
+pub async fn collab_open_doc(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    share_rel_path: String,
+    seed_content: String,
+) -> Result<CollabDocInit, String> {
+    rn_core::collab::collab_open_doc(collab_host(&app), &engine, vault_path, share_id, share_rel_path, seed_content).await
+}
+
+#[tauri::command]
+pub async fn collab_send_doc_update(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    share_id: String,
+    update_b64: String,
+) -> Result<(), String> {
+    rn_core::collab::collab_send_doc_update(collab_host(&app), &engine, vault_path, rel_path, share_id, update_b64).await
+}
+
+#[tauri::command]
+pub async fn collab_ack_disk_saved(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    rn_core::collab::collab_ack_disk_saved(collab_host(&app), &engine, vault_path, share_id, rel_path, content).await
+}
+
+#[tauri::command]
+pub async fn collab_send_awareness(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    share_id: String,
+    update_b64: String,
+) -> Result<(), String> {
+    rn_core::collab::collab_send_awareness(collab_host(&app), &engine, vault_path, rel_path, share_id, update_b64).await
+}
+
+#[tauri::command]
+pub async fn collab_send_live_preview(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    share_id: String,
+    payload_json: String,
+) -> Result<(), String> {
+    rn_core::collab::collab_send_live_preview(collab_host(&app), &engine, vault_path, rel_path, share_id, payload_json).await
+}
+
+#[tauri::command]
+pub async fn collab_send_db_cursor(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    rel_path: String,
+    table_id: String,
+    row_id: Option<String>,
+    column_id: Option<String>,
+    seq: Option<u64>,
+) -> Result<(), String> {
+    rn_core::collab::collab_send_db_cursor(collab_host(&app), &engine, vault_path, rel_path, table_id, row_id, column_id, seq).await
+}
+
+#[tauri::command]
+pub async fn collab_sync_now(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+) -> Result<CollabSyncResult, String> {
+    rn_core::collab::collab_sync_now(collab_host(&app), &engine, vault_path, share_id).await
+}
+
+#[tauri::command]
+pub async fn collab_debug_stats(engine: State<'_, CollabEngine>) -> Result<JsonValue, String> {
+    rn_core::collab::collab_debug_stats(&engine).await
+}
+
+#[tauri::command]
+pub async fn collab_push_share_to_peer(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    peer_node_id: String,
+    device_name: Option<String>,
+    avatar_id: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_push_share_to_peer(collab_host(&app), &engine, vault_path, share_id, peer_node_id, device_name, avatar_id).await
+}
+
+#[tauri::command]
+pub async fn collab_respond_share_offer(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    offer_id: String,
+    accept: bool,
+    local_path: Option<String>,
+    supersede_share_ids: Option<Vec<String>>,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_respond_share_offer(collab_host(&app), &engine, vault_path, offer_id, accept, local_path, supersede_share_ids).await
+}
+
+#[tauri::command]
+pub async fn collab_remove_trusted_device(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    peer_node_id: String,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_remove_trusted_device(collab_host(&app), &engine, vault_path, peer_node_id).await
+}
+
+#[tauri::command]
+pub async fn collab_respond_delete_notice(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    notice_id: String,
+    accept: bool,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_respond_delete_notice(collab_host(&app), &engine, vault_path, notice_id, accept).await
+}
+
+#[tauri::command]
+pub async fn collab_restore_rejected_delete(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    rel_path: String,
+) -> Result<CollabStateResponse, String> {
+    rn_core::collab::collab_restore_rejected_delete(collab_host(&app), &engine, vault_path, share_id, rel_path).await
+}
+
+// ---- databases ----
+
+#[tauri::command]
+pub fn db_create(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<String, String> {
+    rn_core::database::db_create(&pool, path, node_id)
+}
+
+#[tauri::command]
+pub fn db_open(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<JsonValue, String> {
+    rn_core::database::db_open(&pool, path, node_id)
+}
+
+#[tauri::command]
+pub fn db_add_table(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    name: String,
+    columns: Vec<Map<String, JsonValue>>,
+    dedup_mode: Option<String>,
+) -> Result<String, String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_add_table(Some(&hooks), &pool, path, node_id, name, columns, dedup_mode)
+}
+
+#[tauri::command]
+pub fn db_add_column(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    name: String,
+    kind: Option<String>,
+    target_table: Option<String>,
+    target_column: Option<String>,
+) -> Result<String, String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_add_column(Some(&hooks), &pool, path, node_id, table, name, kind, target_table, target_column)
+}
+
+#[tauri::command]
+pub fn db_rename_table(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    new_name: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_rename_table(Some(&hooks), &pool, path, node_id, table, new_name)
+}
+
+#[tauri::command]
+pub fn db_drop_table(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_drop_table(Some(&hooks), &pool, path, node_id, table)
+}
+
+#[tauri::command]
+pub fn db_rename_column(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    column: String,
+    new_name: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_rename_column(Some(&hooks), &pool, path, node_id, table, column, new_name)
+}
+
+#[tauri::command]
+pub fn db_drop_column(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    column: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_drop_column(Some(&hooks), &pool, path, node_id, table, column)
+}
+
+#[tauri::command]
+pub fn db_set_column_indexed(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    column: String,
+    indexed: bool,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_set_column_indexed(Some(&hooks), &pool, path, node_id, table, column, indexed)
+}
+
+#[tauri::command]
+pub fn db_insert_row(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    values: std::collections::BTreeMap<String, JsonValue>,
+) -> Result<String, String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_insert_row(Some(&hooks), &pool, path, node_id, table, values)
+}
+
+#[tauri::command]
+pub fn db_update_cells(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    row_id: String,
+    values: std::collections::BTreeMap<String, JsonValue>,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_update_cells(Some(&hooks), &pool, path, node_id, table, row_id, values)
+}
+
+#[tauri::command]
+pub fn db_delete_row(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    row_id: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_delete_row(Some(&hooks), &pool, path, node_id, table, row_id)
+}
+
+#[tauri::command]
+pub fn db_restore_row(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    row_id: String,
+) -> Result<(), String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_restore_row(Some(&hooks), &pool, path, node_id, table, row_id)
+}
+
+#[tauri::command]
+pub fn db_dump_hash(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<String, String> {
+    rn_core::database::db_dump_hash(&pool, path, node_id)
+}
+
+#[tauri::command]
+pub fn db_query(
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    sql: String,
+    params: Option<Vec<JsonValue>>,
+) -> Result<QueryResult, String> {
+    rn_core::database::db_query(&pool, path, node_id, sql, params)
+}
+
+#[tauri::command]
+pub fn db_exec(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    sql: String,
+    params: Option<Vec<JsonValue>>,
+) -> Result<ExecResult, String> {
+    let hooks = sync_hooks(&app);
+    rn_core::database::db_exec(Some(&hooks), &pool, path, node_id, sql, params)
+}
+
+#[tauri::command]
+pub fn db_list_rows(
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+    table: String,
+    limit: Option<usize>,
+    after: Option<String>,
+) -> Result<RowsPage, String> {
+    rn_core::database::db_list_rows(&pool, path, node_id, table, limit, after)
+}
+
+#[tauri::command]
+pub fn vault_query(
+    tables: Vec<rn_core::database::TempTableInput>,
+    sql: String,
+    params: Option<Vec<JsonValue>>,
+) -> Result<QueryResult, String> {
+    rn_core::database::vault_query(tables, sql, params)
+}
+
+// ---- plugin-local databases ----
+
+#[tauri::command]
+pub fn plugin_local_db_query(
+    pool: State<'_, PluginDbPool>,
+    vault_path: String,
+    plugin_id: String,
+    db_name: Option<String>,
+    sql: String,
+    params: Option<Vec<JsonValue>>,
+) -> Result<rn_core::plugin_db::PluginDbQueryResult, String> {
+    rn_core::plugin_db::plugin_local_db_query(&pool, vault_path, plugin_id, db_name, sql, params)
+}
+
+#[tauri::command]
+pub fn plugin_local_db_exec(
+    pool: State<'_, PluginDbPool>,
+    vault_path: String,
+    plugin_id: String,
+    db_name: Option<String>,
+    sql: String,
+    params: Option<Vec<JsonValue>>,
+) -> Result<rn_core::plugin_db::PluginDbExecResult, String> {
+    rn_core::plugin_db::plugin_local_db_exec(&pool, vault_path, plugin_id, db_name, sql, params)
+}
+
+#[tauri::command]
+pub fn plugin_local_db_batch(
+    pool: State<'_, PluginDbPool>,
+    vault_path: String,
+    plugin_id: String,
+    db_name: Option<String>,
+    sql: String,
+) -> Result<(), String> {
+    rn_core::plugin_db::plugin_local_db_batch(&pool, vault_path, plugin_id, db_name, sql)
+}
+
+// ---- misc ----
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMetadata {
+    name: String,
+    rel_path: String,
+    abs_path: String,
+    is_dir: bool,
+    size_bytes: u64,
+    modified_ms: Option<u64>,
+    created_ms: Option<u64>,
+    readonly: bool,
+    child_count: Option<usize>,
+    share_id: Option<String>,
+    owner_node_id: Option<String>,
+    peer_count: Option<usize>,
+    last_synced_hash: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_file_metadata(vault_path: String, rel_path: String) -> Result<FileMetadata, String> {
+    let abs = std::path::Path::new(&vault_path).join(&rel_path);
+    let meta = std::fs::metadata(&abs).map_err(|e| e.to_string())?;
+    let name = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&rel_path)
+        .to_string();
+    let to_ms = |r: std::io::Result<std::time::SystemTime>| -> Option<u64> {
+        r.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+    };
+    let is_dir = meta.is_dir();
+    let child_count = if is_dir {
+        std::fs::read_dir(&abs).ok().map(|it| it.count())
+    } else {
+        None
+    };
+
+    let collab = rn_core::collab::store::load_collab_file(&vault_path).unwrap_or_default();
+    let matched_share = collab.shares.iter().find(|s| {
+        s.target_path.is_empty()
+            || rel_path == s.target_path
+            || rel_path.starts_with(&format!("{}/", s.target_path))
+    });
+    let (share_id, owner_node_id, peer_count, last_synced_hash) = if let Some(s) = matched_share {
+        let sync_state = rn_core::collab::store::load_docs_sync_state(&vault_path);
+        let key = format!("{}|{}", s.id, rel_path);
+        let hash = sync_state
+            .published_crdt_hashes
+            .get(&key)
+            .cloned()
+            .or_else(|| sync_state.published_blob_hashes.get(&key).cloned())
+            .or_else(|| sync_state.applied_blob_hashes.get(&key).cloned());
+        (
+            Some(s.id.clone()),
+            Some(s.owner_node_id.clone()),
+            Some(s.peers.len()),
+            hash,
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    Ok(FileMetadata {
+        name,
+        rel_path,
+        abs_path: abs.to_string_lossy().to_string(),
+        is_dir,
+        size_bytes: meta.len(),
+        modified_ms: to_ms(meta.modified()),
+        created_ms: to_ms(meta.created()),
+        readonly: meta.permissions().readonly(),
+        child_count,
+        share_id,
+        owner_node_id,
+        peer_count,
+        last_synced_hash,
+    })
+}
+
+#[tauri::command]
+pub fn open_folder(app: AppHandle, path: String) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        app.opener()
+            .open_path(path, None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, path);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn toggle_devtools(window: tauri::WebviewWindow) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if window.is_devtools_open() {
+            window.close_devtools();
+        } else {
+            window.open_devtools();
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = window;
+    }
+}

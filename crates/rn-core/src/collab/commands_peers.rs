@@ -1,53 +1,35 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
+use super::host::CollabHost;
+use std::time::Duration;
+
 use futures_lite::StreamExt;
-use iroh::endpoint::Connection;
-use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobsProtocol;
-use iroh_docs::protocol::Docs;
-use iroh_gossip::api::{Event as GossipEvent, GossipSender};
-use iroh_gossip::net::Gossip;
-use tauri::{AppHandle, Emitter, Manager, State};
-use yrs::updates::encoder::Encode;
-use yrs::{ReadTxn, StateVector, Transact};
+use iroh::EndpointId;
 
-use super::crdt::{
-    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
-    new_device_doc, seed_client_id, seed_doc_if_empty,
-};
 use super::docs_sync::{
     add_local_delete_tombstone, add_local_delete_tombstone_acked,
-    add_local_delete_tombstone_tracked, PREFIX_CRDT,
+    add_local_delete_tombstone_tracked,
 };
 use super::paths::*;
-use super::crdt;
 use super::store::*;
 use super::types::*;
 use super::{
-    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
-    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
-    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+    clear_removed_trusted, resolve_vault_rel_target,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine,
 };
 
-#[tauri::command]
 pub async fn collab_push_share_to_peer(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
     peer_node_id: String,
     device_name: Option<String>,
     avatar_id: Option<String>,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let clean_peer = peer_node_id.trim().to_string();
     if clean_peer.is_empty() || clean_peer == node.node_id_str {
         return Err("Invalid peer node id".to_string());
@@ -80,13 +62,13 @@ pub async fn collab_push_share_to_peer(
     }
     save_collab_file(&vault_path, &state)?;
 
-    let (doc, updated_share) = engine.ensure_share_doc(&app, &vault_path, &share_id).await?;
+    let (doc, updated_share) = engine.ensure_share_doc(&host, &vault_path, &share_id).await?;
     if updated_share.owner_node_id == node.node_id_str || updated_share.owner_node_id.is_empty() {
         let _ = engine
             .publish_members_manifest(&doc, node.my_author, &updated_share)
             .await;
     }
-    let _ = engine.ensure_topic_sender(&app, &updated_share).await;
+    let _ = engine.ensure_topic_sender(&host, &updated_share).await;
 
     let offer = DirectShareOffer {
         id: next_op_id("offer"),
@@ -127,10 +109,10 @@ pub async fn collab_push_share_to_peer(
     }
 
     let eng_c = engine.inner.clone();
-    let app_c = app.clone();
+    let app_c = host.clone();
     let vp_c = vault_path.clone();
     let sid_c = share_id.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::spawn(async move {
         let eng = CollabEngine { inner: eng_c };
         let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
     });
@@ -138,21 +120,20 @@ pub async fn collab_push_share_to_peer(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_respond_share_offer(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     offer_id: String,
     accept: bool,
     local_path: Option<String>,
     supersede_share_ids: Option<Vec<String>>,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let mut state = load_collab_file(&vault_path)?;
     let Some(idx) = state.incoming_offers.iter().position(|o| o.id == offer_id) else {
         return Err("Share offer not found".to_string());
@@ -238,7 +219,7 @@ pub async fn collab_respond_share_offer(
         save_collab_file(&vault_path, &state)?;
 
         let _ = engine
-            .sync_share_internal(&app, &vault_path, &offer.share_id)
+            .sync_share_internal(&host, &vault_path, &offer.share_id)
             .await;
     } else {
         save_collab_file(&vault_path, &state)?;
@@ -247,18 +228,17 @@ pub async fn collab_respond_share_offer(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_remove_trusted_device(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     peer_node_id: String,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let mut state = load_collab_file(&vault_path)?;
     state.trusted_devices.retain(|d| d.node_id != peer_node_id);
     if !state
@@ -282,7 +262,7 @@ pub async fn collab_remove_trusted_device(
     save_collab_file(&vault_path, &state)?;
 
     for sid in owned_updated_shares {
-        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &sid).await {
+        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &sid).await {
             let _ = engine
                 .publish_members_manifest(&doc, node.my_author, &updated_share)
                 .await;
@@ -293,7 +273,7 @@ pub async fn collab_remove_trusted_device(
                 share_id: sid,
                 owner_node_id: node.node_id_str.clone(),
             };
-            tauri::async_runtime::spawn(async move {
+            crate::spawn(async move {
                 let _ = CollabEngine::send_request_with_timeout(&node_c, peer_ep, &req, 5_000)
                     .await;
             });
@@ -303,19 +283,18 @@ pub async fn collab_remove_trusted_device(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_respond_delete_notice(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     notice_id: String,
     accept: bool,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let mut state = load_collab_file(&vault_path)?;
     let Some(idx) = state.incoming_deletes.iter().position(|n| n.id == notice_id) else {
         return Err("Delete notice not found".to_string());
@@ -333,15 +312,13 @@ pub async fn collab_respond_delete_notice(
                 let _ = fs::remove_dir_all(&target);
             } else {
                 if vault_rel.to_lowercase().ends_with(".rdb") {
-                    app.state::<crate::database::DatabasePool>()
-                        .evict(&target.to_string_lossy().replace('\\', "/"));
+                    if let Some(pool) = host.database_pool() {
+                        pool.evict(&target.to_string_lossy().replace('\\', "/"));
+                    }
                 }
                 let _ = fs::remove_file(&target);
             }
-            let _ = app.emit(
-                "vault-fs-changed",
-                vec![target.to_string_lossy().to_string()],
-            );
+            let _ = host.emit_event("vault-fs-changed", serde_json::to_value(vec![target.to_string_lossy().to_string()],).unwrap_or(serde_json::Value::Null));
         }
         if let Some(share) = &share_opt {
             // Always keep a local tombstone until all CRDT/blob entries for this path
@@ -382,7 +359,7 @@ pub async fn collab_respond_delete_notice(
                 .await;
             engine
                 .erase_own_path_entries(
-                    &app,
+                    &host,
                     &vault_path,
                     &share.id,
                     &notice.rel_path,
@@ -407,11 +384,12 @@ pub async fn collab_respond_delete_notice(
             accepted: accept,
             created_at: now_unix_secs(),
         };
-        let app_c = app.clone();
+        let app_c = host.clone();
+        let eng_c = engine.clone();
         let vp_c = vault_path.clone();
         let sender_id = notice.sender_node_id.clone();
-        tauri::async_runtime::spawn(async move {
-            let eng = app_c.state::<CollabEngine>().inner().clone();
+        crate::spawn(async move {
+            let eng = eng_c;
             eng.publish_delete_ack(&app_c, &vp_c, &share, &sender_id, &ack)
                 .await;
         });
@@ -420,19 +398,18 @@ pub async fn collab_respond_delete_notice(
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
-#[tauri::command]
 pub async fn collab_restore_rejected_delete(
-    app: AppHandle,
-    engine: State<'_, CollabEngine>,
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
     vault_path: String,
     share_id: String,
     rel_path: String,
 ) -> Result<CollabStateResponse, String> {
-    let node = engine.ensure_node(&app).await?;
+    let node = engine.ensure_node(&host).await?;
     let clean_p = clean_rel(&rel_path);
     let mut sync_state = load_docs_sync_state(&vault_path);
     let mut removed_op_ids: Vec<String> = Vec::new();
@@ -450,39 +427,42 @@ pub async fn collab_restore_rejected_delete(
 
     for op_id in removed_op_ids {
         engine
-            .erase_own_delete_op(&app, &vault_path, &share_id, &op_id)
+            .erase_own_delete_op(&host, &vault_path, &share_id, &op_id)
             .await;
     }
 
-    let app_c = app.clone();
+    let app_c = host.clone();
+    let eng_c = engine.clone();
     let vp_c = vault_path.clone();
     let sid_c = share_id.clone();
-    tauri::async_runtime::spawn(async move {
-        let eng = app_c.state::<CollabEngine>().inner().clone();
+    crate::spawn(async move {
+        let eng = eng_c;
         let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
     });
 
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
-    let _ = app.emit("collab-state-changed", resp.clone());
+    let _ = host.emit_event("collab-state-changed", serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null));
     Ok(resp)
 }
 
 pub fn notify_local_rename(
-    app: &AppHandle,
+    engine: &CollabEngine,
+    host: &Arc<dyn CollabHost>,
     vault_path: &str,
     old_rel: &str,
     new_rel: &str,
     is_dir: bool,
 ) {
-    let app_c = app.clone();
+    let app_c = host.clone();
+    let eng_c = engine.clone();
     let vp = vault_path.to_string();
     let old_r = clean_rel(old_rel);
     let new_r = clean_rel(new_rel);
 
-    tauri::async_runtime::spawn(async move {
-        let engine = app_c.state::<CollabEngine>().inner().clone();
+    crate::spawn(async move {
+        let engine = eng_c;
         let Ok(node) = engine.ensure_node(&app_c).await else {
             return;
         };
@@ -546,17 +526,18 @@ pub fn notify_local_rename(
     });
 }
 
-pub fn notify_fs_change(app: &AppHandle, vault_path: &str) {
+pub fn notify_fs_change(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault_path: &str) {
     static FS_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let generation = FS_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let app_c = app.clone();
+    let app_c = host.clone();
+    let eng_c = engine.clone();
     let vp = vault_path.to_string();
-    tauri::async_runtime::spawn(async move {
+    crate::spawn(async move {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         if FS_SYNC_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
             return;
         }
-        let engine = app_c.state::<CollabEngine>().inner().clone();
+        let engine = eng_c;
         let Ok(node) = engine.ensure_node(&app_c).await else {
             return;
         };
@@ -573,22 +554,23 @@ pub fn notify_fs_change(app: &AppHandle, vault_path: &str) {
                     || !res.pushed_files.is_empty()
                     || !res.conflict_files.is_empty()
                 {
-                    let _ = app_c.emit("collab-sync-result", res);
+                    let _ = app_c.emit_event("collab-sync-result", serde_json::to_value(res).unwrap_or(serde_json::Value::Null));
                 }
             }
         }
     });
 }
 
-pub fn notify_local_create(app: &AppHandle, vault_path: &str, rel_path: &str, is_dir: bool) {
+pub fn notify_local_create(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault_path: &str, rel_path: &str, is_dir: bool) {
     let clean_p = clean_rel(rel_path);
     if clean_p.is_empty() {
         return;
     }
-    let app_c = app.clone();
+    let app_c = host.clone();
+    let eng_c = engine.clone();
     let vp = vault_path.to_string();
-    tauri::async_runtime::spawn(async move {
-        let engine = app_c.state::<CollabEngine>().inner().clone();
+    crate::spawn(async move {
+        let engine = eng_c;
         let Ok(node) = engine.ensure_node(&app_c).await else {
             return;
         };
@@ -620,7 +602,7 @@ pub fn notify_local_create(app: &AppHandle, vault_path: &str, rel_path: &str, is
     });
 }
 
-pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(String, bool)]) {
+pub async fn notify_local_deletes(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault_path: &str, items: &[(String, bool)]) {
     let items_vec: Vec<(String, bool)> = items
         .iter()
         .map(|(p, d)| (clean_rel(p), *d))
@@ -630,8 +612,7 @@ pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(S
         return;
     }
 
-    let engine = app.state::<CollabEngine>().inner().clone();
-    let Ok(node) = engine.ensure_node(app).await else {
+    let Ok(node) = engine.ensure_node(&host).await else {
         return;
     };
     let Ok(state) = load_collab_file(vault_path) else {
@@ -693,10 +674,11 @@ pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(S
     }
 
     if !to_publish.is_empty() {
-        let app_c = app.clone();
+        let app_c = host.clone();
+        let eng_c = engine.clone();
         let vp = vault_path.to_string();
-        tauri::async_runtime::spawn(async move {
-            let engine = app_c.state::<CollabEngine>().inner().clone();
+        crate::spawn(async move {
+            let engine = eng_c;
             for (share, op) in to_publish {
                 engine.publish_delete_op(&app_c, &vp, &share, &op).await;
             }

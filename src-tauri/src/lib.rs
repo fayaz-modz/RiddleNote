@@ -1,13 +1,9 @@
 mod android_storage;
-pub mod database;
+mod commands;
 mod pdf;
-mod plugin_db;
 mod plugins;
 mod status_bar;
-mod tag_index;
-mod collab;
 mod typst_engine;
-mod vault;
 
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
@@ -48,127 +44,22 @@ fn external_links_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FileMetadata {
-    name: String,
-    rel_path: String,
-    abs_path: String,
-    is_dir: bool,
-    size_bytes: u64,
-    modified_ms: Option<u64>,
-    created_ms: Option<u64>,
-    readonly: bool,
-    child_count: Option<usize>,
-    share_id: Option<String>,
-    owner_node_id: Option<String>,
-    peer_count: Option<usize>,
-    last_synced_hash: Option<String>,
-}
-
-#[tauri::command]
-fn get_file_metadata(vault_path: String, rel_path: String) -> Result<FileMetadata, String> {
-    let abs = std::path::Path::new(&vault_path).join(&rel_path);
-    let meta = std::fs::metadata(&abs).map_err(|e| e.to_string())?;
-    let name = abs
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&rel_path)
-        .to_string();
-    let to_ms = |r: std::io::Result<std::time::SystemTime>| -> Option<u64> {
-        r.ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-    };
-    let is_dir = meta.is_dir();
-    let child_count = if is_dir {
-        std::fs::read_dir(&abs).ok().map(|it| it.count())
-    } else {
-        None
-    };
-
-    let collab = crate::collab::store::load_collab_file(&vault_path).unwrap_or_default();
-    let matched_share = collab.shares.iter().find(|s| {
-        s.target_path.is_empty()
-            || rel_path == s.target_path
-            || rel_path.starts_with(&format!("{}/", s.target_path))
-    });
-    let (share_id, owner_node_id, peer_count, last_synced_hash) = if let Some(s) = matched_share {
-        let sync_state = crate::collab::store::load_docs_sync_state(&vault_path);
-        let key = format!("{}|{}", s.id, rel_path);
-        let hash = sync_state
-            .published_crdt_hashes
-            .get(&key)
-            .cloned()
-            .or_else(|| sync_state.published_blob_hashes.get(&key).cloned())
-            .or_else(|| sync_state.applied_blob_hashes.get(&key).cloned());
-        (
-            Some(s.id.clone()),
-            Some(s.owner_node_id.clone()),
-            Some(s.peers.len()),
-            hash,
-        )
-    } else {
-        (None, None, None, None)
-    };
-
-    Ok(FileMetadata {
-        name,
-        rel_path,
-        abs_path: abs.to_string_lossy().to_string(),
-        is_dir,
-        size_bytes: meta.len(),
-        modified_ms: to_ms(meta.modified()),
-        created_ms: to_ms(meta.created()),
-        readonly: meta.permissions().readonly(),
-        child_count,
-        share_id,
-        owner_node_id,
-        peer_count,
-        last_synced_hash,
-    })
-}
-
-#[tauri::command]
-fn open_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        use tauri_plugin_opener::OpenerExt;
-        app.opener()
-            .open_path(path, None::<&str>)
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = (app, path);
-        Ok(())
-    }
-}
-
-#[tauri::command]
-fn toggle_devtools(window: tauri::WebviewWindow) {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        if window.is_devtools_open() {
-            window.close_devtools();
-        } else {
-            window.open_devtools();
-        }
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = window;
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
-        .manage(vault::VaultWatcher::default())
-        .manage(collab::CollabEngine::default())
-        .manage(database::DatabasePool::default())
-        .manage(plugin_db::PluginDbPool::default())
+        .setup(|_| {
+            tauri::async_runtime::spawn(async {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    rn_core::init_runtime(handle);
+                }
+            });
+            Ok(())
+        })
+        .manage(rn_core::vault::VaultWatcher::default())
+        .manage(rn_core::collab::CollabEngine::default())
+        .manage(rn_core::database::DatabasePool::default())
+        .manage(rn_core::plugin_db::PluginDbPool::default())
         .plugin(android_storage::init())
         .plugin(status_bar::init())
         .plugin(tauri_plugin_opener::init())
@@ -180,10 +71,10 @@ pub fn run() {
             android_storage::pick_android_directory,
             status_bar::set_status_bar_appearance,
             status_bar::set_system_bars_hidden,
-            tag_index::vault_index_rebuild,
-            tag_index::vault_index_update_file,
-            tag_index::vault_index_remove_file,
-            tag_index::vault_index_query_tags,
+            commands::vault_index_rebuild,
+            commands::vault_index_update_file,
+            commands::vault_index_remove_file,
+            commands::vault_index_query_tags,
             pdf::pdf_info,
             pdf::pdf_render_page,
             pdf::pdf_search,
@@ -198,79 +89,79 @@ pub fn run() {
             typst_engine::ide::typst_hover,
             typst_engine::ide::typst_definition,
             typst_engine::ide::typst_format,
-            vault::get_app_config,
-            vault::get_default_vault_parent,
-            vault::create_vault,
-            vault::open_vault,
-            vault::close_vault,
-            vault::forget_vault,
-            vault::configure_sync_onboarding,
-            vault::list_vault_tree,
-            vault::list_vault_fonts,
-            vault::list_vault_themes,
-            vault::list_vault_snippets,
-            vault::read_vault_file,
-            vault::read_vault_binary_data_url,
-            vault::write_vault_file,
-            vault::write_vault_binary_file,
-            vault::create_vault_entry,
-            vault::delete_vault_entry,
-            vault::delete_vault_entries,
-            vault::rename_vault_entry,
-            vault::move_vault_entries,
-            vault::copy_external_files,
-            vault::import_file_bytes,
-            vault::read_vault_settings,
-            vault::write_vault_settings,
-            collab::collab_get_state,
-            collab::collab_save_share,
-            collab::collab_delete_share,
-            collab::collab_request_join,
-            collab::collab_join_status,
-            collab::collab_respond_join,
-            collab::collab_mount_share,
-            collab::collab_set_open_file,
-            collab::collab_open_doc,
-            collab::collab_send_doc_update,
-            collab::collab_ack_disk_saved,
-            collab::collab_send_awareness,
-            collab::collab_send_live_preview,
-            collab::collab_send_db_cursor,
-            collab::collab_sync_now,
-            collab::collab_debug_stats,
-            collab::collab_push_share_to_peer,
-            collab::collab_respond_share_offer,
-            collab::collab_remove_trusted_device,
-            collab::collab_respond_delete_notice,
-            collab::collab_restore_rejected_delete,
-            database::db_create,
-            database::db_open,
-            database::db_add_table,
-            database::db_add_column,
-            database::db_rename_table,
-            database::db_drop_table,
-            database::db_rename_column,
-            database::db_drop_column,
-            database::db_set_column_indexed,
-            database::db_insert_row,
-            database::db_update_cells,
-            database::db_delete_row,
-            database::db_restore_row,
-            database::db_dump_hash,
-            database::db_query,
-            database::db_exec,
-            database::db_list_rows,
-            database::vault_query,
-            plugin_db::plugin_local_db_query,
-            plugin_db::plugin_local_db_exec,
-            plugin_db::plugin_local_db_batch,
+            commands::get_app_config,
+            commands::get_default_vault_parent,
+            commands::create_vault,
+            commands::open_vault,
+            commands::close_vault,
+            commands::forget_vault,
+            commands::configure_sync_onboarding,
+            commands::list_vault_tree,
+            commands::list_vault_fonts,
+            commands::list_vault_themes,
+            commands::list_vault_snippets,
+            commands::read_vault_file,
+            commands::read_vault_binary_data_url,
+            commands::write_vault_file,
+            commands::write_vault_binary_file,
+            commands::create_vault_entry,
+            commands::delete_vault_entry,
+            commands::delete_vault_entries,
+            commands::rename_vault_entry,
+            commands::move_vault_entries,
+            commands::copy_external_files,
+            commands::import_file_bytes,
+            commands::read_vault_settings,
+            commands::write_vault_settings,
+            commands::collab_get_state,
+            commands::collab_save_share,
+            commands::collab_delete_share,
+            commands::collab_request_join,
+            commands::collab_join_status,
+            commands::collab_respond_join,
+            commands::collab_mount_share,
+            commands::collab_set_open_file,
+            commands::collab_open_doc,
+            commands::collab_send_doc_update,
+            commands::collab_ack_disk_saved,
+            commands::collab_send_awareness,
+            commands::collab_send_live_preview,
+            commands::collab_send_db_cursor,
+            commands::collab_sync_now,
+            commands::collab_debug_stats,
+            commands::collab_push_share_to_peer,
+            commands::collab_respond_share_offer,
+            commands::collab_remove_trusted_device,
+            commands::collab_respond_delete_notice,
+            commands::collab_restore_rejected_delete,
+            commands::db_create,
+            commands::db_open,
+            commands::db_add_table,
+            commands::db_add_column,
+            commands::db_rename_table,
+            commands::db_drop_table,
+            commands::db_rename_column,
+            commands::db_drop_column,
+            commands::db_set_column_indexed,
+            commands::db_insert_row,
+            commands::db_update_cells,
+            commands::db_delete_row,
+            commands::db_restore_row,
+            commands::db_dump_hash,
+            commands::db_query,
+            commands::db_exec,
+            commands::db_list_rows,
+            commands::vault_query,
+            commands::plugin_local_db_query,
+            commands::plugin_local_db_exec,
+            commands::plugin_local_db_batch,
             plugins::list_plugin_manifests,
             plugins::import_plugin_folder,
             plugins::read_plugin_file,
             plugins::remove_plugin_folder,
-            get_file_metadata,
-            open_folder,
-            toggle_devtools,
+            commands::get_file_metadata,
+            commands::open_folder,
+            commands::toggle_devtools,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

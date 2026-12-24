@@ -7,7 +7,6 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use tauri::State;
 
 #[derive(Default)]
 pub struct PluginDbPool {
@@ -119,9 +118,8 @@ impl PluginDbPool {
 
 const MAX_PLUGIN_QUERY_ROWS: usize = 20_000;
 
-#[tauri::command]
 pub fn plugin_local_db_query(
-    pool: State<'_, PluginDbPool>,
+    pool: &PluginDbPool,
     vault_path: String,
     plugin_id: String,
     db_name: Option<String>,
@@ -163,9 +161,8 @@ pub fn plugin_local_db_query(
     })
 }
 
-#[tauri::command]
 pub fn plugin_local_db_exec(
-    pool: State<'_, PluginDbPool>,
+    pool: &PluginDbPool,
     vault_path: String,
     plugin_id: String,
     db_name: Option<String>,
@@ -189,9 +186,8 @@ pub fn plugin_local_db_exec(
     })
 }
 
-#[tauri::command]
 pub fn plugin_local_db_batch(
-    pool: State<'_, PluginDbPool>,
+    pool: &PluginDbPool,
     vault_path: String,
     plugin_id: String,
     db_name: Option<String>,

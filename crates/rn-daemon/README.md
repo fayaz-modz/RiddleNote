@@ -1,0 +1,96 @@
+# riddlenote-daemon
+
+Headless RiddleNote: the `rn-core` engine (vault, iroh P2P sync/collab,
+syncable `.rdb` databases, tag index) exposed over HTTP/WebSocket + MCP.
+The Tauri app and the daemon are two thin shells over the same core crate
+and share the same on-disk config/keys, so pairing tickets, shares and
+vaults interoperate. The daemon must be the **sole** owner of a data dir
+while running (an instance lock enforces this) — don't run the Tauri app
+against the same data dir at the same time.
+
+## Run
+
+```sh
+cargo build -p rn-daemon -p rn-mcp   # or use release binaries
+
+# 1) set a login password (env-fed, argon2-hashed at rest)
+RN_DAEMON_PASSWORD='…' riddlenote-daemon password set
+
+# 2) serve (network-facing by default)
+riddlenote-daemon serve --bind 0.0.0.0:7432 --vault ~/notes
+#    --data-dir defaults to the Tauri app's data dir
+#    (~/.local/share/com.snauts.riddlenote on Linux)
+#    --tls-cert/--tls-key enable built-in TLS; otherwise terminate TLS
+#    at a reverse proxy.
+```
+
+Token management (no server needed):
+
+```sh
+riddlenote-daemon token create --name ci --scope read,mcp
+riddlenote-daemon token list
+riddlenote-daemon token revoke --id tok-…
+```
+
+## Auth model
+
+- `POST /v1/auth/login {"password": "…"}` → admin bearer token.
+  Rate-limited per IP (5/min) with a 15-minute lockout after 5 failures;
+  all routes additionally have a per-IP request bucket (600 burst, 10/s).
+- Bearer tokens (`rn_…`, shown once, blake3-hashed at rest) with scopes:
+  `admin` ⊃ `write` ⊃ `read`, plus `mcp` / `mcp-write` for the MCP
+  endpoint. `RN_DAEMON_TOKEN` env is accepted as a bootstrap admin token.
+- Public: `GET /health`, `GET /v1/health`, `POST /v1/auth/login` only.
+
+## HTTP API (`/v1`, bearer auth)
+
+Mirrors the Tauri command surface: `/config`, `/vaults/{open,create,close,forget}`,
+`/files/{tree,content,binary,entries,delete,rename,move,copy-external,import-bytes}`
+(content via GET/PUT with JSON bodies), `/settings`, `/fonts|themes|snippets`,
+`/index/{rebuild,file,tags}`, `/db/{create,open,query,exec,list-rows,dump-hash,insert-row,update-cells,delete-row,restore-row,add-table,add-column,rename-table,drop-table,rename-column,drop-column,set-column-indexed}`,
+`/vault-query`, `/plugin-db/{query,exec,batch}`,
+`/sync/{state,shares,request-join,join-status,respond-join,mount-share,set-open-file,open-doc,doc-update,ack-disk-saved,awareness,live-preview,db-cursor,now,debug-stats,push-share-to-peer,respond-share-offer,remove-trusted-device,respond-delete-notice,restore-rejected-delete}`,
+`/auth/{me,tokens}`. Errors are `{"error": "…"}` with 4xx codes;
+bodies capped at 64 MiB.
+
+`GET /v1/events` (WebSocket; `Authorization` header or `?token=`) streams
+`{event, payload}` frames — the same names the Tauri app emits
+(`vault-fs-changed`, `collab-state-changed`, `collab-doc-update`, …).
+
+## MCP
+
+`POST /mcp` (also `/v1/mcp`) speaks stateless streamable-HTTP MCP
+(JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`).
+Tools: `vault_list_tree`, `vault_read_file`, `vault_write_file`,
+`vault_create_entry`, `vault_delete_entry`, `vault_rename_entry`,
+`vault_query_tags`, `vault_index_rebuild`, `db_query`, `db_list_rows`,
+`db_exec`, `sync_state`, `sync_now`. `mcp` scope = read tools,
+`mcp-write` = read + write tools.
+
+For stdio-only clients, bridge through the shim:
+
+```sh
+RN_DAEMON_TOKEN=rn_… riddlenote-mcp            # → http://127.0.0.1:7432/mcp
+RN_DAEMON_URL=http://nas:7432 riddlenote-mcp --token-file ~/.config/riddlenote/token
+```
+
+## systemd example
+
+```ini
+[Unit]
+Description=RiddleNote daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/riddlenote-daemon serve --bind 0.0.0.0:7432 --vault /srv/notes
+Restart=on-failure
+Environment=RN_DAEMON_TOKEN=rn_…
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Not in v1: Typst/PDF rendering commands (Tauri-only for now), MCP SSE
+streaming, and the Tauri UI talking to the daemon (it still uses the
+in-process core via `src-tauri/src/commands.rs`).

@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use crate::vault::resolve_scoped_path;
+use rn_core::vault::resolve_scoped_path;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,12 +1,7 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
 
-use super::paths::{clean_rel, effective_vault_scope_path, local_root_for_share, share_base_dir};
 
 pub const SYNC_ALPN: &[u8] = b"riddlenote/sync/1";
 pub(crate) const PAIRING_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -553,7 +548,7 @@ pub(crate) struct LocalDeleteTombstone {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DocsSyncLocalState {
+pub struct DocsSyncLocalState {
     #[serde(default)]
     pub seen_delete_ids: Vec<String>,
     #[serde(default)]

@@ -1,27 +1,22 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::fs;
 use std::str::FromStr;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_lite::StreamExt as _;
-use iroh::{EndpointAddr, EndpointId, PublicKey, SecretKey, Signature};
+use iroh::EndpointId;
 use iroh_blobs::api::blobs::ImportMode;
-use iroh_blobs::Hash as BlobHash;
-use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
-use iroh_docs::api::Doc as IrohDoc;
-use iroh_docs::engine::LiveEvent;
-use iroh_docs::store::{DownloadPolicy, Query};
-use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
-use tauri::AppHandle;
+use iroh_docs::{AuthorId, Entry};
 use yrs::{ReadTxn as _, Transact as _};
-use super::host::{CollabHost, TauriCollabHost};
+use super::host::CollabHost;
 
 use super::json_crdt::{
     apply_json_diff, is_json_rel_path, json_doc_to_string, seed_json_doc_if_empty,
 };
 use super::crdt::{
-    apply_text_diff, apply_updates, doc_full_state, doc_is_empty_sv, doc_text, new_device_doc,
+    apply_text_diff, apply_updates, doc_full_state, doc_is_empty_sv, doc_text,
     seed_doc_if_empty,
 };
 use super::paths::{clean_rel, share_base_dir, share_rel_to_vault_rel};
@@ -32,9 +27,8 @@ use super::store::{
     save_docs_sync_state, share_peer_set,
 };
 use super::types::{
-    CollabFileState, CollabSyncResult, DocDeleteAck, DocDeleteOp, DocMemberAddOp,
-    DocMembersManifest, DocRenameOp, DocsSyncLocalState, IncomingDeleteNotice,
-    LocalDeleteTombstone, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
+    CollabSyncResult, DocDeleteAck, DocDeleteOp, DocMemberAddOp,
+    DocMembersManifest, DocRenameOp, IncomingDeleteNotice, SharePeerPermission, ShareScope, SignedAuthorClaim,
     TrustedDevice,
 };
 use super::is_share_pending_mount;
@@ -53,17 +47,17 @@ impl CollabEngine {
     /// Full topological reconciliation of a share against its `iroh-docs` replica + local disk.
     pub(crate) async fn reconcile_share_doc(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
-        self.reconcile_share_doc_with_host(&TauriCollabHost(app.clone()), vault_path, share_id)
+        self.reconcile_share_doc_with_host(host, vault_path, share_id)
             .await
     }
 
     pub(crate) async fn reconcile_share_doc_with_host(
         &self,
-        host: &dyn CollabHost,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
@@ -404,9 +398,7 @@ impl CollabEngine {
                 }
                 let _ = save_collab_file(vault_path, &collab_file);
                 collab_state_changed = true;
-                if let Some(app) = host.tauri_app() {
-                    let _ = self.ensure_topic_sender(app, &share).await;
-                }
+                let _ = self.ensure_topic_sender(host, &share).await;
                 let addrs = all_member_addrs(&share, &local_id);
                 if !addrs.is_empty() {
                     let _ = doc.start_sync(addrs).await;
@@ -464,9 +456,7 @@ impl CollabEngine {
                 if share.owner_node_id == local_id {
                     let _ = self.publish_members_manifest(&doc, my_author, &share).await;
                 }
-                if let Some(app) = host.tauri_app() {
-                    let _ = self.ensure_topic_sender(app, &share).await;
-                }
+                let _ = self.ensure_topic_sender(host, &share).await;
                 let addrs = all_member_addrs(&share, &local_id);
                 if !addrs.is_empty() {
                     let _ = doc.start_sync(addrs).await;
@@ -1506,9 +1496,7 @@ impl CollabEngine {
             host.emit_event("vault-fs-changed", serde_json::json!({}));
         }
         if collab_state_changed {
-            if let Some(app) = host.tauri_app() {
-                self.emit_state(app, vault_path).await;
-            }
+            self.emit_state(host, vault_path).await;
         }
 
         let peers_contacted = doc
@@ -1521,21 +1509,8 @@ impl CollabEngine {
 
         if emitted_busy && !in_sync_now {
             let total_done = updated_files.len() + merged_files.len() + pushed_files.len();
-            if let Some(app) = host.tauri_app() {
-                self.emit_sync_status(app, "idle", 0, total_done, total_done, String::new())
-                    .await;
-            } else {
-                host.emit_event(
-                    "collab-sync-status",
-                    serde_json::json!({
-                        "state": "idle",
-                        "bytesPerSec": 0,
-                        "completedFiles": total_done,
-                        "totalFiles": total_done,
-                        "message": "",
-                    }),
-                );
-            }
+            self.emit_sync_status(host, "idle", 0, total_done, total_done, String::new())
+                .await;
         }
 
         crate::collab::store::append_sync_log(

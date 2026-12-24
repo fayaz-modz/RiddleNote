@@ -1,45 +1,30 @@
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::host::CollabHost;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_lite::StreamExt;
-use iroh::endpoint::Connection;
-use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobsProtocol;
-use iroh_docs::protocol::Docs;
-use iroh_gossip::api::{Event as GossipEvent, GossipSender};
-use iroh_gossip::net::Gossip;
-use tauri::{AppHandle, Emitter, Manager, State};
 use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, StateVector, Transact};
 
-use super::crdt::{
-    apply_text_diff, apply_updates, device_client_id, doc_full_state, doc_is_empty_sv, doc_text,
-    new_device_doc, seed_client_id, seed_doc_if_empty,
-};
+use super::crdt::doc_is_empty_sv;
 use super::docs_sync::{
-    add_local_delete_tombstone, apply_delete_ack_to_tombstones, DeleteAckOutcome, PREFIX_CRDT,
+    apply_delete_ack_to_tombstones, DeleteAckOutcome,
 };
 use super::paths::*;
-use super::crdt;
 use super::store::*;
 use super::types::*;
 use super::{
-    apply_share_ticket_updates, clear_removed_trusted, load_or_create_secret_key, parse_invite,
-    parse_topic_id, peers_including_owner, resolve_vault_rel_target, share_ticket_sync_for_peer,
-    upsert_trusted_device, is_share_pending_mount, CollabEngine, IrohNode, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+    apply_share_ticket_updates, share_ticket_sync_for_peer,
+    upsert_trusted_device, is_share_pending_mount, CollabEngine,
 };
 
 impl CollabEngine {
     pub(super) async fn handle_sync_request(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         remote_peer: &str,
         req: SyncWireRequest,
     ) -> SyncWireResponse {
@@ -109,7 +94,7 @@ impl CollabEngine {
                     | GossipMessage::DbCursor { sender_id, .. } => sender_id == remote_peer,
                 };
                 if sender_matches {
-                    self.handle_live_message(app, msg).await;
+                    self.handle_live_message(host, msg).await;
                 }
                 SyncWireResponse::LiveAck
             }
@@ -145,7 +130,7 @@ impl CollabEngine {
                 };
                 if share.peers.iter().any(|p| p.node_id == remote_peer) {
                     drop(state);
-                    let share = match self.ensure_share_doc(app, &vp, &share_id).await {
+                    let share = match self.ensure_share_doc(host, &vp, &share_id).await {
                         Ok((_, s)) => s,
                         Err(_) => share,
                     };
@@ -186,7 +171,7 @@ impl CollabEngine {
                     });
                 }
                 let _ = save_collab_file(&vp, &state);
-                self.emit_state(app, &vp).await;
+                self.emit_state(host, &vp).await;
                 SyncWireResponse::JoinPending { pairing_code: code }
             }
             SyncWireRequest::JoinStatus {
@@ -206,7 +191,7 @@ impl CollabEngine {
                     return SyncWireResponse::JoinRejected;
                 };
                 if share.peers.iter().any(|p| p.node_id == remote_peer) {
-                    let share = match self.ensure_share_doc(app, &vp, &share_id).await {
+                    let share = match self.ensure_share_doc(host, &vp, &share_id).await {
                         Ok((_, s)) => s,
                         Err(_) => share,
                     };
@@ -318,13 +303,13 @@ impl CollabEngine {
                             .map(|s| !is_share_pending_mount(&state, s, &local_id))
                             .unwrap_or(false);
                         let _ = save_collab_file(&vp, &state);
-                        self.emit_state(app, &vp).await;
+                        self.emit_state(host, &vp).await;
                         if is_mounted {
                             let eng = self.clone();
-                            let app_c = app.clone();
+                            let app_c = host.clone();
                             let vp_c = vp.clone();
                             let sid_c = share_id.clone();
-                            tauri::async_runtime::spawn(async move {
+                            crate::spawn(async move {
                                 let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
                             });
                         }
@@ -365,11 +350,11 @@ impl CollabEngine {
                             }
                             existing_share.share_media = offer.share_media;
                             let _ = save_collab_file(&vp, &state);
-                            self.emit_state(app, &vp).await;
+                            self.emit_state(host, &vp).await;
                             let eng = self.clone();
-                            let app_c = app.clone();
+                            let app_c = host.clone();
                             let sid = offer.share_id.clone();
-                            tauri::async_runtime::spawn(async move {
+                            crate::spawn(async move {
                                 let _ = eng.reconcile_share_doc(&app_c, &vp, &sid).await;
                             });
                             return SyncWireResponse::LiveAck;
@@ -382,7 +367,7 @@ impl CollabEngine {
                             .retain(|o| o.share_id != offer.share_id && o.id != offer.id);
                         state.incoming_offers.push(offer);
                         let _ = save_collab_file(&vp, &state);
-                        self.emit_state(app, &vp).await;
+                        self.emit_state(host, &vp).await;
                     }
                 }
                 SyncWireResponse::LiveAck
@@ -417,7 +402,7 @@ impl CollabEngine {
                                 .lock()
                                 .await
                                 .remove(&(vp.clone(), share_id.clone()));
-                            self.emit_state(app, &vp).await;
+                            self.emit_state(host, &vp).await;
                         }
                     }
                 }
@@ -431,7 +416,7 @@ impl CollabEngine {
                 share_tickets,
             } => {
                 if requester_node_id == remote_peer {
-                    self.mark_peer_online(app, vault_opt.as_deref(), remote_peer, None)
+                    self.mark_peer_online(host, vault_opt.as_deref(), remote_peer, None)
                         .await;
                     let mut status_dirty = false;
                     {
@@ -487,15 +472,15 @@ impl CollabEngine {
                             }
                             if dirty {
                                 let _ = save_collab_file(vp, &state);
-                                self.emit_state(app, vp).await;
+                                self.emit_state(host, vp).await;
                             } else if status_dirty {
-                                self.emit_state(app, vp).await;
+                                self.emit_state(host, vp).await;
                             }
                             for sid in updated_shares {
                                 let eng = self.clone();
-                                let app_c = app.clone();
+                                let app_c = host.clone();
                                 let vp_c = vp.clone();
-                                tauri::async_runtime::spawn(async move {
+                                crate::spawn(async move {
                                     let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid).await;
                                 });
                             }
@@ -539,10 +524,10 @@ impl CollabEngine {
                         if outcome != DeleteAckOutcome::NotFound {
                             save_docs_sync_state(vp, &sync_state);
                             if outcome == DeleteAckOutcome::GcDeleted && !ack.op_id.is_empty() {
-                                self.erase_own_delete_op(app, vp, &ack.share_id, &ack.op_id)
+                                self.erase_own_delete_op(host, vp, &ack.share_id, &ack.op_id)
                                     .await;
                             }
-                            self.emit_state(app, vp).await;
+                            self.emit_state(host, vp).await;
                         }
                     }
                 }
@@ -560,7 +545,7 @@ impl CollabEngine {
                     &vp,
                     &format!("wire: SyncTrigger received from {short} for share={share_id}"),
                 );
-                match self.rescan_and_sync_share(app, &vp, &share_id).await {
+                match self.rescan_and_sync_share(host, &vp, &share_id).await {
                     Ok(res) => {
                         append_sync_log(
                             &vp,

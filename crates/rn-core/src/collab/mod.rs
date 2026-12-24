@@ -26,25 +26,23 @@ pub use types::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use self::host::CollabHost;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_lite::StreamExt;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobsProtocol;
+use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_docs::protocol::Docs;
-use iroh_gossip::api::{Event as GossipEvent, GossipSender};
+use iroh_gossip::api::GossipSender;
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
-use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
-use yrs::{ReadTxn, StateVector, Transact};
 
 const DOCS_DIR_NAME: &str = "iroh_docs";
 const BLOBS_DIR_NAME: &str = "iroh_blobs";
@@ -145,15 +143,24 @@ impl Default for CollabEngineInner {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct SyncProtocolHandler {
-    pub(super) app: Option<AppHandle>,
+    pub(super) host: Option<Arc<dyn CollabHost>>,
     pub(super) engine: CollabEngine,
+}
+
+impl std::fmt::Debug for SyncProtocolHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncProtocolHandler")
+            .field("host", &self.host.as_ref().map(|_| "<host>"))
+            .field("engine", &self.engine)
+            .finish()
+    }
 }
 
 impl ProtocolHandler for SyncProtocolHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let Some(app) = self.app.as_ref() else {
+        let Some(host) = self.host.as_ref() else {
             return Ok(());
         };
         let remote_id = connection.remote_id().to_string();
@@ -162,10 +169,10 @@ impl ProtocolHandler for SyncProtocolHandler {
         // (cursors, selections, draft strokes) — zero backlog, zero head-of-line blocking.
         {
             let conn_dg = connection.clone();
-            let app_dg = app.clone();
+            let app_dg = host.clone();
             let engine_dg = self.engine.clone();
             let remote_dg = remote_id.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::spawn(async move {
                 while let Ok(bytes) = conn_dg.read_datagram().await {
                     if let Ok(msg) = serde_json::from_slice::<GossipMessage>(&bytes) {
                         let sender_matches = match &msg {
@@ -186,15 +193,15 @@ impl ProtocolHandler for SyncProtocolHandler {
         // (exact Excalidraw/plugin elements — zero Y.Doc, zero dirty mark, zero MTU limit).
         {
             let conn_uni = connection.clone();
-            let app_uni = app.clone();
+            let app_uni = host.clone();
             let engine_uni = self.engine.clone();
             let remote_uni = remote_id.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::spawn(async move {
                 while let Ok(mut recv) = conn_uni.accept_uni().await {
                     let app_c = app_uni.clone();
                     let engine_c = engine_uni.clone();
                     let remote_c = remote_uni.clone();
-                    tauri::async_runtime::spawn(async move {
+                    crate::spawn(async move {
                         let Ok(bytes) = recv.read_to_end(2 * 1024 * 1024).await else {
                             return;
                         };
@@ -214,10 +221,10 @@ impl ProtocolHandler for SyncProtocolHandler {
             let Ok((mut send, mut recv)) = connection.accept_bi().await else {
                 break;
             };
-            let app_c = app.clone();
+            let app_c = host.clone();
             let engine_c = self.engine.clone();
             let remote_c = remote_id.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::spawn(async move {
                 let Ok(req_bytes) = recv.read_to_end(16 * 1024 * 1024).await else {
                     return;
                 };
@@ -261,16 +268,8 @@ pub(super) fn load_or_create_secret_key_in(dir: &std::path::Path) -> Result<Secr
     Ok(key)
 }
 
-fn load_or_create_secret_key(app: &AppHandle) -> Result<SecretKey, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Missing app data dir: {e}"))?;
-    load_or_create_secret_key_in(&dir)
-}
-
-pub(crate) fn local_endpoint_id(app: &AppHandle) -> Result<String, String> {
-    let key = load_or_create_secret_key(app)?;
+pub fn local_endpoint_id(data_dir: &std::path::Path) -> Result<String, String> {
+    let key = load_or_create_secret_key_in(data_dir)?;
     Ok(key.public().to_string())
 }
 
@@ -523,6 +522,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn smoke_iroh_docs_startup_and_state() {
+        use iroh_blobs::store::fs::FsStore;
+        use iroh_blobs::BlobsProtocol;
         let base = std::env::temp_dir().join(format!("rn-smoke-{}", now_unix_secs()));
         let blobs_dir = base.join("iroh_blobs");
         let docs_dir = base.join("iroh_docs");
@@ -567,7 +568,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconcile_share_doc_with_host_works_without_tauri_app() {
-        use crate::collab::host::test_host::MemoryCollabHost;
+        use crate::collab::host::MemoryCollabHost;
         let base = std::env::temp_dir().join(format!("rn-rec-test-{}", now_unix_secs()));
         let _ = fs::remove_dir_all(&base);
         let data_dir = base.join("app_data");
@@ -576,7 +577,7 @@ mod tests {
         fs::create_dir_all(&vault_dir).unwrap();
         fs::write(vault_dir.join("note.md"), "# Hello\nWorld\n").unwrap();
 
-        let host = MemoryCollabHost::new(data_dir);
+        let host: Arc<dyn super::host::CollabHost> = Arc::new(MemoryCollabHost::new(data_dir));
         let engine = CollabEngine::default();
         let node = engine.ensure_node_with_host(&host).await.unwrap();
         let vp = vault_dir.to_string_lossy().to_string();
@@ -622,7 +623,7 @@ mod tests {
             add_local_delete_tombstone_acked, add_local_delete_tombstone_tracked,
             apply_delete_ack_to_tombstones, DeleteAckOutcome, PREFIX_CRDT,
         };
-        use crate::collab::host::test_host::MemoryCollabHost;
+        use crate::collab::host::MemoryCollabHost;
 
         let base = std::env::temp_dir().join(format!("rn-del-respawn-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -633,7 +634,7 @@ mod tests {
         let note_path = vault_dir.join("note.md");
         fs::write(&note_path, "# Secret\n").unwrap();
 
-        let host = MemoryCollabHost::new(data_dir);
+        let host: Arc<dyn super::host::CollabHost> = Arc::new(MemoryCollabHost::new(data_dir));
         let engine = CollabEngine::default();
         let node = engine.ensure_node_with_host(&host).await.unwrap();
         let vp = vault_dir.to_string_lossy().to_string();

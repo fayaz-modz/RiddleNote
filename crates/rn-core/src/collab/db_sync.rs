@@ -1,10 +1,10 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use iroh_docs::api::Doc as IrohDoc;
 use iroh_docs::AuthorId;
-use tauri::{AppHandle, Emitter, Manager};
 
 use super::docs_sync::{all_member_addrs, is_delete_pending, is_locally_deleted};
 use super::host::CollabHost;
@@ -15,7 +15,7 @@ use super::store::{
 };
 use super::types::{CollabFileState, DocsSyncLocalState, GossipMessage, ShareEntry};
 use super::CollabEngine;
-use crate::database::{Database, DatabasePool, Op};
+use crate::database::{Database, Op};
 
 pub(crate) const PREFIX_DBOPS: &str = "dbops:";
 
@@ -29,14 +29,15 @@ fn vault_rel_from_abs(vault_path: &str, abs_path: &str) -> Option<String> {
 /// Middleware called by `DatabasePool` after any mutating DB command.
 /// Broadcasts ops live over gossip AND persists them into `iroh-docs` (`dbops:`)
 /// so offline peers merge them on reconnect.
-pub fn notify_db_ops(app: &AppHandle, abs_db_path: &str, ops: Vec<Op>) {
+pub fn notify_db_ops(engine: &CollabEngine, host: &Arc<dyn CollabHost>, abs_db_path: &str, ops: Vec<Op>) {
     if ops.is_empty() {
         return;
     }
-    let app_c = app.clone();
+    let app_c = host.clone();
+    let eng_c = engine.clone();
     let abs_c = abs_db_path.to_string();
-    tauri::async_runtime::spawn(async move {
-        let engine = app_c.state::<CollabEngine>().inner().clone();
+    crate::spawn(async move {
+        let engine = eng_c;
         let Some(vp) = engine.inner.active_vault.read().await.clone() else {
             return;
         };
@@ -96,7 +97,7 @@ pub fn notify_db_ops(app: &AppHandle, abs_db_path: &str, ops: Vec<Op>) {
 }
 
 impl CollabEngine {
-    pub(crate) async fn gc_share_databases(&self, app: &AppHandle, vault_path: &str, share_id: &str) {
+    pub(crate) async fn gc_share_databases(&self, host: &Arc<dyn CollabHost>, vault_path: &str, share_id: &str) {
         let local_id = {
             let guard = self.inner.node.lock().await;
             guard
@@ -116,7 +117,9 @@ impl CollabEngine {
         let Ok(files) = super::store::collect_share_files(vault_path, share, &local_id, None) else {
             return;
         };
-        let pool = app.state::<DatabasePool>();
+        let Some(pool) = host.database_pool() else {
+            return;
+        };
         for rel in files {
             if !rel.to_lowercase().ends_with(".rdb") {
                 continue;
@@ -132,7 +135,7 @@ impl CollabEngine {
 
     pub(crate) async fn publish_db_ops(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share: &ShareEntry,
         share_rel: &str,
@@ -141,7 +144,7 @@ impl CollabEngine {
         if ops.is_empty() {
             return;
         }
-        let Ok(node) = self.ensure_node(app).await else {
+        let Ok(node) = self.ensure_node(host).await else {
             return;
         };
         if !is_authorized_for_path(share, &node.node_id_str, share_rel, true) {
@@ -151,7 +154,7 @@ impl CollabEngine {
             return;
         };
         self.broadcast_live_message(
-            app,
+            host,
             share,
             GossipMessage::DbOps {
                 share_id: share.id.clone(),
@@ -161,7 +164,7 @@ impl CollabEngine {
             },
         )
         .await;
-        if let Ok((doc, _)) = self.ensure_share_doc(app, vault_path, &share.id).await {
+        if let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await {
             let batch_id = ops
                 .first()
                 .map(|o| o.op_id.clone())
@@ -179,7 +182,7 @@ impl CollabEngine {
 
     pub(crate) async fn apply_remote_db_ops_to_share(
         &self,
-        app: &AppHandle,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         share: &ShareEntry,
         local_id: &str,
@@ -214,28 +217,38 @@ impl CollabEngine {
             }
         }
         let abs_str = abs.to_string_lossy().replace('\\', "/");
-        let applied = app
-            .state::<DatabasePool>()
-            .with_db(&abs_str, local_id, |db| {
-                let n = db.apply_remote_ops(ops)?;
-                if n > 0 {
-                    let _ = db.checkpoint();
-                }
-                Ok(n)
-            })
-            .unwrap_or(0);
+        let applied = match host.database_pool() {
+            Some(pool) => pool
+                .with_db(&abs_str, local_id, |db| {
+                    let n = db.apply_remote_ops(ops)?;
+                    if n > 0 {
+                        let _ = db.checkpoint();
+                    }
+                    Ok(n)
+                })
+                .unwrap_or(0),
+            None => Database::open(&abs, local_id)
+                .and_then(|mut db| {
+                    let n = db.apply_remote_ops(ops)?;
+                    if n > 0 {
+                        let _ = db.checkpoint();
+                    }
+                    Ok(n)
+                })
+                .unwrap_or(0),
+        };
         if created_new {
-            let _ = app.emit("vault-fs-changed", serde_json::json!({}));
+            let _ = host.emit_event("vault-fs-changed", serde_json::to_value(serde_json::json!({})).unwrap_or(serde_json::Value::Null));
         }
         if applied > 0 || created_new {
-            let _ = app.emit("db-changed", serde_json::json!({ "path": abs_str }));
+            let _ = host.emit_event("db-changed", serde_json::to_value(serde_json::json!({ "path": abs_str })).unwrap_or(serde_json::Value::Null));
         }
         applied
     }
 
     pub(crate) async fn reconcile_db_ops_with_host(
         &self,
-        host: &dyn CollabHost,
+        host: &Arc<dyn CollabHost>,
         vault_path: &str,
         doc: &IrohDoc,
         base: &Path,
@@ -302,9 +315,8 @@ impl CollabEngine {
                 *disk_changed = true;
             }
             let abs_str = abs.to_string_lossy().replace('\\', "/");
-            let applied = if let Some(app) = host.tauri_app() {
-                app.state::<DatabasePool>()
-                    .with_db(&abs_str, local_id, |db| {
+            let applied = if let Some(pool) = host.database_pool() {
+                pool.with_db(&abs_str, local_id, |db| {
                         let n = db.apply_remote_ops(&ops)?;
                         if n > 0 {
                             let _ = db.checkpoint();

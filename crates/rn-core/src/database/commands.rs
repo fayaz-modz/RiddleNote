@@ -5,9 +5,10 @@ use super::Database;
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::SyncHooks;
 use std::time::SystemTime;
-use tauri::{AppHandle, State};
 
 type FileStamp = (u64, Option<SystemTime>);
 
@@ -20,8 +21,14 @@ struct PooledDb {
 /// automatically reopens a handle if the underlying file's size or mtime
 /// changed externally (e.g. after P2P sync).
 #[derive(Default)]
-pub struct DatabasePool {
+struct DatabasePoolInner {
     entries: Mutex<HashMap<(PathBuf, String), PooledDb>>,
+}
+
+/// Cloneable handle; clones share the same underlying cache.
+#[derive(Default, Clone)]
+pub struct DatabasePool {
+    inner: Arc<DatabasePoolInner>,
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -43,7 +50,7 @@ impl DatabasePool {
     ) -> Result<T, String> {
         let key = (canonical_key(path), node_id.to_string());
         let current_stamp = file_stamp(&key.0);
-        let mut guard = self.entries.lock().map_err(|_| "DatabasePool poisoned".to_string())?;
+        let mut guard = self.inner.entries.lock().map_err(|_| "DatabasePool poisoned".to_string())?;
 
         let stale = guard
             .get(&key)
@@ -63,7 +70,7 @@ impl DatabasePool {
 
     pub fn with_db_sync<T>(
         &self,
-        app: &AppHandle,
+        hooks: Option<&SyncHooks>,
         path: &str,
         node_id: &str,
         f: impl FnOnce(&mut Database) -> DbResult<T>,
@@ -83,14 +90,16 @@ impl DatabasePool {
             Ok(out)
         })?;
         if !ops_to_sync.is_empty() {
-            crate::collab::notify_db_ops(app, path, ops_to_sync);
+            if let Some(hooks) = hooks {
+                crate::collab::notify_db_ops(&hooks.engine, &hooks.host, path, ops_to_sync);
+            }
         }
         Ok(res)
     }
 
     pub fn evict(&self, path: &str) {
         let target = canonical_key(path);
-        if let Ok(mut guard) = self.entries.lock() {
+        if let Ok(mut guard) = self.inner.entries.lock() {
             guard.retain(|(p, _), _| p != &target);
         }
     }
@@ -105,16 +114,14 @@ fn json_map_to_values(m: &BTreeMap<String, JsonValue>) -> Vec<(String, Value)> {
     m.iter().map(|(k, v)| (k.clone(), json_input_to_value(v))).collect()
 }
 
-#[tauri::command]
-pub fn db_create(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<String, String> {
+pub fn db_create(pool: &DatabasePool, path: String, node_id: String) -> Result<String, String> {
     pool.evict(&path);
     Database::create(&path, &node_id)
         .map(|d| d.db_id().unwrap_or_default())
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn db_open(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<JsonValue, String> {
+pub fn db_open(pool: &DatabasePool, path: String, node_id: String) -> Result<JsonValue, String> {
     pool.with_db(&path, &node_id, |db| {
         let mut tables = Vec::new();
         for t in db.tables()? {
@@ -138,17 +145,16 @@ pub fn db_open(pool: State<'_, DatabasePool>, path: String, node_id: String) -> 
     })
 }
 
-#[tauri::command]
 pub fn db_add_table(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     name: String,
     columns: Vec<Map<String, JsonValue>>,
     dedup_mode: Option<String>,
 ) -> Result<String, String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let specs: Vec<ColumnSpec> = columns
             .iter()
             .map(|m| ColumnSpec {
@@ -164,10 +170,9 @@ pub fn db_add_table(
     })
 }
 
-#[tauri::command]
 pub fn db_add_column(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
@@ -176,7 +181,7 @@ pub fn db_add_column(
     target_table: Option<String>,
     target_column: Option<String>,
 ) -> Result<String, String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let spec = ColumnSpec {
             name,
             kind: kind.unwrap_or_else(|| "text".into()),
@@ -189,134 +194,123 @@ pub fn db_add_column(
     })
 }
 
-#[tauri::command]
 pub fn db_rename_table(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     new_name: String,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let b = db.rename_table(&table, &new_name)?;
         apply_bundle_cmd(db, b)
     })
 }
 
-#[tauri::command]
-pub fn db_drop_table(app: AppHandle,
-    pool: State<'_, DatabasePool>, path: String, node_id: String, table: String) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+pub fn db_drop_table(hooks: Option<&SyncHooks>,
+    pool: &DatabasePool, path: String, node_id: String, table: String) -> Result<(), String> {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let b = db.drop_table(&table)?;
         apply_bundle_cmd(db, b)
     })
 }
 
-#[tauri::command]
 pub fn db_rename_column(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     column: String,
     new_name: String,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let b = db.rename_column(&table, &column, &new_name)?;
         apply_bundle_cmd(db, b)
     })
 }
 
-#[tauri::command]
 pub fn db_drop_column(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     column: String,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let b = db.drop_column(&table, &column)?;
         apply_bundle_cmd(db, b)
     })
 }
 
-#[tauri::command]
 pub fn db_set_column_indexed(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     column: String,
     indexed: bool,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| {
+    pool.with_db_sync(hooks, &path, &node_id, |db| {
         let b = db.set_column_indexed(&table, &column, indexed)?;
         apply_bundle_cmd(db, b)
     })
 }
 
-#[tauri::command]
 pub fn db_insert_row(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     values: BTreeMap<String, JsonValue>,
 ) -> Result<String, String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| db.insert_row(&table, &json_map_to_values(&values)))
+    pool.with_db_sync(hooks, &path, &node_id, |db| db.insert_row(&table, &json_map_to_values(&values)))
 }
 
-#[tauri::command]
 pub fn db_update_cells(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     row_id: String,
     values: BTreeMap<String, JsonValue>,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| db.update_cells(&table, &row_id, &json_map_to_values(&values)))
+    pool.with_db_sync(hooks, &path, &node_id, |db| db.update_cells(&table, &row_id, &json_map_to_values(&values)))
 }
 
-#[tauri::command]
 pub fn db_delete_row(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     row_id: String,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| db.set_deleted(&table, &row_id, true))
+    pool.with_db_sync(hooks, &path, &node_id, |db| db.set_deleted(&table, &row_id, true))
 }
 
-#[tauri::command]
 pub fn db_restore_row(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
     row_id: String,
 ) -> Result<(), String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| db.set_deleted(&table, &row_id, false))
+    pool.with_db_sync(hooks, &path, &node_id, |db| db.set_deleted(&table, &row_id, false))
 }
 
-#[tauri::command]
-pub fn db_dump_hash(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<String, String> {
+pub fn db_dump_hash(pool: &DatabasePool, path: String, node_id: String) -> Result<String, String> {
     pool.with_db(&path, &node_id, |db| db.dump_hash(true))
 }
 
-#[tauri::command]
 pub fn db_query(
-    pool: State<'_, DatabasePool>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     sql: String,
@@ -325,21 +319,19 @@ pub fn db_query(
     pool.with_db(&path, &node_id, |db| db.query(&sql, params.as_deref().unwrap_or(&[])))
 }
 
-#[tauri::command]
 pub fn db_exec(
-    app: AppHandle,
-    pool: State<'_, DatabasePool>,
+    hooks: Option<&SyncHooks>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     sql: String,
     params: Option<Vec<JsonValue>>,
 ) -> Result<ExecResult, String> {
-    pool.with_db_sync(&app, &path, &node_id, |db| db.exec(&sql, params.as_deref().unwrap_or(&[])))
+    pool.with_db_sync(hooks, &path, &node_id, |db| db.exec(&sql, params.as_deref().unwrap_or(&[])))
 }
 
-#[tauri::command]
 pub fn db_list_rows(
-    pool: State<'_, DatabasePool>,
+    pool: &DatabasePool,
     path: String,
     node_id: String,
     table: String,
@@ -351,7 +343,6 @@ pub fn db_list_rows(
 
 /// Query frontend-materialized tables (vault notes/properties/links for
 /// `sql:` blocks in notes) with the same validated SELECT engine.
-#[tauri::command]
 pub fn vault_query(
     tables: Vec<TempTableInput>,
     sql: String,
