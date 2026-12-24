@@ -481,6 +481,7 @@
     null
   );
   let paletteOpen = $state(false);
+  let exitDialogOpen = $state(false);
   let isFullscreen = $state(false);
   let prevLeftBeforeFs = true;
   let prevRightBeforeFs = true;
@@ -655,21 +656,23 @@
 
   let stackDepth = $derived.by(() => {
     let depth = 0;
+    if (isMobile && isFullscreen) depth += 1;
     if (settingsOpen) depth += 1;
     if (settingsOpen && isMobile && settingsSection) depth += 1;
     if (vaultManagerOpen) depth += 1;
     if (paletteOpen) depth += 1;
     if (presetDialogOpen) depth += 1;
     if (acceptOfferOpen) depth += 1;
+    if (exitDialogOpen) depth += 1;
     if (collabStore.dialogRequest) depth += 1;
     return depth;
   });
 
   function popTopModalLayer(): boolean {
-    // Topmost layer first: dialogs/settings sit *above* the drawers (the
-    // left drawer stays open underneath mobile settings), so drawers are
-    // checked last — otherwise the first back press only closes the
-    // invisible drawer and settings back looks broken.
+    if (exitDialogOpen) {
+      exitDialogOpen = false;
+      return true;
+    }
     if (acceptOfferOpen) {
       acceptOfferOpen = false;
       return true;
@@ -702,6 +705,10 @@
       leftDrawerOpen = false;
       rightDrawerOpen = false;
       vaultMenuOpen = false;
+      return true;
+    }
+    if (isMobile && isFullscreen) {
+      void toggleFullscreen();
       return true;
     }
     return false;
@@ -1011,7 +1018,7 @@
       });
       baseSettings = persisted.base;
       devicePartials = persisted.partials;
-    } else if (vaultPath) {
+    } else if (vaultPath && layeredSettingsLoaded) {
       await writeVaultSettings(vaultPath, next);
     }
   }
@@ -1443,6 +1450,24 @@
           goBack();
           return;
         }
+        if (activeNotePath) {
+          const pane =
+            (shellPaneId ? layout.pane(shellPaneId) : null) ??
+            layout.pane(layout.focusedPaneId);
+          if (pane?.activeTabId) {
+            const tab = layout.tab(pane.activeTabId);
+            if (tab) {
+              closeTab(tab);
+              navHistory = [];
+              navIndex = -1;
+              return;
+            }
+          }
+          activeNotePath = null;
+          navHistory = [];
+          navIndex = -1;
+          return;
+        }
         if (canGoBack) {
           try {
             history.back();
@@ -1451,7 +1476,7 @@
           }
           return;
         }
-        void exit(0);
+        exitDialogOpen = true;
       });
     } catch {
       // Back-button handling is Android-only.
@@ -1524,11 +1549,8 @@
       }
     });
 
-    await refreshVaultFonts();
-    await refreshVaultThemesAndSnippets();
-
-    try {
-      if (vaultPath) {
+    if (vaultPath) {
+      try {
         const device = untrack(() => settingsDevice);
         const loaded = await loadLayeredSettings(vaultPath, device);
         baseSettings = loaded.base;
@@ -1538,10 +1560,14 @@
         settings = loaded.settings;
         viewMode = loaded.settings.defaultViewMode === "preview" ? "preview" : "edit";
         applyVaultSettings(loaded.settings);
+      } catch (err) {
+        console.error("[RN_WS] loadLayeredSettings failed", err);
+        applyVaultSettings(settings);
       }
-    } catch {
-      applyVaultSettings(settings);
     }
+
+    await refreshVaultFonts();
+    await refreshVaultThemesAndSnippets();
 
     try {
       await refreshTree();
@@ -1554,6 +1580,19 @@
       config.sync.deviceName,
       config.sync.avatarId
     );
+    if (collabReady && vaultPath && collabStore.shares.length > 0) {
+      void (async () => {
+        for (const share of collabStore.shares) {
+          try {
+            await syncCollabShare(vaultPath, share.id);
+          } catch {
+            // Error toast & status already surfaced by syncCollabShare.
+          }
+        }
+        await refreshTree();
+        await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
+      })();
+    }
     if (!collabReady && vaultPath) {
       collabRetryTimer = setInterval(() => {
         if (collabStore.localNodeId || !vaultPath) {
@@ -3410,6 +3449,7 @@
         (t) => path === t.relPath || (t.isDir && path.startsWith(`${t.relPath}/`))
       );
     tabSave.cancelTimersWhere(isDeleted);
+    tabSave.clearPendingWhere(isDeleted);
     for (const [rel, timer] of indexTimers.entries()) {
       if (isDeleted(rel)) {
         clearTimeout(timer);
@@ -3418,14 +3458,14 @@
     }
     try {
       await deleteVaultEntries(vaultPath, rels);
-      for (const tabId of layout.tabIdsMatching(isDeleted)) {
-        const isShellPane = layout.findPaneByTab(tabId)?.id === shellPaneId;
-        layout.removeTab(tabId, isShellPane, shellPaneId ?? undefined);
-      }
       for (const tab of tabs) {
         if (isDeleted(tab.relPath)) index.forget(tab.relPath);
       }
       tabs = tabs.filter((tab) => !isDeleted(tab.relPath));
+      for (const tabId of layout.tabIdsMatching(isDeleted)) {
+        const isShellPane = layout.findPaneByTab(tabId)?.id === shellPaneId;
+        layout.removeTab(tabId, isShellPane, shellPaneId ?? undefined);
+      }
       syncActiveNote();
       selectedPaths = selectedPaths.filter((p) => !isDeleted(p));
       await refreshTree();
@@ -4685,7 +4725,7 @@
       {@const total = totalKnownPeers()}
       {@const s = collabStore.syncStatus}
       {@const effectiveState =
-        s.state === "indexing" || s.state === "syncing"
+        s.state === "indexing" || s.state === "syncing" || s.state === "error" || s.state === "conflict"
           ? s.state
           : total > 0 && online === 0
             ? "offline"
@@ -4701,9 +4741,13 @@
           ? `Syncing ${formatSyncRate(s.bytesPerSec)} (${s.completedFiles}/${s.totalFiles})`
           : effectiveState === "indexing"
             ? "Indexing files…"
-            : total > 0
-              ? `${effectiveState} • ${online}/${total} online`
-              : "Synced"}
+            : effectiveState === "error"
+              ? `Sync error: ${s.message}`
+              : effectiveState === "conflict"
+                ? `Sync conflicts: ${s.message}`
+                : total > 0
+                  ? `${effectiveState} • ${online}/${total} online`
+                  : "Synced"}
         onclick={(e) => {
           e.stopPropagation();
           syncPopoverOpen = !syncPopoverOpen;
@@ -4711,14 +4755,17 @@
       >
         {#if effectiveState === "indexing" || effectiveState === "syncing"}
           <ArrowsClockwise size={13} class="rn-spin" />
-        {:else if effectiveState === "offline"}
+          {#if s.totalFiles > 0}
+            <span>{s.completedFiles}/{s.totalFiles}</span>
+          {/if}
+        {:else if effectiveState === "offline" || effectiveState === "error"}
           <CloudSlash size={13} class="rn-sync-icon-offline" />
-        {:else if effectiveState === "pending"}
+        {:else if effectiveState === "pending" || effectiveState === "conflict"}
           <Clock size={13} class="rn-sync-icon-pending" />
         {:else}
           <CloudCheck size={13} class="rn-sync-icon-synced" />
         {/if}
-        {#if total > 0}
+        {#if total > 0 && effectiveState !== "indexing" && effectiveState !== "syncing"}
           <span>{online}/{total}</span>
         {/if}
       </button>
@@ -4738,8 +4785,9 @@
   {@const online = onlinePeerCount()}
   {@const total = totalKnownPeers()}
   {@const s = collabStore.syncStatus}
+  {@const last = collabStore.lastSyncResult}
   {@const effectiveState =
-    s.state === "indexing" || s.state === "syncing" || s.state === "error"
+    s.state === "indexing" || s.state === "syncing" || s.state === "error" || s.state === "conflict"
       ? s.state
       : total > 0 && online === 0
         ? "offline"
@@ -4772,6 +4820,9 @@
       {:else if effectiveState === "error"}
         <CloudSlash size={15} class="rn-sync-icon-offline" />
         <span class="rn-sync-popover-label">sync error</span>
+      {:else if effectiveState === "conflict"}
+        <Clock size={15} class="rn-sync-icon-pending" />
+        <span class="rn-sync-popover-label">conflicts detected</span>
       {:else if effectiveState === "offline"}
         <CloudSlash size={15} class="rn-sync-icon-offline" />
         <span class="rn-sync-popover-label">offline</span>
@@ -4783,8 +4834,25 @@
         <span class="rn-sync-popover-label">synced</span>
       {/if}
     </div>
-    {#if s.message && (effectiveState === "indexing" || effectiveState === "syncing")}
-      <div class="rn-note-path" style="word-break: break-all;">{s.message}</div>
+    {#if s.message}
+      <div class="rn-note-path" style="word-break: break-word;">{s.message}</div>
+    {/if}
+    {#if last && (last.updatedFiles.length > 0 || last.pushedFiles.length > 0 || last.mergedFiles.length > 0)}
+      <div class="rn-note-path">
+        Last sync: {last.pushedFiles.length} up · {last.updatedFiles.length} down · {last.mergedFiles.length} merged
+      </div>
+    {/if}
+    {#if last && last.conflictFiles.length > 0}
+      <div class="rn-note-path" style="color: var(--rn-amber, #d97706); word-break: break-word;">
+        Conflicts ({last.conflictFiles.length}): {last.conflictFiles.slice(0, 4).join(", ")}
+      </div>
+    {/if}
+    {#if last && last.errors.length > 0}
+      <div class="rn-note-path" style="color: var(--rn-red, #dc2626); word-break: break-word;">
+        {#each last.errors.slice(0, 3) as err}
+          <div>{err}</div>
+        {/each}
+      </div>
     {/if}
     {#if total > 0}
       <div class="rn-note-path">{online}/{total} peers online</div>
@@ -4793,16 +4861,27 @@
       <Button
         class="rn-btn-neutral"
         data-rn-variant="neutral"
+        disabled={collabStore.syncing}
         onclick={async () => {
           for (const share of collabStore.shares) {
-            await syncCollabShare(vaultPath, share.id);
+            try {
+              await syncCollabShare(vaultPath, share.id);
+            } catch {
+              // Error toast & status already surfaced by syncCollabShare.
+            }
           }
           await refreshTree();
           await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
         }}
       >
-        <ArrowsClockwise size={13} />
-        <span>Sync now</span>
+        <ArrowsClockwise size={13} class={collabStore.syncing ? "rn-spin" : ""} />
+        <span>
+          {effectiveState === "indexing"
+            ? "Indexing…"
+            : collabStore.syncing
+              ? "Syncing…"
+              : "Sync now"}
+        </span>
       </Button>
     {/if}
   </PopoverContent>
@@ -6077,6 +6156,29 @@
     {/each}
   </div>
 {/snippet}
+
+<AlertDialog bind:open={exitDialogOpen}>
+  <AlertDialogBackdrop />
+  <AlertDialogContent>
+    <div data-slot="stack">
+      <AlertDialogTitle>Exit RiddleNote?</AlertDialogTitle>
+      <AlertDialogDescription>
+        Press Exit to close the app.
+      </AlertDialogDescription>
+    </div>
+    <div data-slot="row" style="justify-content: flex-end; margin-top: 1rem;">
+      <AlertDialogClose class="rn-btn-neutral">Cancel</AlertDialogClose>
+      <AlertDialogClose
+        data-rn-variant="destructive"
+        class="rn-btn-danger"
+        value="confirm"
+        onclick={() => void exit(0)}
+      >
+        Exit
+      </AlertDialogClose>
+    </div>
+  </AlertDialogContent>
+</AlertDialog>
 
 {#if notificationsOpen}
   {#if isMobile}

@@ -1282,7 +1282,9 @@ class BlockHtmlWidget extends WidgetType {
     readonly allowJs: boolean,
     readonly sourcePos: number,
     readonly vaultPath = "",
-    readonly relPath = ""
+    readonly relPath = "",
+    readonly jsPreamble = "",
+    readonly vaultEntries: VaultEntry[] = []
   ) {
     super();
   }
@@ -1293,7 +1295,8 @@ class BlockHtmlWidget extends WidgetType {
       other.needsIframe === this.needsIframe &&
       other.allowJs === this.allowJs &&
       other.vaultPath === this.vaultPath &&
-      other.relPath === this.relPath
+      other.relPath === this.relPath &&
+      other.jsPreamble === this.jsPreamble
     );
   }
 
@@ -1304,11 +1307,14 @@ class BlockHtmlWidget extends WidgetType {
     if (this.needsIframe) {
       const { html: strippedOnly } = sanitizeHtmlForNoJs(this.rawHtml);
       const frameId = nextIframeId("rn-cm-html");
-      registerIframeContext(frameId, this.vaultPath, this.relPath);
+      registerIframeContext(frameId, this.vaultPath, this.relPath, {
+        vaultEntries: this.vaultEntries,
+      });
       const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(
         this.rawHtml,
         this.allowJs,
-        frameId
+        frameId,
+        { relPath: this.relPath, jsPreamble: this.jsPreamble }
       );
 
       if (!this.allowJs && !strippedOnly.trim() && hadBlockedJs) {
@@ -1492,6 +1498,31 @@ function buildDecorations(
   const getDocLines = () => {
     if (!docLinesCache) docLinesCache = doc.toString().split("\n");
     return docLinesCache;
+  };
+  let notebookJsPreambleCache: string | null = null;
+  const getNotebookJsPreamble = () => {
+    if (notebookJsPreambleCache !== null) return notebookJsPreambleCache;
+    if (!preview || !allowJs) {
+      notebookJsPreambleCache = "";
+      return "";
+    }
+    const parts: string[] = [];
+    const lines = getDocLines();
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim() === "```js:") {
+        const buf: string[] = [];
+        let j = i + 1;
+        while (j < lines.length && !lines[j].trim().startsWith("```")) {
+          buf.push(lines[j]);
+          j++;
+        }
+        const src = buf.join("\n").trim();
+        if (src) parts.push(src);
+        i = j;
+      }
+    }
+    notebookJsPreambleCache = parts.join("\n/*__RN_JS_BLOCK__*/\n");
+    return notebookJsPreambleCache;
   };
   installIframeHeightListener();
 
@@ -1830,24 +1861,38 @@ function buildDecorations(
       }
       if (endLineNo <= doc.lines) {
         const endLine = doc.line(endLineNo);
-        const code = buf.join("\n").trim();
-        const entriesNow = callbacks.getVaultEntries?.() ?? [];
-        const widget = new ExecBlockWidget(
-          execFence[1] as "sql" | "js" | "typst", code, line.from, vaultPath, relPath, allowJs,
-          entriesNow.map((e) => e.relPath).join("|"), entriesNow
-        );
         const inside = cursorOverlaps(line.from, endLine.to);
-        if (!inside) {
+        const shouldExec = preview || (execFence[1] === "typst" && !inside);
+        if (shouldExec) {
+          const code = buf.join("\n").trim();
+          const entriesNow = callbacks.getVaultEntries?.() ?? [];
+          const widget = new ExecBlockWidget(
+            execFence[1] as "sql" | "js" | "typst",
+            code,
+            line.from,
+            vaultPath,
+            relPath,
+            allowJs,
+            entriesNow.map((e) => e.relPath).join("|"),
+            entriesNow
+          );
           pushCollapsedBlock(line.from, endLine.to, widget);
         } else {
           for (let k = lineNo; k <= endLineNo; k++) {
             const l = doc.line(k);
-            items.push({ from: l.from, to: l.from, deco: Decoration.line({ class: "cm-rn-codeblock-line" }) });
+            const cls = [
+              "cm-rn-codeblock-line",
+              k === lineNo ? "cm-rn-codeblock-start" : "",
+              k === endLineNo ? "cm-rn-codeblock-end" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            items.push({
+              from: l.from,
+              to: l.from,
+              deco: Decoration.line({ class: cls }),
+            });
           }
-          items.push({
-            from: endLine.to, to: endLine.to,
-            deco: Decoration.widget({ widget, block: true, side: 1 }),
-          });
         }
         lineNo = endLineNo + 1;
         continue;
@@ -1915,13 +1960,13 @@ function buildDecorations(
       }
     }
 
-    // Single-line or multi-line HTML block (<div...>, <style>...</style>, <script>...</script>, etc.)
+    // Render HTML/script/style blocks only in preview mode; keep raw markup editable while editing.
     if (trimmed.startsWith("<")) {
       const htmlBlock = scanHtmlBlock(getDocLines(), lineNo - 1);
       if (htmlBlock) {
-        const endLine = doc.line(htmlBlock.endLineIdx + 1);
-        const inside = cursorOverlaps(line.from, endLine.to);
-        if (!inside) {
+        if (preview) {
+          const endLine = doc.line(htmlBlock.endLineIdx + 1);
+          const entriesNow = callbacks.getVaultEntries?.() ?? [];
           pushCollapsedBlock(
             line.from,
             endLine.to,
@@ -1931,7 +1976,9 @@ function buildDecorations(
               allowJs,
               line.from,
               vaultPath,
-              relPath
+              relPath,
+              htmlBlock.needsIframe ? getNotebookJsPreamble() : "",
+              entriesNow
             )
           );
         }
@@ -2525,14 +2572,20 @@ function buildDecorations(
       protectedRanges.push({ from: start, to: end });
       const execInline = /^(sql|js|typst):[ \t]+(\S.*)$/.exec(cm[1]);
       if (execInline) {
-        if (!cursorOverlaps(start, end)) {
+        if (preview || (execInline[1] === "typst" && !cursorOverlaps(start, end))) {
           const entriesNow = callbacks.getVaultEntries?.() ?? [];
           items.push({
             from: start, to: end,
             deco: Decoration.replace({
               widget: new ExecInlineWidget(
-                execInline[1] as "sql" | "js" | "typst", execInline[2].trim(), start, vaultPath, relPath, allowJs,
-                entriesNow.map((e) => e.relPath).join("|"), entriesNow
+                execInline[1] as "sql" | "js" | "typst",
+                execInline[2].trim(),
+                start,
+                vaultPath,
+                relPath,
+                allowJs,
+                entriesNow.map((e) => e.relPath).join("|"),
+                entriesNow
               ),
             }),
           });

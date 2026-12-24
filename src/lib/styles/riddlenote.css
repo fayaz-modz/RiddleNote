@@ -6911,7 +6911,8 @@
     .rn-pane:has(.rn-editor-toolbar) .rn-preview-pane,
     .rn-pane:has(.rn-editor-toolbar) .rn-editor-textarea,
     .rn-pane:has(.rn-editor-toolbar) .rn-html-preview-wrap,
-    .rn-pane:has(.rn-editor-toolbar) .rn-pane-body > .rn-db-wrap {
+    .rn-pane:has(.rn-editor-toolbar) .rn-pane-body > .rn-db-wrap,
+    .rn-pane:has(.rn-editor-toolbar) .rn-pane-body > .rn-plugin-web-host {
       padding-top: calc(var(--rn-mobile-tabbar-h) + var(--rn-mobile-toolbar-h) + 0.15rem);
     }
 
@@ -6922,7 +6923,8 @@
     .rn-editor-scroll-shell,
     .rn-preview-pane,
     .rn-html-preview-wrap,
-    .rn-pane-body > .rn-db-wrap {
+    .rn-pane-body > .rn-db-wrap,
+    .rn-pane-body > .rn-plugin-web-host {
       padding-bottom: 24px;
     }
 
@@ -6965,6 +6967,7 @@
     .rn-drawer-right .rn-pane:has(.rn-editor-toolbar) .rn-editor-textarea,
     .rn-drawer-right .rn-pane:has(.rn-editor-toolbar) .rn-html-preview-wrap,
     .rn-drawer-right .rn-pane:has(.rn-editor-toolbar) .rn-pane-body > .rn-db-wrap,
+    .rn-drawer-right .rn-pane:has(.rn-editor-toolbar) .rn-pane-body > .rn-plugin-web-host,
     .rn-drawer-right .rn-pane:not(:has(.rn-editor-toolbar)) .rn-pane-body {
       padding-top: 0;
     }
@@ -6972,7 +6975,8 @@
     .rn-drawer-right .rn-editor-scroll-shell,
     .rn-drawer-right .rn-preview-pane,
     .rn-drawer-right .rn-html-preview-wrap,
-    .rn-drawer-right .rn-pane-body > .rn-db-wrap {
+    .rn-drawer-right .rn-pane-body > .rn-db-wrap,
+    .rn-drawer-right .rn-pane-body > .rn-plugin-web-host {
       padding-bottom: 0;
     }
 

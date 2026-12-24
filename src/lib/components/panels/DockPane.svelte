@@ -1104,6 +1104,7 @@
           onPendingEdit={docHandlers.onPendingEdit}
           registerFlush={docHandlers.registerFlush}
           onSave={docHandlers.onSave}
+          onClose={() => closeTab(activeTab)}
           onOpenWikilink={(target) => ctx.openWikilink(target, pane.id)}
           onRename={docHandlers.onRename}
           onToggleViewMode={() =>

@@ -26,11 +26,15 @@
   } from "$lib/collab/collab.svelte";
   import { startLiveCollabSession } from "$lib/collab/liveSession";
   import { Compartment, EditorState, Prec, StateEffect } from "@codemirror/state";
-  import { EditorView, keymap } from "@codemirror/view";
+  import { drawSelection, EditorView, keymap } from "@codemirror/view";
   import { createRiddlenoteAutocomplete } from "$lib/editor/autocomplete";
   import { createMarkdownFoldingExtension } from "$lib/editor/folding";
   import { createSyntaxHighlightExtension } from "$lib/editor/highlight";
-  import { createVimExtension, setVimSaveHandler } from "$lib/editor/vim";
+  import {
+    createStandaloneCodeIdeExtension,
+    resolveMarkdownCodeLanguage,
+  } from "$lib/editor/embeddedIde";
+  import { createVimExtension, setVimCloseHandler, setVimSaveHandler } from "$lib/editor/vim";
   import { hotkeyRegistry } from "$lib/hotkeys/registry.svelte";
   import {
     ArrowClockwise,
@@ -165,6 +169,7 @@
     onPendingEdit?: (pending: boolean) => void;
     registerFlush?: (flush: () => void) => () => void;
     onSave: () => void;
+    onClose?: () => void;
     onOpenWikilink: (target: string) => void;
     onRename?: (nextTitle: string) => Promise<void> | void;
     onToggleViewMode?: () => void;
@@ -191,6 +196,7 @@
     onPendingEdit,
     registerFlush,
     onSave,
+    onClose,
     onOpenWikilink,
     onRename,
     onToggleViewMode,
@@ -199,6 +205,9 @@
   let ext = $derived(relPath.split(".").pop()?.toLowerCase() ?? "md");
   let isMarkdown = $derived(ext === "md");
   let isTypst = $derived(ext === "typ" && pluginManager.isEnabled("typst"));
+  let isCodeIdeFile = $derived(
+    ext === "html" || ext === "htm" || ext === "js" || ext === "mjs" || ext === "cjs" || ext === "sql"
+  );
   $effect(() => {
     if (!isTypst) {
       TypstPreviewComp = null;
@@ -212,7 +221,7 @@
       cancelled = true;
     };
   });
-  let usesCodeMirror = $derived(isMarkdown || isTypst);
+  let usesCodeMirror = $derived(isMarkdown || isTypst || isCodeIdeFile);
   let isPdf = $derived(ext === "pdf");
   let isPreview = $derived(viewMode === "preview");
 
@@ -1059,6 +1068,18 @@
         ".cm-cursor, .cm-dropCursor": {
           borderLeftColor: "var(--rn-caret-color, var(--rn-accent))",
         },
+        ".cm-selectionBackground": {
+          backgroundColor: "color-mix(in srgb, var(--rn-accent) 22%, transparent)",
+        },
+        "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+          backgroundColor: "color-mix(in srgb, var(--rn-accent) 32%, transparent)",
+        },
+        ".cm-vimMode .cm-fat-cursor": {
+          backgroundColor: "color-mix(in srgb, var(--rn-caret-color, var(--rn-accent)) 65%, transparent)",
+        },
+        "&:not(.cm-focused) .cm-vimMode .cm-fat-cursor": {
+          outlineColor: "var(--rn-caret-color, var(--rn-accent))",
+        },
         ".cm-ySelectionCaretDot": {
           transition: "none",
         },
@@ -1462,6 +1483,14 @@
     const initialDoc = untrack(() => normalizeEditorMarkdown(content));
     const initialPreview = untrack(() => isPreview);
 
+    const standaloneIde = isCodeIdeFile
+      ? createStandaloneCodeIdeExtension({
+          ext,
+          getVaultEntries: () => vaultEntries,
+          getVaultPath: () => vaultPath,
+        })
+      : null;
+
     const state = EditorState.create({
       doc: initialDoc,
       extensions: [
@@ -1488,8 +1517,19 @@
                 onOpenFile: (target) => onOpenWikilink?.(target),
               }),
             ]
-          : [markdown({ base: markdownLanguage, codeLanguages: languages })]),
+          : standaloneIde
+            ? standaloneIde.extensions
+            : [
+                markdown({
+                  base: markdownLanguage,
+                  codeLanguages: (info) =>
+                    resolveMarkdownCodeLanguage(info) ??
+                    languages.find((l) => l.name.toLowerCase() === info.trim().toLowerCase()) ??
+                    null,
+                }),
+              ]),
         createSyntaxHighlightExtension(),
+        drawSelection(),
         EditorView.lineWrapping,
         EditorView.domEventHandlers({
           paste: (event, view) => {
@@ -1502,13 +1542,13 @@
         }),
         themeCompartment.of(editorTheme(untrack(() => colorScheme === "dark"))),
         collabCompartment.of([]),
-        vimCompartment.of(untrack(() => (vimMode ? createVimExtension() : []))),
+        vimCompartment.of(untrack(() => (vimMode && !initialPreview ? createVimExtension() : []))),
         remoteTableCaretsExtension,
         modeCompartment.of([
           EditorView.editable.of(!initialPreview),
           EditorState.readOnly.of(initialPreview),
         ]),
-        ...(isTypst
+        ...(isTypst || isCodeIdeFile
           ? []
           : [
               createRiddlenoteAutocomplete({
@@ -1581,6 +1621,7 @@
                 flushPendingChange();
                 onSave();
               });
+              setVimCloseHandler(onClose ? () => onClose() : null);
               return false;
             },
           })
@@ -1590,7 +1631,7 @@
           ...defaultKeymap,
           ...historyKeymap,
         ]),
-        ...(rawCode || isTypst
+        ...(rawCode || isTypst || isCodeIdeFile
           ? []
           : [
           createLivePreviewExtension({
@@ -1678,6 +1719,7 @@
       state,
       parent: host,
     });
+    standaloneIde?.loadLanguage(cmView);
     ensureTrailingBlockLine(cmView, true);
   });
 
@@ -1708,8 +1750,8 @@
       vaultPath: vp,
       relPath: rp,
       shareSnapshot: untrack(() => activeCollabShare),
-      localNodeId: collabStore.localNodeId,
-      deviceName,
+      localNodeId: untrack(() => collabStore.localNodeId),
+      deviceName: untrack(() => deviceName),
       colorForId: collabColorForId,
       computeMinimalDiff,
       bytesToBase64,
@@ -1836,7 +1878,7 @@
   });
 
   $effect(() => {
-    const enabled = vimMode;
+    const enabled = vimMode && !isPreview;
     if (!cmView) return;
     cmView.dispatch({
       effects: vimCompartment.reconfigure(enabled ? createVimExtension() : []),
@@ -1846,6 +1888,7 @@
         flushPendingChange();
         onSave();
       });
+      setVimCloseHandler(onClose ? () => onClose() : null);
     }
   });
 
@@ -2278,7 +2321,7 @@
   data-rn-format-ribbon={isMobile && editorFocused && keyboardOpen && !isPreview}
   style={isMobile ? `--rn-keyboard-inset: ${keyboardInset}px;` : undefined}
 >
-  {#if (!usesCodeMirror && viewMode === "preview") || isPdf}
+  {#if ((!usesCodeMirror || ext === "html" || ext === "htm") && viewMode === "preview") || isPdf}
     <MarkdownPreview
       {vaultPath}
       {relPath}

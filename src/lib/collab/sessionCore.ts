@@ -464,7 +464,7 @@ export function createShareLiveSession(opts: ShareLiveSessionOptions): ShareLive
           }
         }),
         transport.listenPresence((payload) => {
-          if (stopped || payload.shareId !== shareId || payload.relPath !== shareRel) return;
+          if (stopped || !matchesPath(payload.shareId, payload.relPath)) return;
           resyncSession();
         }),
       ]);

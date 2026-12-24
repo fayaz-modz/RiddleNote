@@ -6,6 +6,7 @@
   import {
     buildSandboxedHtmlSrcdoc,
     installIframeHeightListener,
+    nextIframeId,
     registerIframeContext,
     resolveHtmlStringAssets,
   } from "$lib/markdown/htmlUtils";
@@ -16,7 +17,7 @@
   import { renderMarkdownToHtml } from "$lib/markdown/renderer";
   import { getTaskStatus, isTaskMarker } from "$lib/markdown/taskStatus";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
-  import { hydrateRiddleBlocks } from "$lib/markdown/riddle";
+  import { disposeNotebookRuntime, hydrateRiddleBlocks } from "$lib/markdown/riddle";
   import type { VaultEntry } from "$lib/types";
 
   interface Props {
@@ -56,13 +57,19 @@
       : renderMarkdownToHtml(content, { allowInlineJs })
   );
 
-  let htmlFileFrameId = $derived(`rn-html-file-${relPath || "root"}`);
+  const instanceId = nextIframeId("nb");
+  let notebookId = $derived(`${instanceId}:${relPath || "root"}`);
+  let htmlFileFrameId = $derived(`${instanceId}-html-${relPath || "root"}`);
   let htmlFileDoc = $derived.by(() => {
     if (!isHtmlFile) return "";
     if (vaultPath) {
-      registerIframeContext(htmlFileFrameId, vaultPath, relPath);
+      registerIframeContext(htmlFileFrameId, vaultPath, relPath, {
+        vaultEntries,
+      });
     }
-    return buildSandboxedHtmlSrcdoc(content, allowInlineJs, htmlFileFrameId).srcdoc;
+    return buildSandboxedHtmlSrcdoc(content, allowInlineJs, htmlFileFrameId, {
+      relPath,
+    }).srcdoc;
   });
 
   $effect(() => {
@@ -75,18 +82,34 @@
 
     postProcessRenderedHtml(el, { vaultPath: vp, relPath, onOpenWikilink });
 
+    const nbId = notebookId;
     const detachRiddle = hydrateRiddleBlocks(el, {
       vaultPath: vp,
       relPath,
       allowJs: jsEnabled,
       vaultEntries,
+      notebookId: nbId,
     });
 
     for (const inlineFrame of el.querySelectorAll<HTMLIFrameElement>(
       "[data-rn-inline-html] iframe[data-rn-iframe-id]"
     )) {
       const fid = inlineFrame.dataset.rnIframeId;
-      if (fid) registerIframeContext(fid, vp, relPath);
+      if (fid) {
+        registerIframeContext(fid, vp, relPath, {
+          vaultEntries,
+          notebookId: nbId,
+        });
+      }
+      if (jsEnabled && inlineFrame.srcdoc && fid && !inlineFrame.dataset.rnNbBound) {
+        inlineFrame.dataset.rnNbBound = "true";
+        const injected = `<script>window.__rnFrameId=${JSON.stringify(fid)};window.__rnNotebookId=${JSON.stringify(nbId)};<\/script>`;
+        if (inlineFrame.srcdoc.includes("<head>")) {
+          inlineFrame.srcdoc = inlineFrame.srcdoc.replace("<head>", `<head>${injected}`);
+        } else {
+          inlineFrame.srcdoc = injected + inlineFrame.srcdoc;
+        }
+      }
       if (!jsEnabled && inlineFrame.srcdoc) {
         const raw = inlineFrame.srcdoc;
         void resolveHtmlStringAssets(raw, vp, relPath).then((resolvedDoc) => {
@@ -132,6 +155,7 @@
     });
     return () => {
       detachRiddle();
+      disposeNotebookRuntime(nbId);
       for (const preview of mountedPreviews) void unmount(preview);
     };
   });

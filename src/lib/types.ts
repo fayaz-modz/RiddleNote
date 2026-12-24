@@ -140,6 +140,8 @@ export interface OutgoingJoin {
   topicId: string;
   ownerNodeId: string;
   ownerName: string;
+  inviterNodeId?: string;
+  inviterName?: string;
   pairingCode: string;
   status: "waiting" | "accepted" | "rejected" | "mounted" | string;
   localPath: string;
@@ -198,7 +200,7 @@ export interface IncomingDeleteNotice {
   createdAt: number;
 }
 
-export type SyncStatusState = "indexing" | "syncing" | "synced" | "pending" | "offline" | "error";
+export type SyncStatusState = "indexing" | "syncing" | "synced" | "pending" | "offline" | "error" | "conflict";
 
 export interface SyncStatusPayload {
   state: SyncStatusState;

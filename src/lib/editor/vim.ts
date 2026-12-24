@@ -4,9 +4,14 @@ import { pushPluginNotification } from "$lib/plugins/notifications.svelte";
 
 let exRegistered = false;
 let activeSaveHandler: (() => void) | null = null;
+let activeCloseHandler: (() => void) | null = null;
 
 export function setVimSaveHandler(fn: (() => void) | null): void {
   activeSaveHandler = fn;
+}
+
+export function setVimCloseHandler(fn: (() => void) | null): void {
+  activeCloseHandler = fn;
 }
 
 function ensureVimExCommands(): void {
@@ -18,18 +23,22 @@ function ensureVimExCommands(): void {
   });
   Vim.defineEx("wq", "wq", () => {
     activeSaveHandler?.();
-    pushPluginNotification(
-      "vim",
-      "Saved. To turn off Vim mode, press Ctrl+, (⌘,) → Editor → Vim mode.",
-      { kind: "info", durationMs: 4200 }
-    );
+    activeCloseHandler?.();
+  });
+  Vim.defineEx("xit", "x", () => {
+    activeSaveHandler?.();
+    activeCloseHandler?.();
   });
   Vim.defineEx("quit", "q", () => {
-    pushPluginNotification(
-      "vim",
-      "Vim mode is active. Press Ctrl+, (⌘,) → Editor → Vim mode to disable it.",
-      { kind: "info", durationMs: 4200 }
-    );
+    if (activeCloseHandler) {
+      activeCloseHandler();
+    } else {
+      pushPluginNotification(
+        "vim",
+        "No close handler available for this view.",
+        { kind: "info", durationMs: 2500 }
+      );
+    }
   });
 }
 

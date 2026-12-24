@@ -32,19 +32,21 @@ use super::store::{
     save_docs_sync_state, share_peer_set,
 };
 use super::types::{
-    CollabFileState, CollabSyncResult, DocDeleteAck, DocDeleteOp, DocMembersManifest, DocRenameOp,
-    DocsSyncLocalState, IncomingDeleteNotice, LocalDeleteTombstone, ShareEntry,
-    SharePeerPermission, ShareScope, SignedAuthorClaim, TrustedDevice,
+    CollabFileState, CollabSyncResult, DocDeleteAck, DocDeleteOp, DocMemberAddOp,
+    DocMembersManifest, DocRenameOp, DocsSyncLocalState, IncomingDeleteNotice,
+    LocalDeleteTombstone, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
+    TrustedDevice,
 };
 use super::is_share_pending_mount;
 use super::CollabEngine;
 
 
 use super::docs_sync::{
-    all_member_addrs, apply_delete_ack_to_tombstones, gc_tombstones_for_removed_peers,
+    all_member_addrs, apply_delete_ack_to_tombstones, gc_acked_tombstones_when_clean,
+    gc_tombstones_for_removed_peers,
     is_delete_pending, is_locally_deleted, path_matches_delete, add_local_delete_tombstone,
     verify_author_claim, DeleteAckOutcome, KEY_MEMBERS, PREFIX_AUTHOR, PREFIX_BLOB, PREFIX_CRDT,
-    PREFIX_DELETE, PREFIX_DELETE_ACK, PREFIX_RENAME,
+    PREFIX_DELETE, PREFIX_DELETE_ACK, PREFIX_DIR, PREFIX_MEMBER_ADD, PREFIX_RENAME,
 };
 
 impl CollabEngine {
@@ -97,6 +99,14 @@ impl CollabEngine {
         let sync_started = std::time::Instant::now();
         let mut bytes_transferred: u64 = 0;
         let mut completed_count: usize = 0;
+        let in_sync_now = self
+            .inner
+            .sync_now_depth
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0;
+
+        let mut local_sync_state = load_docs_sync_state(vault_path);
+        let member_peer_ids: Vec<EndpointId> = Self::peer_ids_for_share(&share, &local_id);
 
         // 1. Resolve verified AuthorId -> EndpointId claims from all peers in this replica.
         let mut author_to_node: HashMap<AuthorId, String> = HashMap::new();
@@ -104,125 +114,362 @@ impl CollabEngine {
         if let Ok(owner_auth) = AuthorId::from_str(&share.owner_author_id) {
             author_to_node.insert(owner_auth, share.owner_node_id.clone());
         }
+        let verified_prefix = format!("{}|", share.id);
+        for (k, node_id) in &local_sync_state.verified_authors {
+            if let Some(auth_hex) = k.strip_prefix(&verified_prefix) {
+                if let Ok(auth) = AuthorId::from_str(auth_hex) {
+                    author_to_node.entry(auth).or_insert_with(|| node_id.clone());
+                }
+            }
+        }
         let author_entries = self.read_entries_with_prefix(&doc, PREFIX_AUTHOR).await;
+        if author_entries.is_empty() && in_sync_now {
+            crate::collab::store::append_sync_log(
+                vault_path,
+                &format!("reconcile: no __meta__/author/* entries found for share={}", share.id),
+            );
+        }
         for entry in author_entries {
-            if let Some(bytes) = self.read_entry_bytes_with_host(host, &entry).await {
-                if let Ok(claim) = serde_json::from_slice::<SignedAuthorClaim>(&bytes) {
-                    if claim.author_id == entry.author().to_string()
-                        && verify_author_claim(&share.id, &claim)
+            let entry_key = String::from_utf8_lossy(entry.key()).to_string();
+            let entry_author = entry.author().to_string();
+            let bytes = match self
+                .read_entry_bytes_or_fetch(host, &entry, &member_peer_ids)
+                .await
+            {
+                Ok(b) => b,
+                Err(reason) => {
+                    let cached = author_to_node.contains_key(&entry.author());
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!(
+                            "reconcile: author claim {entry_key} (author={entry_author}) {reason} (cached={cached})"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let claim = match serde_json::from_slice::<SignedAuthorClaim>(&bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: author claim {entry_key} bad json: {e}"),
+                    );
+                    continue;
+                }
+            };
+            if claim.author_id != entry_author {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!(
+                        "reconcile: author claim {entry_key} author mismatch claim={} entry={entry_author}",
+                        claim.author_id
+                    ),
+                );
+                continue;
+            }
+            if !verify_author_claim(&share.id, &claim) {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!(
+                        "reconcile: author claim {entry_key} signature verify FAILED node={} author={entry_author}",
+                        claim.node_id
+                    ),
+                );
+                continue;
+            }
+            author_to_node.insert(entry.author(), claim.node_id.clone());
+            local_sync_state
+                .verified_authors
+                .insert(format!("{verified_prefix}{entry_author}"), claim.node_id.clone());
+            if !claim.name.is_empty() && claim.node_id != local_id {
+                let clean_name = claim.name.trim();
+                {
+                    let mut map = self.inner.peer_statuses.lock().await;
+                    if let Some(st) = map.get_mut(&claim.node_id) {
+                        if !clean_name.is_empty() && st.name != clean_name {
+                            st.name = clean_name.to_string();
+                            collab_state_changed = true;
+                        }
+                        if !claim.avatar_id.trim().is_empty() && st.avatar_id != claim.avatar_id {
+                            st.avatar_id = claim.avatar_id.clone();
+                            collab_state_changed = true;
+                        }
+                    }
+                }
+                let mut collab_file = load_collab_file(vault_path).unwrap_or_default();
+                let mut dirty = false;
+                if let Some(d) = collab_file
+                    .trusted_devices
+                    .iter_mut()
+                    .find(|d| d.node_id == claim.node_id)
+                {
+                    if d.name != clean_name {
+                        d.name = clean_name.to_string();
+                        dirty = true;
+                    }
+                    if !claim.avatar_id.trim().is_empty() && d.avatar_id != claim.avatar_id {
+                        d.avatar_id = claim.avatar_id.clone();
+                        dirty = true;
+                    }
+                } else if !collab_file
+                    .removed_trusted_devices
+                    .iter()
+                    .any(|id| id == &claim.node_id)
+                {
+                    collab_file.trusted_devices.push(TrustedDevice {
+                        node_id: claim.node_id.clone(),
+                        name: clean_name.to_string(),
+                        avatar_id: claim.avatar_id.clone(),
+                        trusted_at: now_unix_secs(),
+                    });
+                    dirty = true;
+                }
+                for s in &mut collab_file.shares {
+                    if s.owner_node_id == claim.node_id && s.owner_name != clean_name {
+                        s.owner_name = clean_name.to_string();
+                        dirty = true;
+                    }
+                    for p in &mut s.peers {
+                        if p.node_id == claim.node_id && p.name != clean_name {
+                            p.name = clean_name.to_string();
+                            dirty = true;
+                        }
+                    }
+                }
+                if dirty {
+                    let _ = save_collab_file(vault_path, &collab_file);
+                    collab_state_changed = true;
+                }
+            }
+        }
+
+        // 2. Sync membership from Owner's __meta__/members.json + editor __meta__/member-add/* ops.
+        let mut manifest_updated_at: u64 = 0;
+        let mut manifest_opt: Option<DocMembersManifest> = None;
+        if share.owner_node_id != local_id {
+            if let Ok(owner_auth) = AuthorId::from_str(&share.owner_author_id) {
+                if let Ok(Some(member_entry)) = doc.get_exact(owner_auth, KEY_MEMBERS, false).await {
+                    if let Ok(bytes) = self
+                        .read_entry_bytes_or_fetch(host, &member_entry, &member_peer_ids)
+                        .await
                     {
-                        author_to_node.insert(entry.author(), claim.node_id.clone());
-                        if !claim.name.is_empty() && claim.node_id != local_id {
-                            let mut collab_file = load_collab_file(vault_path).unwrap_or_default();
-                            if !collab_file
-                                .trusted_devices
-                                .iter()
-                                .any(|d| d.node_id == claim.node_id)
-                                && !collab_file
-                                    .removed_trusted_devices
-                                    .iter()
-                                    .any(|id| id == &claim.node_id)
-                            {
-                                collab_file.trusted_devices.push(TrustedDevice {
-                                    node_id: claim.node_id.clone(),
-                                    name: claim.name.clone(),
-                                    avatar_id: claim.avatar_id.clone(),
-                                    trusted_at: now_unix_secs(),
-                                });
-                                let _ = save_collab_file(vault_path, &collab_file);
-                                collab_state_changed = true;
+                        if let Ok(manifest) = serde_json::from_slice::<DocMembersManifest>(&bytes) {
+                            if manifest.owner_node_id == share.owner_node_id {
+                                manifest_updated_at = manifest.updated_at;
+                                manifest_opt = Some(manifest);
                             }
                         }
                     }
                 }
             }
+        } else if let Ok(Some(member_entry)) = doc.get_exact(my_author, KEY_MEMBERS, false).await {
+            if let Some(bytes) = self.read_entry_bytes_with_host(host, &member_entry).await {
+                if let Ok(manifest) = serde_json::from_slice::<DocMembersManifest>(&bytes) {
+                    manifest_updated_at = manifest.updated_at;
+                }
+            }
         }
 
-        // 2. Sync membership from Owner's __meta__/members.json (propagates A -> B -> C automatically!).
-        if share.owner_node_id != local_id {
-            if let Ok(owner_auth) = AuthorId::from_str(&share.owner_author_id) {
-                if let Ok(Some(member_entry)) = doc.get_exact(owner_auth, KEY_MEMBERS, false).await {
-                    if let Some(bytes) = self.read_entry_bytes_with_host(host, &member_entry).await {
-                        if let Ok(manifest) = serde_json::from_slice::<DocMembersManifest>(&bytes) {
-                            if manifest.owner_node_id == share.owner_node_id {
-                                let mut collab_file = load_collab_file(vault_path)?;
-                                let am_member = manifest.peers.iter().any(|p| p.node_id == local_id);
-                                if !am_member {
-                                    collab_file.shares.retain(|s| s.id != share.id);
-                                    let _ = save_collab_file(vault_path, &collab_file);
-                                    let _ = doc.leave().await;
-                                    host.emit_event(
-                                        "collab-share-revoked",
-                                        serde_json::json!({
-                                            "shareId": share.id,
-                                            "shareName": share.name,
-                                            "ownerName": share.owner_name,
-                                        }),
-                                    );
-                                    
-                                    return Ok(CollabSyncResult {
-                                        updated_files,
-                                        merged_files,
-                                        pushed_files,
-                                        conflict_files,
-                                        peers_contacted: 0,
-                                        errors: Vec::new(),
-                                    });
-                                }
+        let mut pending_member_adds: Vec<DocMemberAddOp> = Vec::new();
+        let member_add_entries = self.read_entries_with_prefix(&doc, PREFIX_MEMBER_ADD).await;
+        for entry in member_add_entries {
+            let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                continue;
+            };
+            let is_editor = sender_node == &share.owner_node_id
+                || share
+                    .peers
+                    .iter()
+                    .any(|p| &p.node_id == sender_node && p.role != "viewer")
+                || manifest_opt
+                    .as_ref()
+                    .map(|m| m.peers.iter().any(|p| &p.node_id == sender_node && p.role != "viewer"))
+                    .unwrap_or(false);
+            if !is_editor {
+                continue;
+            }
+            let Ok(bytes) = self
+                .read_entry_bytes_or_fetch(host, &entry, &member_peer_ids)
+                .await
+            else {
+                continue;
+            };
+            let Ok(op) = serde_json::from_slice::<DocMemberAddOp>(&bytes) else {
+                continue;
+            };
+            if op.share_id != share.id || op.added_by_node_id != *sender_node {
+                continue;
+            }
+            if op.added_at > manifest_updated_at && !op.node_id.trim().is_empty() {
+                pending_member_adds.push(op);
+            }
+        }
 
-                                let old_peers_json =
-                                    serde_json::to_string(&share.peers).unwrap_or_default();
-                                let new_peers_json =
-                                    serde_json::to_string(&manifest.peers).unwrap_or_default();
-                                if old_peers_json != new_peers_json
-                                    || share.share_media != manifest.share_media
-                                    || (!manifest.owner_name.is_empty()
-                                        && share.owner_name != manifest.owner_name)
-                                {
-                                    if let Some(s) =
-                                        collab_file.shares.iter_mut().find(|s| s.id == share.id)
-                                    {
-                                        // Older manifests omit the owner; keep
-                                        // them listed as owner on the receiver.
-                                        let mut peers = manifest.peers.clone();
-                                        if !share.owner_node_id.is_empty()
-                                            && !peers
-                                                .iter()
-                                                .any(|p| p.node_id == share.owner_node_id)
-                                        {
-                                            peers.push(SharePeerPermission {
-                                                node_id: share.owner_node_id.clone(),
-                                                name: if !manifest.owner_name.is_empty() {
-                                                    manifest.owner_name.clone()
-                                                } else if !share.owner_name.is_empty() {
-                                                    share.owner_name.clone()
-                                                } else {
-                                                    "Owner".to_string()
-                                                },
-                                                role: "editor".to_string(),
-                                                allowed_paths: Vec::new(),
-                                            });
-                                        }
-                                        s.peers = peers;
-                                        s.share_media = manifest.share_media;
-                                        if !manifest.owner_name.is_empty() {
-                                            s.owner_name = manifest.owner_name.clone();
-                                        }
-                                        share = s.clone();
-                                    }
-                                    let _ = save_collab_file(vault_path, &collab_file);
-                                    collab_state_changed = true;
-                                    if let Some(app) = host.tauri_app() {
-                                        let _ = self.ensure_topic_sender(app, &share).await;
-                                    }
-                                    let addrs = all_member_addrs(&share, &local_id);
-                                    if !addrs.is_empty() {
-                                        let _ = doc.start_sync(addrs).await;
-                                    }
-                                }
-                            }
-                        }
+        if let Some(manifest) = manifest_opt {
+            let mut collab_file = load_collab_file(vault_path)?;
+            let am_member = manifest.peers.iter().any(|p| p.node_id == local_id)
+                || pending_member_adds.iter().any(|op| op.node_id == local_id);
+            if !am_member {
+                collab_file.shares.retain(|s| s.id != share.id);
+                let _ = save_collab_file(vault_path, &collab_file);
+                let _ = doc.leave().await;
+                host.emit_event(
+                    "collab-share-revoked",
+                    serde_json::json!({
+                        "shareId": share.id,
+                        "shareName": share.name,
+                        "ownerName": share.owner_name,
+                    }),
+                );
+                return Ok(CollabSyncResult {
+                    updated_files,
+                    merged_files,
+                    pushed_files,
+                    conflict_files,
+                    peers_contacted: 0,
+                    errors: Vec::new(),
+                });
+            }
+
+            let mut peers = manifest.peers.clone();
+            if !share.owner_node_id.is_empty()
+                && !peers.iter().any(|p| p.node_id == share.owner_node_id)
+            {
+                peers.push(SharePeerPermission {
+                    node_id: share.owner_node_id.clone(),
+                    name: if !manifest.owner_name.is_empty() {
+                        manifest.owner_name.clone()
+                    } else if !share.owner_name.is_empty() {
+                        share.owner_name.clone()
+                    } else {
+                        "Owner".to_string()
+                    },
+                    role: "editor".to_string(),
+                    allowed_paths: Vec::new(),
+                });
+            }
+            for op in &pending_member_adds {
+                if !peers.iter().any(|p| p.node_id == op.node_id) {
+                    peers.push(SharePeerPermission {
+                        node_id: op.node_id.clone(),
+                        name: if op.name.is_empty() {
+                            "Peer".to_string()
+                        } else {
+                            op.name.clone()
+                        },
+                        role: if op.role.is_empty() {
+                            "editor".to_string()
+                        } else {
+                            op.role.clone()
+                        },
+                        allowed_paths: op.allowed_paths.clone(),
+                    });
+                }
+            }
+
+            let old_peers_json = serde_json::to_string(&share.peers).unwrap_or_default();
+            let new_peers_json = serde_json::to_string(&peers).unwrap_or_default();
+            if old_peers_json != new_peers_json
+                || share.share_media != manifest.share_media
+                || (!manifest.owner_name.is_empty() && share.owner_name != manifest.owner_name)
+            {
+                if let Some(s) = collab_file.shares.iter_mut().find(|s| s.id == share.id) {
+                    s.peers = peers;
+                    s.share_media = manifest.share_media;
+                    if !manifest.owner_name.is_empty() {
+                        s.owner_name = manifest.owner_name.clone();
                     }
+                    share = s.clone();
+                }
+                for op in &pending_member_adds {
+                    if op.node_id != local_id
+                        && !collab_file
+                            .removed_trusted_devices
+                            .iter()
+                            .any(|id| id == &op.node_id)
+                        && !collab_file.trusted_devices.iter().any(|d| d.node_id == op.node_id)
+                    {
+                        collab_file.trusted_devices.push(TrustedDevice {
+                            node_id: op.node_id.clone(),
+                            name: if op.name.is_empty() {
+                                "Peer".to_string()
+                            } else {
+                                op.name.clone()
+                            },
+                            avatar_id: String::new(),
+                            trusted_at: now_unix_secs(),
+                        });
+                    }
+                }
+                let _ = save_collab_file(vault_path, &collab_file);
+                collab_state_changed = true;
+                if let Some(app) = host.tauri_app() {
+                    let _ = self.ensure_topic_sender(app, &share).await;
+                }
+                let addrs = all_member_addrs(&share, &local_id);
+                if !addrs.is_empty() {
+                    let _ = doc.start_sync(addrs).await;
+                }
+            }
+        } else if !pending_member_adds.is_empty() {
+            let mut collab_file = load_collab_file(vault_path)?;
+            let mut dirty = false;
+            for op in &pending_member_adds {
+                if op.node_id == local_id {
+                    continue;
+                }
+                if let Some(s) = collab_file.shares.iter_mut().find(|s| s.id == share.id) {
+                    if !s.peers.iter().any(|p| p.node_id == op.node_id) {
+                        s.peers.push(SharePeerPermission {
+                            node_id: op.node_id.clone(),
+                            name: if op.name.is_empty() {
+                                "Peer".to_string()
+                            } else {
+                                op.name.clone()
+                            },
+                            role: if op.role.is_empty() {
+                                "editor".to_string()
+                            } else {
+                                op.role.clone()
+                            },
+                            allowed_paths: op.allowed_paths.clone(),
+                        });
+                        share = s.clone();
+                        dirty = true;
+                    }
+                }
+                if !collab_file
+                    .removed_trusted_devices
+                    .iter()
+                    .any(|id| id == &op.node_id)
+                    && !collab_file.trusted_devices.iter().any(|d| d.node_id == op.node_id)
+                {
+                    collab_file.trusted_devices.push(TrustedDevice {
+                        node_id: op.node_id.clone(),
+                        name: if op.name.is_empty() {
+                            "Peer".to_string()
+                        } else {
+                            op.name.clone()
+                        },
+                        avatar_id: String::new(),
+                        trusted_at: now_unix_secs(),
+                    });
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = save_collab_file(vault_path, &collab_file);
+                collab_state_changed = true;
+                if share.owner_node_id == local_id {
+                    let _ = self.publish_members_manifest(&doc, my_author, &share).await;
+                }
+                if let Some(app) = host.tauri_app() {
+                    let _ = self.ensure_topic_sender(app, &share).await;
+                }
+                let addrs = all_member_addrs(&share, &local_id);
+                if !addrs.is_empty() {
+                    let _ = doc.start_sync(addrs).await;
                 }
             }
         }
@@ -231,16 +478,24 @@ impl CollabEngine {
         let _ = fs::create_dir_all(&base);
         let excluded_nested = excluded_nested_prefixes(vault_path, &share, &local_id);
 
-        let mut local_sync_state = load_docs_sync_state(vault_path);
         let mut gc_tombstone_keys: HashSet<(String, String)> = HashSet::new();
-        // A tombstoned path that exists on disk again was recreated locally; drop the tombstone.
+        let mut recreated_delete_ops: Vec<String> = Vec::new();
+        // A tombstoned path that exists on disk again was recreated locally; drop the tombstone
+        // and remove any matching `del/<op_id>` we published so peers can sync the recreated file.
         local_sync_state.local_delete_tombstones.retain(|t| {
             let keep = t.share_id != share.id || !base.join(&t.rel_path).exists();
             if !keep {
                 gc_tombstone_keys.insert((t.share_id.clone(), t.rel_path.clone()));
+                if !t.op_id.is_empty() {
+                    recreated_delete_ops.push(t.op_id.clone());
+                }
             }
             keep
         });
+        for op_id in recreated_delete_ops {
+            let key = format!("{PREFIX_DELETE}{op_id}");
+            let _ = doc.del(my_author, key.into_bytes()).await;
+        }
         let valid_peers = share_peer_set(&share, &local_id);
         for key in gc_tombstones_for_removed_peers(&mut local_sync_state, &share.id, &valid_peers) {
             gc_tombstone_keys.insert(key);
@@ -254,6 +509,11 @@ impl CollabEngine {
         let rename_entries = self.read_entries_with_prefix(&doc, PREFIX_RENAME).await;
         for entry in rename_entries {
             let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                let k = String::from_utf8_lossy(entry.key());
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip {k} (unverified author {})", entry.author()),
+                );
                 continue;
             };
             if sender_node == &local_id {
@@ -278,6 +538,7 @@ impl CollabEngine {
 
             let old_abs = base.join(&op.old_path);
             let new_abs = base.join(&op.new_path);
+            let mut handled = false;
             if old_abs.exists() && !new_abs.exists() {
                 if let Some(parent) = new_abs.parent() {
                     let _ = fs::create_dir_all(parent);
@@ -289,40 +550,78 @@ impl CollabEngine {
                         share_rel_to_vault_rel(&share, &local_id, &op.old_path),
                         share_rel_to_vault_rel(&share, &local_id, &op.new_path),
                     ));
-                    // The old path is gone now; tombstone it so stale CRDT/blob
-                    // entries from any device do not restore the old file.
-                    add_local_delete_tombstone(
-                        &mut local_sync_state,
-                        &share.id,
-                        &op.old_path,
-                        op.is_dir,
-                        now_unix_secs(),
-                    );
-                    self.forget_local_deleted_paths(
-                        vault_path,
-                        &share.id,
-                        &op.old_path,
-                        op.is_dir,
-                    )
-                    .await;
-                    self.erase_own_path_entries_for_doc(
-                        &doc,
-                        my_author,
-                        &op.old_path,
-                        op.is_dir,
-                    )
-                    .await;
+                    handled = true;
                 }
+            } else if old_abs.exists() && new_abs.exists() {
+                let removed = if op.is_dir {
+                    fs::remove_dir_all(&old_abs).is_ok()
+                } else {
+                    fs::remove_file(&old_abs).is_ok()
+                };
+                if removed {
+                    disk_changed = true;
+                    updated_files.push(op.new_path.clone());
+                    handled = true;
+                }
+            } else {
+                // old_path is already absent locally; still tombstone and erase stale entries.
+                handled = true;
+            }
+            if handled {
+                add_local_delete_tombstone(
+                    &mut local_sync_state,
+                    &share.id,
+                    &op.old_path,
+                    op.is_dir,
+                    now_unix_secs(),
+                );
+                self.forget_local_deleted_paths(
+                    vault_path,
+                    &share.id,
+                    &op.old_path,
+                    op.is_dir,
+                )
+                .await;
+                self.erase_own_path_entries_for_doc(
+                    &doc,
+                    my_author,
+                    &op.old_path,
+                    op.is_dir,
+                )
+                .await;
+            } else {
+                seen_renames.remove(&op.id);
+                local_sync_state.seen_rename_ids.retain(|id| id != &op.id);
             }
         }
 
         // 4. Apply topologically synced Delete notices (`del/*`) from authorized editors.
+        let mut active_delete_ops: HashSet<String> = HashSet::new();
         let delete_entries = self.read_entries_with_prefix(&doc, PREFIX_DELETE).await;
         for entry in delete_entries {
             let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                let k = String::from_utf8_lossy(entry.key());
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip {k} (unverified author {})", entry.author()),
+                );
                 continue;
             };
             if sender_node == &local_id {
+                // If we previously deleted a file and later recreated it on disk, remove our stale `del/*` entry.
+                if let Some(bytes) = self.read_entry_bytes_with_host(host, &entry).await {
+                    if let Ok(op) = serde_json::from_slice::<DocDeleteOp>(&bytes) {
+                        if base.join(&op.rel_path).exists() {
+                            let _ = doc.del(my_author, entry.key().to_vec()).await;
+                            crate::collab::store::append_sync_log(
+                                vault_path,
+                                &format!("reconcile: erased stale own del/{} ({} exists locally)", op.id, op.rel_path),
+                            );
+                            continue;
+                        }
+                        active_delete_ops.insert(op.id);
+                    }
+                }
                 continue;
             }
             let Some(bytes) = self.read_entry_bytes_with_host(host, &entry).await else {
@@ -331,6 +630,7 @@ impl CollabEngine {
             let Ok(op) = serde_json::from_slice::<DocDeleteOp>(&bytes) else {
                 continue;
             };
+            active_delete_ops.insert(op.id.clone());
             if seen_deletes.contains(&op.id) || is_excluded_nested(&op.rel_path, &excluded_nested) {
                 continue;
             }
@@ -381,6 +681,11 @@ impl CollabEngine {
         let ack_entries = self.read_entries_with_prefix(&doc, PREFIX_DELETE_ACK).await;
         for entry in ack_entries {
             let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                let k = String::from_utf8_lossy(entry.key());
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip {k} (unverified author {})", entry.author()),
+                );
                 continue;
             };
             if sender_node == &local_id {
@@ -397,7 +702,6 @@ impl CollabEngine {
             }
             match apply_delete_ack_to_tombstones(&mut local_sync_state, &ack) {
                 DeleteAckOutcome::GcDeleted => {
-                    gc_tombstone_keys.insert((ack.share_id.clone(), ack.rel_path.clone()));
                     if !ack.op_id.is_empty() {
                         let key = format!("{PREFIX_DELETE}{}", ack.op_id);
                         let _ = doc.del(my_author, key.into_bytes()).await;
@@ -414,6 +718,7 @@ impl CollabEngine {
         let collab_file_snapshot = load_collab_file(vault_path).unwrap_or_default();
 
         // 5. Reconcile CRDT Markdown/Settings documents (`crdt/*`).
+        let mut remaining_doc_rels: HashSet<String> = HashSet::new();
         let crdt_entries = self.read_entries_with_prefix(&doc, PREFIX_CRDT).await;
         let mut crdt_by_rel: HashMap<String, Vec<(AuthorId, String, Entry)>> = HashMap::new();
         for entry in crdt_entries {
@@ -427,20 +732,61 @@ impl CollabEngine {
             if rel.is_empty() || is_excluded_nested(&rel, &excluded_nested) {
                 continue;
             }
+            remaining_doc_rels.insert(rel.clone());
             if share.scope == ShareScope::File && rel != clean_rel(&share.target_path) {
                 continue;
             }
             let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip crdt/{rel} (unverified author {})", entry.author()),
+                );
                 continue;
             };
             if !is_authorized_for_path(&share, sender_node, &rel, true) {
                 continue;
             }
             if is_delete_pending(&collab_file_snapshot, &share.id, &rel) {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip crdt/{rel} (pending incoming delete)"),
+                );
                 continue;
             }
             if is_locally_deleted(&local_sync_state, &share.id, &rel) {
-                continue;
+                let entry_ts = entry.timestamp();
+                let recreated = local_sync_state.local_delete_tombstones.iter().any(|t| {
+                    t.share_id == share.id
+                        && path_matches_delete(&rel, &t.rel_path, t.is_dir)
+                        && !t.op_id.is_empty()
+                        && !active_delete_ops.contains(&t.op_id)
+                        && entry_ts > t.created_at.saturating_add(2).saturating_mul(1_000_000)
+                });
+                if recreated {
+                    let mut dropped_ops = Vec::new();
+                    local_sync_state.local_delete_tombstones.retain(|t| {
+                        let drop_it = t.share_id == share.id
+                            && path_matches_delete(&rel, &t.rel_path, t.is_dir)
+                            && !t.op_id.is_empty()
+                            && !active_delete_ops.contains(&t.op_id)
+                            && entry_ts > t.created_at.saturating_add(2).saturating_mul(1_000_000);
+                        if drop_it {
+                            gc_tombstone_keys.insert((t.share_id.clone(), t.rel_path.clone()));
+                            dropped_ops.push(t.op_id.clone());
+                        }
+                        !drop_it
+                    });
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: cleared stale tombstone for recreated {rel} (ops={dropped_ops:?})"),
+                    );
+                } else {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: skip crdt/{rel} (local delete tombstone)"),
+                    );
+                    continue;
+                }
             }
             crdt_by_rel
                 .entry(rel)
@@ -457,8 +803,46 @@ impl CollabEngine {
         }
 
         let total_text_count = all_text_rels.len();
+        let mut emitted_busy = false;
+        crate::collab::store::append_sync_log(
+            vault_path,
+            &format!(
+                "reconcile: start share={} local_files={} text_rels={total_text_count}",
+                share.id,
+                local_files.len()
+            ),
+        );
+        if in_sync_now {
+            host.emit_event(
+                "collab-sync-status",
+                serde_json::json!({
+                    "state": "indexing",
+                    "bytesPerSec": 0,
+                    "completedFiles": 0,
+                    "totalFiles": total_text_count,
+                    "message": format!("Indexing \"{}\" (0/{total_text_count} files)…", share.name),
+                }),
+            );
+            emitted_busy = true;
+        }
         for rel in all_text_rels {
             completed_count += 1;
+            if in_sync_now
+                && (completed_count == 1
+                    || completed_count == total_text_count
+                    || completed_count % 10 == 0)
+            {
+                host.emit_event(
+                    "collab-sync-status",
+                    serde_json::json!({
+                        "state": "indexing",
+                        "bytesPerSec": 0,
+                        "completedFiles": completed_count,
+                        "totalFiles": total_text_count,
+                        "message": format!("Indexing \"{}\" ({completed_count}/{total_text_count} files)…", share.name),
+                    }),
+                );
+            }
             if (rel == ".riddlenote/settings.json" || rel == ".riddlenote/pinned-tags.json")
                 && share.scope != ShareScope::Vault
             {
@@ -474,16 +858,20 @@ impl CollabEngine {
             let mut updates_to_apply: Vec<Vec<u8>> = Vec::new();
             let mut newly_applied_keys: Vec<(String, String)> = Vec::new();
             let mut remote_entries_count = 0usize;
+            let mut has_new_remote_entry = false;
 
             if let Some(entries) = crdt_by_rel.get(&rel) {
                 remote_entries_count = entries.len();
                 for (author, _node_id, entry) in entries {
                     let hash_hex = entry.content_hash().to_hex().to_string();
                     let cache_key = format!("{}|{}|{}", share.id, author, rel);
-                    if !force_reload_crdt
-                        && local_sync_state.applied_crdt_hashes.get(&cache_key) == Some(&hash_hex)
-                    {
+                    let already_applied =
+                        local_sync_state.applied_crdt_hashes.get(&cache_key) == Some(&hash_hex);
+                    if !force_reload_crdt && already_applied {
                         continue;
+                    }
+                    if !already_applied {
+                        has_new_remote_entry = true;
                     }
                     if let Some(bytes) = self.read_entry_bytes_with_host(host, entry).await {
                         updates_to_apply.push(bytes);
@@ -525,20 +913,43 @@ impl CollabEngine {
             if !is_open_locally && !is_dirty_crdt {
                 if let Some(ref disk_str) = disk_str_opt {
                     if rel == ".riddlenote/settings.json" || rel == ".riddlenote/pinned-tags.json" {
-                        let cur_y = doc_text(&ydoc);
+                        let cur_y = if is_json_rel_path(&rel) {
+                            json_doc_to_string(&ydoc).unwrap_or_default()
+                        } else {
+                            doc_text(&ydoc)
+                        };
                         if !cur_y.is_empty() && cur_y != *disk_str {
-                            let merged_opt = if rel == ".riddlenote/pinned-tags.json" {
-                                crate::collab::store::merge_pinned_tags_json(disk_str, &cur_y)
+                            let disk_hash = blake3::hash(disk_str.as_bytes()).to_hex().to_string();
+                            let prev_disk_hash = self
+                                .inner
+                                .doc_registry
+                                .lock()
+                                .await
+                                .last_disk_hash(&doc_key);
+                            let edited_locally = prev_disk_hash
+                                .as_ref()
+                                .map(|h| h != &disk_hash)
+                                .unwrap_or(!has_new_remote_entry);
+                            if edited_locally && is_authorized_for_path(&share, &local_id, &rel, true) {
+                                local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                    apply_json_diff(&ydoc, disk_str)
+                                } else {
+                                    apply_text_diff(&ydoc, disk_str)
+                                };
                             } else {
-                                merge_json_settings(disk_str, &cur_y)
-                            };
-                            if let Some(merged_json) = merged_opt {
-                                if merged_json != cur_y && is_authorized_for_path(&share, &local_id, &rel, true) {
-                                    local_disk_changed_crdt |= if is_json_rel_path(&rel) {
-                                        apply_json_diff(&ydoc, &merged_json)
-                                    } else {
-                                        apply_text_diff(&ydoc, &merged_json)
-                                    };
+                                let merged_opt = if rel == ".riddlenote/pinned-tags.json" {
+                                    crate::collab::store::merge_pinned_tags_json(disk_str, &cur_y)
+                                } else {
+                                    merge_json_settings(disk_str, &cur_y)
+                                };
+                                if let Some(merged_json) = merged_opt {
+                                    if merged_json != cur_y && is_authorized_for_path(&share, &local_id, &rel, true) {
+                                        local_disk_changed_crdt |= if is_json_rel_path(&rel) {
+                                            apply_json_diff(&ydoc, &merged_json)
+                                        } else {
+                                            apply_text_diff(&ydoc, &merged_json)
+                                        };
+                                    }
                                 }
                             }
                         } else if doc_is_empty_sv(&ydoc) && !disk_str.is_empty() {
@@ -575,7 +986,7 @@ impl CollabEngine {
                             let disk_edited_locally = prev_disk_hash
                                 .as_ref()
                                 .map(|h| h != &disk_hash)
-                                .unwrap_or(!remote_changed);
+                                .unwrap_or(!has_new_remote_entry);
                             if disk_edited_locally {
                                 local_disk_changed_crdt |= if is_json_rel_path(&rel) {
                                     apply_json_diff(&ydoc, disk_str)
@@ -604,7 +1015,9 @@ impl CollabEngine {
             if should_write_disk
                 && !host.is_recently_written_locally(&abs, Duration::from_secs(3))
                 && (abs.exists()
-                    || !is_locally_deleted(&local_sync_state, &share.id, &rel))
+                    || (!is_locally_deleted(&local_sync_state, &share.id, &rel)
+                        && (gc_tombstone_keys.contains(&(share.id.clone(), rel.clone()))
+                            || !is_locally_deleted(&load_docs_sync_state(vault_path), &share.id, &rel))))
             {
                 let Some(ref merged_text) = merged_text_opt else {
                     continue;
@@ -627,6 +1040,7 @@ impl CollabEngine {
                             "message": format!("Syncing {rel}"),
                         }),
                     );
+                    emitted_busy = true;
                     host.mark_recent_local_write(&abs);
                     let disk_hash = blake3::hash(merged_text.as_bytes()).to_hex().to_string();
                     self.inner
@@ -753,6 +1167,7 @@ impl CollabEngine {
                 if rel.is_empty() || is_text_rel_path(&rel) || is_excluded_nested(&rel, &excluded_nested) {
                     continue;
                 }
+                remaining_doc_rels.insert(rel.clone());
                 let Some(sender_node) = author_to_node.get(&entry.author()) else {
                     continue;
                 };
@@ -788,7 +1203,8 @@ impl CollabEngine {
                 };
                 let abs = base.join(&rel);
                 if !abs.exists()
-                    && is_locally_deleted(&local_sync_state, &share.id, &rel)
+                    && (is_locally_deleted(&local_sync_state, &share.id, &rel)
+                        || is_locally_deleted(&load_docs_sync_state(vault_path), &share.id, &rel))
                 {
                     continue;
                 }
@@ -851,15 +1267,160 @@ impl CollabEngine {
             }
         }
 
+        // 7. Reconcile directories (`dir/*`): publish local dirs (including empty ones) & create remote dirs.
+        let dir_entries = self.read_entries_with_prefix(&doc, PREFIX_DIR).await;
+        let mut published_own_dirs: HashSet<String> = HashSet::new();
+        let mut remote_dir_rels: Vec<String> = Vec::new();
+        for entry in dir_entries {
+            let Ok(key_str) = std::str::from_utf8(entry.key()) else {
+                continue;
+            };
+            let Some(raw_rel) = key_str.strip_prefix(PREFIX_DIR) else {
+                continue;
+            };
+            let rel = clean_rel(raw_rel);
+            if rel.is_empty() || is_excluded_nested(&rel, &excluded_nested) {
+                continue;
+            }
+            if entry.author() == my_author {
+                published_own_dirs.insert(rel.clone());
+            }
+            remote_dir_rels.push(rel.clone());
+            remaining_doc_rels.insert(rel.clone());
+            let Some(sender_node) = author_to_node.get(&entry.author()) else {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip dir/{rel} (unverified author {})", entry.author()),
+                );
+                continue;
+            };
+            if !is_authorized_for_path(&share, sender_node, &rel, true) {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip dir/{rel} (unauthorized sender {sender_node})"),
+                );
+                continue;
+            }
+            if is_delete_pending(&collab_file_snapshot, &share.id, &rel)
+                || is_locally_deleted(&local_sync_state, &share.id, &rel)
+            {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!("reconcile: skip dir/{rel} (delete pending/tombstone)"),
+                );
+                continue;
+            }
+            let dir_abs = base.join(&rel);
+            if !dir_abs.exists() {
+                match fs::create_dir_all(&dir_abs) {
+                    Ok(()) => {
+                        disk_changed = true;
+                        updated_files.push(rel);
+                    }
+                    Err(e) => {
+                        crate::collab::store::append_sync_log(
+                            vault_path,
+                            &format!("reconcile: mkdir failed for dir/{rel}: {e}"),
+                        );
+                    }
+                }
+            }
+        }
+        let local_dirs = crate::collab::store::collect_share_dirs(vault_path, &share, &local_id)
+            .unwrap_or_default();
+        if in_sync_now || !remote_dir_rels.is_empty() || !local_dirs.is_empty() {
+            let mut missing_local: Vec<&String> = local_dirs
+                .iter()
+                .filter(|d| !published_own_dirs.contains(*d))
+                .collect();
+            missing_local.sort();
+            if in_sync_now || !missing_local.is_empty() {
+                crate::collab::store::append_sync_log(
+                    vault_path,
+                    &format!(
+                        "reconcile: dirs local={local_dirs:?} remote={remote_dir_rels:?} own_published={:?}",
+                        published_own_dirs.iter().collect::<Vec<_>>()
+                    ),
+                );
+            }
+        }
+        for rel in local_dirs {
+            if published_own_dirs.contains(&rel)
+                || is_locally_deleted(&local_sync_state, &share.id, &rel)
+                || !is_authorized_for_path(&share, &local_id, &rel, true)
+            {
+                continue;
+            }
+            let key = format!("{PREFIX_DIR}{rel}");
+            match doc.set_bytes(my_author, key.into_bytes(), b"1".to_vec()).await {
+                Ok(_) => pushed_files.push(rel),
+                Err(e) => {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("reconcile: set_bytes failed for dir/{rel}: {e}"),
+                    );
+                }
+            }
+        }
+
+        // 8. Reconcile CRDT database ops (`dbops:<rel_path>/<batch_id>`) before GCing tombstones
+        // so Acked `.rdb` tombstones stay alive until all `dbops:` entries are removed too.
+        self.reconcile_db_ops_with_host(
+            host,
+            vault_path,
+            &doc,
+            &base,
+            &share,
+            &local_id,
+            &author_to_node,
+            &excluded_nested,
+            &local_sync_state,
+            &collab_file_snapshot,
+            &mut remaining_doc_rels,
+            &mut disk_changed,
+            &mut updated_files,
+        )
+        .await;
+
+        // Only GC Acked tombstones once zero CRDT/blob/dbops entries remain for that path in `doc`.
+        for key in gc_acked_tombstones_when_clean(&mut local_sync_state, &share.id, &remaining_doc_rels) {
+            gc_tombstone_keys.insert(key);
+            collab_state_changed = true;
+        }
+
         let disk_sync_state = load_docs_sync_state(vault_path);
         for t in disk_sync_state.local_delete_tombstones {
-            if !base.join(&t.rel_path).exists()
-                && !gc_tombstone_keys.contains(&(t.share_id.clone(), t.rel_path.clone()))
-                && !local_sync_state
-                    .local_delete_tombstones
-                    .iter()
-                    .any(|x| x.share_id == t.share_id && x.rel_path == t.rel_path)
+            if (t.share_id == share.id && base.join(&t.rel_path).exists())
+                || gc_tombstone_keys.contains(&(t.share_id.clone(), t.rel_path.clone()))
             {
+                continue;
+            }
+            if let Some(existing) = local_sync_state
+                .local_delete_tombstones
+                .iter_mut()
+                .find(|x| x.share_id == t.share_id && x.rel_path == t.rel_path)
+            {
+                // Preserve concurrent acks/status updates written by `wire.rs`.
+                for p in t.accepted_peers {
+                    existing.pending_peers.retain(|pp| pp != &p);
+                    if !existing.accepted_peers.contains(&p) {
+                        existing.accepted_peers.push(p);
+                    }
+                }
+                for p in t.rejected_peers {
+                    existing.pending_peers.retain(|pp| pp != &p);
+                    if !existing.rejected_peers.contains(&p) {
+                        existing.rejected_peers.push(p);
+                    }
+                }
+                if t.status == crate::collab::types::DeleteTombstoneStatus::Rejected {
+                    existing.status = crate::collab::types::DeleteTombstoneStatus::Rejected;
+                } else if t.status == crate::collab::types::DeleteTombstoneStatus::Acked
+                    && existing.status == crate::collab::types::DeleteTombstoneStatus::Pending
+                {
+                    existing.status = crate::collab::types::DeleteTombstoneStatus::Acked;
+                }
+            } else {
                 local_sync_state.local_delete_tombstones.push(t);
             }
         }
@@ -870,19 +1431,12 @@ impl CollabEngine {
         }
         save_docs_sync_state(vault_path, &local_sync_state);
 
-        // 7. Reconcile CRDT database ops (`dbops:<rel_path>/<batch_id>`).
-        self.reconcile_db_ops_with_host(
-            host,
-            &doc,
-            &base,
-            &share,
-            &local_id,
-            &author_to_node,
-            &excluded_nested,
-            &mut disk_changed,
-            &mut updated_files,
-        )
-        .await;
+        if !pushed_files.is_empty() || !applied_renames.is_empty() {
+            let addrs = all_member_addrs(&share, &local_id);
+            if !addrs.is_empty() {
+                let _ = doc.start_sync(addrs).await;
+            }
+        }
 
         if !applied_renames.is_empty() {
             let renames: Vec<_> = applied_renames
@@ -916,6 +1470,33 @@ impl CollabEngine {
             .map(|p| p.len())
             .unwrap_or(0);
 
+        if emitted_busy && !in_sync_now {
+            let total_done = updated_files.len() + merged_files.len() + pushed_files.len();
+            if let Some(app) = host.tauri_app() {
+                self.emit_sync_status(app, "idle", 0, total_done, total_done, String::new())
+                    .await;
+            } else {
+                host.emit_event(
+                    "collab-sync-status",
+                    serde_json::json!({
+                        "state": "idle",
+                        "bytesPerSec": 0,
+                        "completedFiles": total_done,
+                        "totalFiles": total_done,
+                        "message": "",
+                    }),
+                );
+            }
+        }
+
+        crate::collab::store::append_sync_log(
+            vault_path,
+            &format!(
+                "reconcile: done share={} up={pushed_files:?} down={updated_files:?} merged={merged_files:?} conflicts={conflict_files:?} elapsed={}ms",
+                share.id,
+                sync_started.elapsed().as_millis()
+            ),
+        );
         Ok(CollabSyncResult {
             updated_files,
             merged_files,

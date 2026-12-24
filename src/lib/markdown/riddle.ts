@@ -15,16 +15,35 @@ import type { VaultIndex } from "./vaultIndex.svelte";
 import { getActiveVaultIndex, subscribeVaultContentChanges } from "./vaultIndex.svelte";
 import {
   dbAbsolutePath,
+  dbAddColumn,
+  dbAddTable,
+  dbCreate,
+  dbDeleteRow,
+  dbDropTable,
   dbExec,
+  dbInsertRow,
   dbListRows,
   dbOpenSchema,
   dbQuery,
+  dbRenameTable,
+  dbUpdateCells,
   formatDbValue,
   plainDbCellValue,
   vaultQuery,
   type DbQueryResult,
   type VaultTempTable,
 } from "$lib/api/database";
+import {
+  typstComplete,
+  typstDefinition,
+  typstExportPdf,
+  typstExportSvg,
+  typstFormat,
+  typstHover,
+  typstInitTemplate,
+  typstRenderSvg,
+} from "$lib/api/typst";
+import { setRiddleBridgeHandler, type IframeContext } from "./htmlUtils";
 import { renderMarkdownToHtml } from "./renderer";
 import type { VaultEntry } from "$lib/types";
 
@@ -277,15 +296,145 @@ export function buildVaultTables(index: VaultIndex | null): VaultTempTable[] {
 // iframe shim + view rendering (shared by Reading preview and Live Preview)
 // ---------------------------------------------------------------------------
 
-/** Build the sandboxed-iframe document for a `js:` block/inline expression. */
-export function riddleSrcdoc(userCode: string, currentPath: string, expr = false): string {
-  const safeCode = (expr ? `return (${userCode})` : userCode).replaceAll("</script", "<\\/script");
+const createdDbPaths = new Map<string, Set<string>>();
+
+function normalizeDbCreateRel(raw: unknown): string {
+  const wanted = String(raw ?? "").trim().replace(/^\/+/, "");
+  if (!wanted) throw new Error("database path is required");
+  const withExt = wanted.toLowerCase().endsWith(".rdb") ? wanted : `${wanted}.rdb`;
+  return withExt.includes("/") ? withExt : `.riddlenote/databases/${withExt}`;
+}
+
+function normalizeVaultOutRel(raw: unknown): string {
+  const wanted = String(raw ?? "").trim().replace(/\\/g, "/");
+  if (!wanted) throw new Error("vault path is required");
+  if (wanted.startsWith("/") || /^[A-Za-z]:/.test(wanted) || wanted.startsWith("content://")) {
+    throw new Error("path must be relative to the vault");
+  }
+  const parts = wanted.split("/").filter((p) => p && p !== ".");
+  if (parts.length === 0 || parts.some((p) => p === "..")) {
+    throw new Error("path must stay inside the vault");
+  }
+  return parts.join("/");
+}
+
+function resolveVaultRelInput(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  return normalizeVaultOutRel(raw);
+}
+
+interface NotebookBus {
+  frames: Set<Window>;
+  exports: Map<string, Window>;
+  pendingCalls: Map<string, Window>;
+}
+
+const notebookBuses = new Map<string, NotebookBus>();
+
+function getOrCreateNotebookBus(notebookId: string): NotebookBus {
+  let bus = notebookBuses.get(notebookId);
+  if (!bus) {
+    bus = { frames: new Set(), exports: new Map(), pendingCalls: new Map() };
+    notebookBuses.set(notebookId, bus);
+  }
+  return bus;
+}
+
+export function disposeNotebookRuntime(notebookId: string): void {
+  notebookBuses.delete(notebookId);
+}
+
+function handleNotebookMessage(
+  notebookId: string,
+  data: Record<string, unknown>,
+  source: Window | null
+): boolean {
+  const bus = getOrCreateNotebookBus(notebookId);
+  if (data.type === "rn-notebook-register" && source) {
+    bus.frames.add(source);
+    // Notify the newly registered frame about functions already exported in this notebook.
+    for (const name of bus.exports.keys()) {
+      try {
+        source.postMessage({ type: "rn-notebook-export-notice", notebookId, name }, "*");
+      } catch {
+        // Frame may be closed.
+      }
+    }
+    return true;
+  }
+  if (data.type === "rn-notebook-export" && source && typeof data.name === "string") {
+    const name = data.name;
+    bus.exports.set(name, source);
+    for (const frame of bus.frames) {
+      if (frame !== source) {
+        try {
+          frame.postMessage({ type: "rn-notebook-export-notice", notebookId, name }, "*");
+        } catch {
+          bus.frames.delete(frame);
+        }
+      }
+    }
+    return true;
+  }
+  if (data.type === "rn-notebook-call" && source && typeof data.name === "string") {
+    const callId = String(data.callId ?? "");
+    const target = bus.exports.get(data.name);
+    if (!target) {
+      source.postMessage(
+        { type: "rn-notebook-call-res", notebookId, callId, error: `function not found in notebook: ${data.name}` },
+        "*"
+      );
+      return true;
+    }
+    bus.pendingCalls.set(callId, source);
+    try {
+      target.postMessage(
+        { type: "rn-notebook-invoke", notebookId, callId, name: data.name, args: data.args ?? [] },
+        "*"
+      );
+    } catch (e) {
+      bus.pendingCalls.delete(callId);
+      source.postMessage(
+        { type: "rn-notebook-call-res", notebookId, callId, error: String(e) },
+        "*"
+      );
+    }
+    return true;
+  }
+  if (data.type === "rn-notebook-invoke-res") {
+    const callId = String(data.callId ?? "");
+    const caller = bus.pendingCalls.get(callId);
+    bus.pendingCalls.delete(callId);
+    if (caller) {
+      try {
+        caller.postMessage(
+          { type: "rn-notebook-call-res", notebookId, callId, result: data.result, error: data.error },
+          "*"
+        );
+      } catch {
+        // Caller closed.
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Build the reusable `window.riddlenote` (and `window.riddle` alias) iframe shim script. */
+export function buildRiddlenoteShimScript(
+  currentPath: string,
+  opts?: { frameId?: string; notebookId?: string }
+): string {
   const note = JSON.stringify({ path: currentPath });
-  const shim = [
+  const frameIdJson = JSON.stringify(opts?.frameId ?? "");
+  const notebookIdJson = JSON.stringify(opts?.notebookId ?? "");
+  return [
+    "(() => {",
+    "if (window.riddlenote) return;",
+    `const __frameId = ${frameIdJson} || window.__rnFrameId || "";`,
+    `const __notebookId = ${notebookIdJson} || window.__rnNotebookId || "";`,
     "let __seq = 0; const __pending = new Map();",
-    // Deep-copy to structured-clone-safe plain data: strips functions (e.g. the
-    // .where/.map/.sortBy helpers attached to DataArrays), Symbols, DOM nodes
-    // and breaks cycles. Without this, postMessage throws DataCloneError.
+    "const __nbExports = new Map(); const __nbPending = new Map();",
     "function __safe(v, seen) {",
     "  if (!seen) seen = new Set();",
     "  if (v === null) return null;",
@@ -300,21 +449,46 @@ export function riddleSrcdoc(userCode: string, currentPath: string, expr = false
     "    const out = {}; for (const k of Object.keys(v)) { const x = __safe(v[k], seen); if (x !== undefined) out[k] = x; } return out;",
     "  } catch (e) { return String(v); }",
     "}",
-    "window.addEventListener('message', (e) => { const d = e.data || {};",
+    "function __nbCall(name, args) {",
+    "  if (!__notebookId) return Promise.reject(new Error('notebook scope unavailable'));",
+    "  const callId = __frameId + ':' + (++__seq);",
+    "  return new Promise((resolve, reject) => {",
+    "    __nbPending.set(callId, { resolve, reject });",
+    "    parent.postMessage(__safe({ type: 'rn-notebook-call', notebookId: __notebookId, callId, name, args }), '*');",
+    "    setTimeout(() => { if (__nbPending.has(callId)) { __nbPending.delete(callId); reject(new Error('notebook call timed out: ' + name)); } }, 8000);",
+    "  });",
+    "}",
+    "function __nbDefine(name, fn) {",
+    "  if (!name || typeof fn !== 'function') return;",
+    "  __nbExports.set(name, fn);",
+    "  if (__notebookId) parent.postMessage({ type: 'rn-notebook-export', notebookId: __notebookId, name }, '*');",
+    "}",
+    "window.addEventListener('message', async (e) => { const d = e.data || {};",
     "  if (d.type === 'rn-riddle-response' && __pending.has(d.id)) {",
     "    const p = __pending.get(d.id); __pending.delete(d.id);",
-    "    if (d.error) p.reject(new Error(d.error)); else p.resolve(d.result); } });",
-    "function __call(method, args) { const id = ++__seq;",
+    "    if (d.error) p.reject(new Error(d.error)); else p.resolve(d.result); return; }",
+    "  if (__notebookId && d.notebookId === __notebookId) {",
+    "    if (d.type === 'rn-notebook-export-notice' && typeof d.name === 'string' && !__nbExports.has(d.name) && !(d.name in globalThis)) {",
+    "      globalThis[d.name] = (...args) => __nbCall(d.name, args);",
+    "    } else if (d.type === 'rn-notebook-call-res' && __nbPending.has(d.callId)) {",
+    "      const p = __nbPending.get(d.callId); __nbPending.delete(d.callId);",
+    "      if (d.error) p.reject(new Error(d.error)); else p.resolve(d.result);",
+    "    } else if (d.type === 'rn-notebook-invoke' && __nbExports.has(d.name)) {",
+    "      try { const res = await __nbExports.get(d.name)(...(Array.isArray(d.args) ? d.args : []));",
+    "        parent.postMessage(__safe({ type: 'rn-notebook-invoke-res', notebookId: __notebookId, callId: d.callId, result: res }), '*'); }",
+    "      catch (err) { parent.postMessage({ type: 'rn-notebook-invoke-res', notebookId: __notebookId, callId: d.callId, error: String(err) }, '*'); }",
+    "    }",
+    "  }",
+    "});",
+    "if (__notebookId) parent.postMessage({ type: 'rn-notebook-register', notebookId: __notebookId }, '*');",
+    "function __call(method, args, timeoutMs) { const id = ++__seq;",
     "  return new Promise((resolve, reject) => { __pending.set(id, { resolve, reject });",
-    "    try { parent.postMessage(__safe(Object.assign({ type: 'rn-riddle-call', id, method }, args)), '*'); }",
+    "    const msg = Object.assign({ type: 'rn-riddle-call', id, method }, args);",
+    "    if (__frameId) msg.frameId = __frameId;",
+    "    try { parent.postMessage(__safe(msg), '*'); }",
     "    catch (e) { __pending.delete(id); reject(e); return; }",
     "    setTimeout(() => { if (__pending.has(id)) { __pending.delete(id);",
-    "      reject(new Error('riddle query timed out')); } }, 8000); }); }",
-    "let __viewed = false;",
-    "function __view(kind, data) { __viewed = true;",
-    "  const payload = Object.assign({ type: 'rn-riddle-view', kind }, data);",
-    "  try { parent.postMessage(__safe(payload, new Set()), '*'); }",
-    "  catch (e) { parent.postMessage({ type: 'rn-riddle-view', kind: 'error', text: 'view() failed: ' + String(e) }, '*'); } }",
+    "      reject(new Error('riddle query timed out: ' + method)); } }, timeoutMs || (String(method).indexOf('typst.') === 0 ? 30000 : 8000)); }); }",
     "function __wrap(arr) { if (!Array.isArray(arr)) return arr;",
     "  arr.where = (pred) => __wrap(arr.filter(pred));",
     "  const __map = arr.map.bind(arr);",
@@ -331,13 +505,42 @@ export function riddleSrcdoc(userCode: string, currentPath: string, expr = false
     "  query: (sql, params) => __call('db.query', { db: name, sql, params: params || [] }),",
     "  exec: (sql, params) => __call('db.exec', { db: name, sql, params: params || [] }),",
     "  tables: () => __call('db.tables', { db: name }),",
+    "  createTable: (tableName, columns) => __call('db.createTable', { db: name, name: tableName, columns: columns || [] }),",
+    "  addTable: (tableName, columns) => __call('db.createTable', { db: name, name: tableName, columns: columns || [] }),",
+    "  addColumn: (table, colName, kind, targetTable, targetColumn) => __call('db.addColumn', { db: name, table, name: colName, kind: kind || 'text', targetTable: targetTable || null, targetColumn: targetColumn || null }),",
+    "  renameTable: (table, newName) => __call('db.renameTable', { db: name, table, newName }),",
+    "  dropTable: (table) => __call('db.dropTable', { db: name, table }),",
+    "  insertRow: (table, values) => __call('db.insertRow', { db: name, table, values: values || {} }),",
+    "  updateRow: (table, rowId, values) => __call('db.updateRow', { db: name, table, rowId, values: values || {} }),",
+    "  deleteRow: (table, rowId) => __call('db.deleteRow', { db: name, table, rowId }),",
     "  rows: async (table, limit) => { const p = await __call('db.rows', { db: name, table, limit: limit || 1000, after: null });",
     "    return __wrap(p.rows); },",
     "  table: (table) => ({ rows: async (limit) => {",
     "    const p = await __call('db.rows', { db: name, table, limit: limit || 1000, after: null });",
     "    return __wrap(p.rows); } }),",
     "}; }",
-    "window.riddle = {",
+    "__db.create = (path) => __call('db.create', { path });",
+    "const __typstArgs = (sourceOrOpts, extra) => {",
+    "  if (sourceOrOpts && typeof sourceOrOpts === 'object') return Object.assign({}, sourceOrOpts, extra || {});",
+    "  return Object.assign({ source: sourceOrOpts == null ? null : String(sourceOrOpts) }, extra || {});",
+    "};",
+    "const __typst = {",
+    "  render: (sourceOrOpts, opts) => __call('typst.render', __typstArgs(sourceOrOpts, opts), 30000),",
+    "  exportPdf: (sourceOrOpts, outPath, opts) => {",
+    "    const a = __typstArgs(sourceOrOpts, typeof outPath === 'string' ? Object.assign({ outPath }, opts || {}) : outPath);",
+    "    return __call('typst.exportPdf', a, 60000);",
+    "  },",
+    "  exportSvg: (sourceOrOpts, outPath, opts) => {",
+    "    const a = __typstArgs(sourceOrOpts, typeof outPath === 'string' ? Object.assign({ outPath }, opts || {}) : outPath);",
+    "    return __call('typst.exportSvg', a, 60000);",
+    "  },",
+    "  format: (source) => __call('typst.format', { source: String(source ?? '') }),",
+    "  complete: (sourceOrOpts, cursor, explicit) => __call('typst.complete', __typstArgs(sourceOrOpts, { cursor: Number(cursor || 0), explicit: Boolean(explicit) })),",
+    "  hover: (sourceOrOpts, cursor) => __call('typst.hover', __typstArgs(sourceOrOpts, { cursor: Number(cursor || 0) })),",
+    "  definition: (sourceOrOpts, cursor) => __call('typst.definition', __typstArgs(sourceOrOpts, { cursor: Number(cursor || 0) })),",
+    "  initTemplate: (spec, targetDir) => __call('typst.initTemplate', { spec: String(spec || ''), targetDir: targetDir || null }, 60000),",
+    "};",
+    "const __api = {",
     "  vault: {",
     "    query: (sql, params) => __call('vault.query', { sql, params: params || [] }),",
     "    pages: __pages,",
@@ -354,19 +557,60 @@ export function riddleSrcdoc(userCode: string, currentPath: string, expr = false
     "  tags: async () => __wrap(await __call('vault.tags', {})),",
     "  folders: async () => __wrap(await __call('vault.folders', {})),",
     "  db: __db,",
+    "  typst: __typst,",
     "  current: () => __call('note.current', {}),",
     `  currentNote: () => (${note}),`,
-    "  view: {",
-    "    table: (headers, rows) => __view('table', { headers, rows }),",
-    "    list: (items) => __view('list', { items }),",
-    "    header: (level, text) => __view('header', { level, text: String(text) }),",
-    "    text: (s) => __view('text', { text: String(s) }),",
-    "    markdown: (s) => __view('markdown', { text: String(s) }),",
-    "    html: (s) => __view('text', { text: String(s) }),",
-    "  },",
+    "  notebook: { define: __nbDefine, export: __nbDefine, call: (name, ...args) => __nbCall(name, args) },",
+    "};",
+    "window.riddlenote = __api;",
+    "window.riddle = __api;",
+    "})();",
+  ].join("\n");
+}
+
+function extractTopLevelFnNames(code: string): string[] {
+  const names: string[] = [];
+  const re = /(?:^|[;\n])\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    if (!names.includes(m[1])) names.push(m[1]);
+  }
+  return names;
+}
+
+/** Build the sandboxed-iframe document for a `js:` block/inline expression. */
+export function riddleSrcdoc(
+  userCode: string,
+  currentPath: string,
+  expr = false,
+  notebookId?: string
+): string {
+  const safeCode = (expr ? `return (${userCode})` : userCode).replaceAll("</script", "<\\/script");
+  const exportedFns = expr ? [] : extractTopLevelFnNames(userCode);
+  const exportLines =
+    notebookId && exportedFns.length
+      ? exportedFns
+          .map((n) => `  if (typeof ${n} === 'function') window.riddlenote.notebook.define(${JSON.stringify(n)}, ${n});`)
+          .join("\n")
+      : "";
+  const note = JSON.stringify({ path: currentPath });
+  const shim = [
+    buildRiddlenoteShimScript(currentPath, { notebookId }),
+    "let __viewed = false;",
+    "function __view(kind, data) { __viewed = true;",
+    "  const payload = Object.assign({ type: 'rn-riddle-view', kind }, data);",
+    "  try { parent.postMessage(JSON.parse(JSON.stringify(payload)), '*'); }",
+    "  catch (e) { parent.postMessage({ type: 'rn-riddle-view', kind: 'error', text: 'view() failed: ' + String(e) }, '*'); } }",
+    "window.riddlenote.view = {",
+    "  table: (headers, rows) => __view('table', { headers, rows }),",
+    "  list: (items) => __view('list', { items }),",
+    "  header: (level, text) => __view('header', { level, text: String(text) }),",
+    "  text: (s) => __view('text', { text: String(s) }),",
+    "  markdown: (s) => __view('markdown', { text: String(s) }),",
+    "  html: (s) => __view('text', { text: String(s) }),",
     "};",
     "(async () => { try {",
-    `  const __r = await (async () => { ${safeCode} })();`,
+    `  const __r = await (async () => { ${safeCode}\n${exportLines} })();`,
     "  if (!__viewed && __r !== undefined) {",
     "    if (__r && typeof __r === 'object' && Array.isArray(__r.rows)) {",
     "      __view('table', { headers: __r.columns || [], rows: __r.rows });",
@@ -378,6 +622,7 @@ export function riddleSrcdoc(userCode: string, currentPath: string, expr = false
     "  }",
     "} catch (e) { __view('error', { text: String((e && e.stack) || e) }); } })();",
   ].join("\n");
+  void note;
   return `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;font:14px system-ui"><script>${shim}<\/script></body></html>`;
 }
 
@@ -624,9 +869,18 @@ export function createRiddleHost(opts: RiddleHostOptions) {
 
   function resolveDbPath(ref: unknown): string {
     const wanted = String(ref ?? "").trim();
-    const dbs = opts.vaultEntries.filter(
-      (e) => !e.isDir && e.relPath.toLowerCase().endsWith(".rdb")
-    );
+    const extra = Array.from(createdDbPaths.get(opts.vaultPath) ?? []).map((relPath) => ({
+      relPath,
+      isDir: false,
+    }));
+    const seen = new Set<string>();
+    const dbs = [...opts.vaultEntries, ...extra].filter((e) => {
+      if (e.isDir || !e.relPath.toLowerCase().endsWith(".rdb")) return false;
+      const key = e.relPath.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     const found =
       dbs.find((e) => e.relPath === wanted) ??
       dbs.find((e) => e.relPath.toLowerCase() === wanted.toLowerCase()) ??
@@ -674,6 +928,63 @@ export function createRiddleHost(opts: RiddleHostOptions) {
         return foldersSummary(idx);
       case "note.current":
         return idx ? pageObject(idx, opts.relPath) : { path: opts.relPath };
+      case "db.create": {
+        const rel = normalizeDbCreateRel(args.path);
+        const abs = dbAbsolutePath(opts.vaultPath, rel);
+        const id = await dbCreate(abs);
+        let set = createdDbPaths.get(opts.vaultPath);
+        if (!set) {
+          set = new Set();
+          createdDbPaths.set(opts.vaultPath, set);
+        }
+        set.add(rel);
+        return { path: rel, id };
+      }
+      case "db.createTable":
+      case "db.addTable":
+        return dbAddTable(
+          resolveDbPath(args.db),
+          String(args.name ?? ""),
+          Array.isArray(args.columns)
+            ? (args.columns as Array<{ name: string; kind: string }>)
+            : []
+        );
+      case "db.addColumn":
+        return dbAddColumn(
+          resolveDbPath(args.db),
+          String(args.table ?? ""),
+          String(args.name ?? ""),
+          String(args.kind ?? "text"),
+          typeof args.targetTable === "string" ? args.targetTable : null,
+          typeof args.targetColumn === "string" ? args.targetColumn : null
+        );
+      case "db.renameTable":
+        return dbRenameTable(
+          resolveDbPath(args.db),
+          String(args.table ?? ""),
+          String(args.newName ?? "")
+        );
+      case "db.dropTable":
+        return dbDropTable(resolveDbPath(args.db), String(args.table ?? ""));
+      case "db.insertRow":
+        return dbInsertRow(
+          resolveDbPath(args.db),
+          String(args.table ?? ""),
+          (args.values as Record<string, unknown>) ?? {}
+        );
+      case "db.updateRow":
+        return dbUpdateCells(
+          resolveDbPath(args.db),
+          String(args.table ?? ""),
+          String(args.rowId ?? ""),
+          (args.values as Record<string, unknown>) ?? {}
+        );
+      case "db.deleteRow":
+        return dbDeleteRow(
+          resolveDbPath(args.db),
+          String(args.table ?? ""),
+          String(args.rowId ?? "")
+        );
       case "db.query":
         return dbQuery(
           resolveDbPath(args.db),
@@ -708,6 +1019,60 @@ export function createRiddleHost(opts: RiddleHostOptions) {
           }),
         };
       }
+      case "typst.render": {
+        const rel = resolveVaultRelInput(args.path, opts.relPath);
+        const src = typeof args.source === "string" ? args.source : null;
+        const autoFetch = args.autoFetchPackages !== false;
+        return typstRenderSvg(opts.vaultPath, rel, src, autoFetch);
+      }
+      case "typst.exportPdf": {
+        const rel = resolveVaultRelInput(args.path, opts.relPath);
+        const src = typeof args.source === "string" ? args.source : null;
+        const outRel = normalizeVaultOutRel(args.outPath);
+        const outAbs = dbAbsolutePath(opts.vaultPath, outRel);
+        const autoFetch = args.autoFetchPackages !== false;
+        return typstExportPdf(opts.vaultPath, rel, src, outAbs, autoFetch);
+      }
+      case "typst.exportSvg": {
+        const rel = resolveVaultRelInput(args.path, opts.relPath);
+        const src = typeof args.source === "string" ? args.source : null;
+        const outRel = normalizeVaultOutRel(args.outPath);
+        const outAbs = dbAbsolutePath(opts.vaultPath, outRel);
+        const autoFetch = args.autoFetchPackages !== false;
+        return typstExportSvg(opts.vaultPath, rel, src, outAbs, autoFetch);
+      }
+      case "typst.format":
+        return typstFormat(String(args.source ?? ""));
+      case "typst.complete": {
+        const rel = resolveVaultRelInput(args.path, opts.relPath);
+        const src = typeof args.source === "string" ? args.source : null;
+        return typstComplete(
+          opts.vaultPath,
+          rel,
+          src,
+          Number(args.cursor ?? 0),
+          Boolean(args.explicit)
+        );
+      }
+      case "typst.hover": {
+        const rel = resolveVaultRelInput(args.path, opts.relPath);
+        const src = typeof args.source === "string" ? args.source : null;
+        return typstHover(opts.vaultPath, rel, src, Number(args.cursor ?? 0));
+      }
+      case "typst.definition": {
+        const rel = resolveVaultRelInput(args.path, opts.relPath);
+        const src = typeof args.source === "string" ? args.source : null;
+        return typstDefinition(opts.vaultPath, rel, src, Number(args.cursor ?? 0));
+      }
+      case "typst.initTemplate": {
+        const spec = String(args.spec ?? "").trim();
+        if (!spec) throw new Error("typst.initTemplate requires a package spec");
+        const targetDir =
+          typeof args.targetDir === "string" && args.targetDir.trim()
+            ? normalizeVaultOutRel(args.targetDir)
+            : undefined;
+        return typstInitTemplate(opts.vaultPath, spec, targetDir);
+      }
       default:
         throw new Error(`unknown riddle method: ${method}`);
     }
@@ -715,6 +1080,17 @@ export function createRiddleHost(opts: RiddleHostOptions) {
 
   return { handle };
 }
+
+setRiddleBridgeHandler({
+  buildShim: buildRiddlenoteShimScript,
+  handleCall: (ctx: IframeContext, method: string, args: Record<string, unknown>) =>
+    createRiddleHost({
+      vaultPath: ctx.vaultPath,
+      relPath: ctx.baseRelPath,
+      vaultEntries: ctx.vaultEntries ?? [],
+    }).handle(method, args),
+  handleNotebookMessage,
+});
 
 // ---------------------------------------------------------------------------
 // inline exec mounting (tables, inline code spans)
@@ -875,6 +1251,7 @@ export interface RiddleBlockHydrationOptions {
   relPath: string;
   allowJs: boolean;
   vaultEntries: VaultEntry[];
+  notebookId?: string;
 }
 
 /**
@@ -939,7 +1316,7 @@ export function hydrateRiddleBlocks(
     iframe.title = "js block";
     iframe.style.height = "1px";
     iframe.style.opacity = "0.01";
-    iframe.srcdoc = riddleSrcdoc(code, opts.relPath, inline);
+    iframe.srcdoc = riddleSrcdoc(code, opts.relPath, inline, opts.notebookId);
     const result = document.createElement(inline ? "span" : "div");
     result.className = "rn-js-result";
     block.replaceChildren(iframe, result);

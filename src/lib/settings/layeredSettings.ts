@@ -73,9 +73,20 @@ export function isDeviceSettingsKey(key: string): boolean {
   return (DEVICE_SETTINGS_KEYS as readonly string[]).includes(key);
 }
 
-/** Device files in ascending precedence order (below the current device). */
+/** Device files in ascending precedence order (only applied on their respective devices). */
 export function deviceFallbackOrder(device: SettingsDeviceId): SettingsDeviceOverride[] {
-  return device === "mobile" ? ["tablet", "mobile"] : device === "tablet" ? ["mobile", "tablet"] : ["mobile", "tablet"];
+  if (device === "desktop") return [];
+  if (device === "mobile") return ["mobile"];
+  return ["mobile", "tablet"];
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 function pickDeviceKeys(partial: Record<string, unknown>): Record<string, unknown> {
@@ -165,12 +176,22 @@ export async function persistLayeredSettings(opts: {
   let { base, partials } = opts;
 
   if (device !== "desktop") {
-    const changed: Record<string, unknown> = {};
+    const merged: Record<string, unknown> = { ...(partials[device] as Record<string, unknown>) };
+    let deltaChanged = false;
     for (const key of DEVICE_SETTINGS_KEYS) {
-      if (!Object.is(prev[key], next[key])) changed[key] = next[key];
+      if (!Object.is(prev[key], next[key])) {
+        if (valuesEqual(next[key], base[key])) {
+          if (key in merged) {
+            delete merged[key];
+            deltaChanged = true;
+          }
+        } else {
+          merged[key] = next[key];
+          deltaChanged = true;
+        }
+      }
     }
-    if (Object.keys(changed).length > 0) {
-      const merged = { ...(partials[device] as Record<string, unknown>), ...changed };
+    if (deltaChanged) {
       partials = { ...partials, [device]: merged as Partial<VaultSettings> };
       await writeDeviceSettingsPartial(vaultPath, device, merged as Partial<VaultSettings>);
     }

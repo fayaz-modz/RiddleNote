@@ -81,6 +81,10 @@ pub struct OutgoingJoin {
     pub topic_id: String,
     pub owner_node_id: String,
     pub owner_name: String,
+    #[serde(default)]
+    pub inviter_node_id: String,
+    #[serde(default)]
+    pub inviter_name: String,
     pub pairing_code: String,
     #[serde(default)]
     pub status: String,
@@ -302,6 +306,10 @@ pub(crate) struct InvitePayload {
     pub owner_node_id: String,
     #[serde(default)]
     pub owner_name: String,
+    #[serde(default)]
+    pub inviter_node_id: String,
+    #[serde(default)]
+    pub inviter_name: String,
     pub share_media: bool,
 }
 
@@ -345,6 +353,8 @@ pub(crate) enum SyncWireRequest {
         topic_id: String,
         owner_node_id: String,
         owner_name: String,
+        #[serde(default)]
+        sender_node_id: String,
         #[serde(default)]
         namespace_id: String,
         #[serde(default)]
@@ -441,6 +451,23 @@ pub(crate) struct DocMembersManifest {
     pub updated_at: u64,
 }
 
+/// Editor-published member addition so non-owner peers (e.g. B when owner A is offline)
+/// can approve a new device D and propagate it to A and C once they come online.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DocMemberAddOp {
+    pub share_id: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    pub added_by_node_id: String,
+    pub added_at: u64,
+}
+
 /// Cryptographically signed binding between an EndpointId (`node_id`) and an `iroh-docs` `AuthorId`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -499,6 +526,7 @@ pub(crate) struct DocDeleteAck {
 pub(crate) enum DeleteTombstoneStatus {
     #[default]
     Pending,
+    Acked,
     Rejected,
 }
 
@@ -544,4 +572,8 @@ pub(crate) struct DocsSyncLocalState {
     /// Keyed by `"{share_id}|{rel_path}"` -> last published asset blake3 hex
     #[serde(default)]
     pub published_blob_hashes: HashMap<String, String>,
+    /// Cryptographically verified `"{share_id}|{author_id}"` -> `node_id` mappings
+    /// so a missing/in-flight name-update blob never un-verifies a peer.
+    #[serde(default)]
+    pub verified_authors: HashMap<String, String>,
 }

@@ -24,7 +24,8 @@ use super::crdt::{
     new_device_doc, seed_client_id, seed_doc_if_empty,
 };
 use super::docs_sync::{
-    add_local_delete_tombstone, add_local_delete_tombstone_tracked, PREFIX_CRDT,
+    add_local_delete_tombstone, add_local_delete_tombstone_acked,
+    add_local_delete_tombstone_tracked, PREFIX_CRDT,
 };
 use super::paths::*;
 use super::crdt;
@@ -331,6 +332,10 @@ pub async fn collab_respond_delete_notice(
             if notice.is_dir {
                 let _ = fs::remove_dir_all(&target);
             } else {
+                if vault_rel.to_lowercase().ends_with(".rdb") {
+                    app.state::<crate::database::DatabasePool>()
+                        .evict(&target.to_string_lossy().replace('\\', "/"));
+                }
                 let _ = fs::remove_file(&target);
             }
             let _ = app.emit(
@@ -339,13 +344,23 @@ pub async fn collab_respond_delete_notice(
             );
         }
         if let Some(share) = &share_opt {
-            // Only keep a local tombstone if there are still other peers besides sender & self.
+            // Always keep a local tombstone until all CRDT/blob entries for this path
+            // are gone from iroh-docs; otherwise a 2-peer share respawns the file immediately.
             let other_pending: Vec<String> = share_peer_set(share, &node.node_id_str)
                 .into_iter()
                 .filter(|id| id != &notice.sender_node_id)
                 .collect();
-            if !other_pending.is_empty() {
-                let mut sync_state = load_docs_sync_state(&vault_path);
+            let mut sync_state = load_docs_sync_state(&vault_path);
+            if other_pending.is_empty() {
+                add_local_delete_tombstone_acked(
+                    &mut sync_state,
+                    &notice.id,
+                    &share.id,
+                    &notice.rel_path,
+                    notice.is_dir,
+                    notice.created_at,
+                );
+            } else {
                 add_local_delete_tombstone_tracked(
                     &mut sync_state,
                     &notice.id,
@@ -355,8 +370,8 @@ pub async fn collab_respond_delete_notice(
                     notice.created_at,
                     other_pending,
                 );
-                save_docs_sync_state(&vault_path, &sync_state);
             }
+            save_docs_sync_state(&vault_path, &sync_state);
             engine
                 .forget_local_deleted_paths(
                     &vault_path,
@@ -530,6 +545,80 @@ pub fn notify_local_rename(
     });
 }
 
+pub fn notify_fs_change(app: &AppHandle, vault_path: &str) {
+    static FS_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let generation = FS_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let app_c = app.clone();
+    let vp = vault_path.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        if FS_SYNC_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
+        let engine = app_c.state::<CollabEngine>().inner().clone();
+        let Ok(node) = engine.ensure_node(&app_c).await else {
+            return;
+        };
+        let Ok(state) = load_collab_file(&vp) else {
+            return;
+        };
+        for share in &state.shares {
+            if is_share_pending_mount(&state, share, &node.node_id_str) {
+                continue;
+            }
+            if let Ok(res) = engine.reconcile_share_doc(&app_c, &vp, &share.id).await {
+                if !res.updated_files.is_empty()
+                    || !res.merged_files.is_empty()
+                    || !res.pushed_files.is_empty()
+                    || !res.conflict_files.is_empty()
+                {
+                    let _ = app_c.emit("collab-sync-result", res);
+                }
+            }
+        }
+    });
+}
+
+pub fn notify_local_create(app: &AppHandle, vault_path: &str, rel_path: &str, is_dir: bool) {
+    let clean_p = clean_rel(rel_path);
+    if clean_p.is_empty() {
+        return;
+    }
+    let app_c = app.clone();
+    let vp = vault_path.to_string();
+    tauri::async_runtime::spawn(async move {
+        let engine = app_c.state::<CollabEngine>().inner().clone();
+        let Ok(node) = engine.ensure_node(&app_c).await else {
+            return;
+        };
+        let Ok(state) = load_collab_file(&vp) else {
+            return;
+        };
+        for share in &state.shares {
+            let Some(share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &clean_p) else {
+                continue;
+            };
+            if !is_authorized_for_path(share, &node.node_id_str, &share_rel, true) {
+                continue;
+            }
+            if let Ok((doc, _)) = engine.ensure_share_doc(&app_c, &vp, &share.id).await {
+                if is_dir {
+                    let key = format!("{}{share_rel}", super::docs_sync::PREFIX_DIR);
+                    if let Err(e) = doc.set_bytes(node.my_author, key.into_bytes(), b"1".to_vec()).await {
+                        append_sync_log(&vp, &format!("create_dir: set_bytes failed for {share_rel}: {e}"));
+                    }
+                    let addrs = super::docs_sync::all_member_addrs(share, &node.node_id_str);
+                    if !addrs.is_empty() {
+                        let _ = doc.start_sync(addrs).await;
+                    }
+                } else {
+                    let _ = engine.reconcile_share_doc(&app_c, &vp, &share.id).await;
+                }
+            }
+        }
+    });
+}
+
 pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(String, bool)]) {
     let items_vec: Vec<(String, bool)> = items
         .iter()
@@ -553,6 +642,7 @@ pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(S
     let local_name = engine.inner.local_device_name.read().await.clone();
     let local_avatar = engine.inner.local_avatar_id.read().await.clone();
 
+    let mut forget_targets: Vec<(String, String, bool)> = Vec::new();
     for (vault_rel, is_dir) in items_vec {
         for share in &state.shares {
             let Some(share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &vault_rel) else {
@@ -579,9 +669,7 @@ pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(S
                 );
                 sync_dirty = true;
             }
-            engine
-                .forget_local_deleted_paths(vault_path, &share.id, &share_rel, is_dir)
-                .await;
+            forget_targets.push((share.id.clone(), share_rel.clone(), is_dir));
             let op = DocDeleteOp {
                 id: op_id,
                 rel_path: share_rel,
@@ -596,6 +684,11 @@ pub async fn notify_local_deletes(app: &AppHandle, vault_path: &str, items: &[(S
     }
     if sync_dirty {
         save_docs_sync_state(vault_path, &sync_state);
+    }
+    for (share_id, share_rel, is_dir) in forget_targets {
+        engine
+            .forget_local_deleted_paths(vault_path, &share_id, &share_rel, is_dir)
+            .await;
     }
 
     if !to_publish.is_empty() {

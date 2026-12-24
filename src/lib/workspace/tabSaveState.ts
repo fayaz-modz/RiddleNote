@@ -59,6 +59,12 @@ export class TabSaveState {
     this.pending.delete(relPath);
   }
 
+  clearPendingWhere(predicate: (relPath: string) => boolean): void {
+    for (const rel of this.pending) {
+      if (predicate(rel)) this.pending.delete(rel);
+    }
+  }
+
   isPending(relPath: string): boolean {
     return this.pending.has(relPath);
   }

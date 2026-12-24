@@ -299,28 +299,57 @@ impl CollabEngine {
         }
     }
 
-    async fn send_preview_frame(&self, node: &IrohNode, peer: EndpointId, frame: Vec<u8>) {
-        let conn = {
-            let cached = self
-                .inner
-                .cursor_conns
-                .lock()
-                .await
-                .get(&peer)
-                .filter(|c| c.close_reason().is_none())
-                .cloned();
-            if let Some(c) = cached {
-                c
-            } else {
-                let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
-                match tokio::time::timeout(Duration::from_millis(800), connect_fut).await {
-                    Ok(Ok(c)) => {
-                        self.inner.cursor_conns.lock().await.insert(peer, c.clone());
-                        c
-                    }
-                    _ => return,
-                }
+    async fn get_live_conn(&self, node: &IrohNode, peer: EndpointId) -> Option<Connection> {
+        if let Some(c) = self
+            .inner
+            .cursor_conns
+            .lock()
+            .await
+            .get(&peer)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+        {
+            return Some(c);
+        }
+        // Reuse an already-open healthy sync connection (same SYNC_ALPN) before dialing cold.
+        if let Some(c) = self
+            .inner
+            .sync_conns
+            .lock()
+            .await
+            .get(&peer)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+        {
+            self.inner.cursor_conns.lock().await.insert(peer, c.clone());
+            return Some(c);
+        }
+        let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
+        match tokio::time::timeout(Duration::from_millis(2_500), connect_fut).await {
+            Ok(Ok(c)) => {
+                self.inner.cursor_conns.lock().await.insert(peer, c.clone());
+                Some(c)
             }
+            Ok(Err(e)) => {
+                log_rate_limited(
+                    "dg-connect-err",
+                    &format!("[collab:datagram] connect failed to {peer}: {e}"),
+                );
+                None
+            }
+            Err(_) => {
+                log_rate_limited(
+                    "dg-connect-timeout",
+                    &format!("[collab:datagram] connect timed out to {peer}"),
+                );
+                None
+            }
+        }
+    }
+
+    async fn send_preview_frame(&self, node: &IrohNode, peer: EndpointId, frame: Vec<u8>) {
+        let Some(conn) = self.get_live_conn(node, peer).await else {
+            return;
         };
         if let Some(max_sz) = conn.max_datagram_size() {
             if frame.len() <= max_sz {
@@ -350,6 +379,7 @@ impl CollabEngine {
                         "lp-uni-write",
                         &format!("[collab:preview] uni write failed/timed out to {peer}"),
                     );
+                    self.inner.cursor_conns.lock().await.remove(&peer);
                 }
             }
             _ => {
@@ -371,76 +401,28 @@ impl CollabEngine {
         let Ok(bytes) = serde_json::to_vec(msg) else {
             return;
         };
-        // Respect QUIC datagram MTU so oversized drafts simply drop instead of stalling.
-        if let Some(conn) = self
-            .inner
-            .cursor_conns
-            .lock()
-            .await
-            .get(&peer)
-            .filter(|c| c.close_reason().is_none())
-            .cloned()
-        {
-            if let Some(max_sz) = conn.max_datagram_size() {
-                if bytes.len() > max_sz {
+        if let Some(conn) = self.get_live_conn(node, peer).await {
+            let fits_dg = conn
+                .max_datagram_size()
+                .map(|max_sz| bytes.len() <= max_sz)
+                .unwrap_or(false);
+            if fits_dg {
+                if let Err(e) = conn.send_datagram(bytes.into()) {
                     log_rate_limited(
-                        "dg-oversized",
-                        &format!(
-                            "[collab:datagram] dropped oversized packet ({}B > max {}B) to {peer}",
-                            bytes.len(),
-                            max_sz
-                        ),
+                        "dg-send-err",
+                        &format!("[collab:datagram] send failed to {peer}: {e}"),
                     );
+                    self.inner.cursor_conns.lock().await.remove(&peer);
+                } else {
                     return;
                 }
             }
-            if let Err(e) = conn.send_datagram(bytes.into()) {
-                log_rate_limited(
-                    "dg-send-err",
-                    &format!("[collab:datagram] send failed to {peer}: {e}"),
-                );
-                self.inner.cursor_conns.lock().await.remove(&peer);
-            }
-            return;
         }
-        let connect_fut = node.endpoint.connect(EndpointAddr::from(peer), SYNC_ALPN);
-        match tokio::time::timeout(Duration::from_millis(800), connect_fut).await {
-            Ok(Ok(c)) => {
-                if let Some(max_sz) = c.max_datagram_size() {
-                    if bytes.len() > max_sz {
-                        log_rate_limited(
-                            "dg-oversized",
-                            &format!(
-                                "[collab:datagram] dropped oversized packet ({}B > max {}B) to {peer}",
-                                bytes.len(),
-                                max_sz
-                            ),
-                        );
-                        self.inner.cursor_conns.lock().await.insert(peer, c);
-                        return;
-                    }
-                }
-                if let Err(e) = c.send_datagram(bytes.into()) {
-                    log_rate_limited(
-                        "dg-send-err",
-                        &format!("[collab:datagram] initial send failed to {peer}: {e}"),
-                    );
-                }
-                self.inner.cursor_conns.lock().await.insert(peer, c);
-            }
-            Ok(Err(e)) => {
-                log_rate_limited(
-                    "dg-connect-err",
-                    &format!("[collab:datagram] connect failed to {peer}: {e}"),
-                );
-            }
-            Err(_) => {
-                log_rate_limited(
-                    "dg-connect-timeout",
-                    &format!("[collab:datagram] connect timed out to {peer}"),
-                );
-            }
-        }
+        // Fallback: deliver awareness over pooled sync stream when datagram is unavailable/oversized.
+        let req = SyncWireRequest::LiveMsg { msg: msg.clone() };
+        let _ = self
+            .send_request_with_timeout_pooled(node, peer, &req, 2_500)
+            .await;
     }
 
     pub(super) async fn send_request_with_timeout_pooled(
@@ -533,6 +515,11 @@ impl CollabEngine {
         self.inner.topics.lock().await.remove(&share.topic_id);
         self.inner.joined_topic_peers.lock().await.remove(&share.topic_id);
         self.inner.gossip_neighbors.lock().await.remove(&share.topic_id);
+        self.inner
+            .last_topic_rx
+            .lock()
+            .await
+            .insert(share.topic_id.clone(), now_unix_secs());
         let _ = self.ensure_topic_sender(app, share).await;
     }
 
@@ -614,6 +601,12 @@ impl CollabEngine {
             let mut topics = self.inner.topics.lock().await;
             topics.insert(share.topic_id.clone(), sender_arc.clone());
         }
+        // Seed grace window so the new topic isn't torn down before neighbors connect.
+        self.inner
+            .last_topic_rx
+            .lock()
+            .await
+            .insert(share.topic_id.clone(), now_unix_secs());
 
         let app_clone = app.clone();
         let engine = self.clone();
@@ -756,7 +749,7 @@ impl CollabEngine {
         if also_direct || !gossip_sent {
             static DIRECT_LIVE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
                 std::sync::OnceLock::new();
-            let sem = DIRECT_LIVE_SEM.get_or_init(|| tokio::sync::Semaphore::new(4));
+            let sem = DIRECT_LIVE_SEM.get_or_init(|| tokio::sync::Semaphore::new(16));
             let peers = Self::peer_ids_for_share(share, &node.node_id_str);
             let req = SyncWireRequest::LiveMsg { msg };
             for peer in peers {
@@ -945,7 +938,7 @@ impl CollabEngine {
                 share_id,
                 rel_path,
                 sender_id,
-                sender_name: _,
+                sender_name,
             } => {
                 if sender_id == local_id {
                     return;
@@ -962,6 +955,12 @@ impl CollabEngine {
                     }
                 }
                 let clean_p = clean_rel(&rel_path);
+                if !sender_name.trim().is_empty() {
+                    let mut map = self.inner.peer_statuses.lock().await;
+                    if let Some(st) = map.get_mut(&sender_id) {
+                        st.name = sender_name.trim().to_string();
+                    }
+                }
                 self.mark_peer_online(
                     app,
                     vault_path.as_deref(),
@@ -975,6 +974,7 @@ impl CollabEngine {
                         "shareId": share_id,
                         "relPath": clean_p,
                         "senderId": sender_id,
+                        "senderName": sender_name,
                     }),
                 );
             }

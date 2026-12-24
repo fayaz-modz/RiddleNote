@@ -286,14 +286,19 @@ impl CollabEngine {
 
         let mut changed = false;
         for join in pending {
-            let Ok(owner) = join.owner_node_id.parse::<EndpointId>() else {
+            let poll_target = if join.inviter_node_id.trim().is_empty() {
+                join.owner_node_id.as_str()
+            } else {
+                join.inviter_node_id.as_str()
+            };
+            let Ok(inviter) = poll_target.parse::<EndpointId>() else {
                 continue;
             };
             let req = SyncWireRequest::JoinStatus {
                 share_id: join.share_id.clone(),
                 requester_node_id: node.node_id_str.clone(),
             };
-            match Self::send_request_with_timeout(&node, owner, &req, 6_000).await {
+            match Self::send_request_with_timeout(&node, inviter, &req, 6_000).await {
                 Ok(resp @ SyncWireResponse::JoinAccepted { .. }) => {
                     self.apply_join_accepted(&mut state, &join, &resp);
                     changed = true;
@@ -405,14 +410,42 @@ impl CollabEngine {
                 }
                 self.mark_peer_online(app, Some(vault_path), &peer_str, None)
                     .await;
-                if !scoped_open_files.is_empty() {
+                let mut status_dirty = false;
+                {
                     let mut map = self.inner.peer_statuses.lock().await;
                     if let Some(st) = map.get_mut(&peer_str) {
-                        st.open_files = scoped_open_files;
+                        if st.open_files != scoped_open_files {
+                            st.open_files = scoped_open_files;
+                            status_dirty = true;
+                        }
+                        let clean_name = node_name.trim();
+                        if !clean_name.is_empty() && st.name != clean_name {
+                            st.name = clean_name.to_string();
+                            status_dirty = true;
+                        }
+                        if !node_avatar_id.trim().is_empty() && st.avatar_id != node_avatar_id {
+                            st.avatar_id = node_avatar_id.clone();
+                            status_dirty = true;
+                        }
                     }
                 }
                 if let Ok(mut fresh) = load_collab_file(vault_path) {
                     let mut dirty = false;
+                    let clean_name = node_name.trim();
+                    if !clean_name.is_empty() {
+                        for s in &mut fresh.shares {
+                            if s.owner_node_id == peer_str && s.owner_name != clean_name {
+                                s.owner_name = clean_name.to_string();
+                                dirty = true;
+                            }
+                            for p in &mut s.peers {
+                                if p.node_id == peer_str && p.name != clean_name {
+                                    p.name = clean_name.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
                     if fresh.trusted_devices.iter().any(|d| d.node_id == peer_str)
                         && upsert_trusted_device(&mut fresh, &peer_str, &node_name, &node_avatar_id)
                     {
@@ -425,6 +458,8 @@ impl CollabEngine {
                     }
                     if dirty {
                         let _ = save_collab_file(vault_path, &fresh);
+                        self.emit_state(app, vault_path).await;
+                    } else if status_dirty {
                         self.emit_state(app, vault_path).await;
                     }
                     for sid in updated_shares {
@@ -441,6 +476,7 @@ impl CollabEngine {
                         st.online = false;
                         drop(map);
                         self.emit_state(app, vault_path).await;
+                        node.endpoint.network_change().await;
                     }
                 }
             }
@@ -451,6 +487,10 @@ impl CollabEngine {
         }
 
         if !reconnected_peers.is_empty() {
+            let _ = app.emit(
+                "collab-peer-reconnected",
+                serde_json::json!({ "peers": reconnected_peers }),
+            );
             for s in &shares_snapshot {
                 let involves = reconnected_peers.contains(&s.owner_node_id)
                     || s.peers.iter().any(|p| reconnected_peers.contains(&p.node_id));
@@ -519,6 +559,20 @@ impl CollabEngine {
         vault_path: &str,
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
+        struct SyncGuard(CollabEngine);
+        impl Drop for SyncGuard {
+            fn drop(&mut self) {
+                self.0
+                    .inner
+                    .sync_now_depth
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let prev_depth = self
+            .inner
+            .sync_now_depth
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _sync_guard = SyncGuard(self.clone());
         self.flush_dirty_crdt_docs(app).await;
         let (doc, share) = self.ensure_share_doc(app, vault_path, share_id).await?;
         let node = self.ensure_node(app).await?;
@@ -541,7 +595,7 @@ impl CollabEngine {
             let addrs: Vec<EndpointAddr> = peer_ids.into_iter().map(EndpointAddr::from).collect();
             let _ = doc.start_sync(addrs).await;
             if let Some(mut stream) = sub_opt {
-                let deadline = tokio::time::sleep(Duration::from_millis(1200));
+                let deadline = tokio::time::sleep(Duration::from_millis(3000));
                 tokio::pin!(deadline);
                 let mut saw_sync_finished = false;
                 loop {
@@ -581,15 +635,17 @@ impl CollabEngine {
                 let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
                 let approx_bytes = (total as u64).saturating_mul(4096);
                 let bps = approx_bytes.saturating_mul(1000) / elapsed_ms;
-                self.emit_sync_status(
-                    app,
-                    "idle",
-                    bps,
-                    total,
-                    total,
-                    String::new(),
-                )
-                .await;
+                if prev_depth == 0 {
+                    self.emit_sync_status(
+                        app,
+                        "idle",
+                        bps,
+                        total,
+                        total,
+                        String::new(),
+                    )
+                    .await;
+                }
                 let _ = app.emit("collab-sync-result", res.clone());
             }
             Err(err) => {
@@ -643,7 +699,10 @@ impl CollabEngine {
             }
         }
 
-        self.sync_share_internal(app, vault_path, share_id).await
+        let res = self.sync_share_internal(app, vault_path, share_id).await;
+        // Always refresh the vault tree on explicit rescan so files copied directly to disk show up.
+        let _ = app.emit("vault-fs-changed", serde_json::json!({}));
+        res
     }
 
     pub(super) fn start_background_loop(&self, app: &AppHandle) {

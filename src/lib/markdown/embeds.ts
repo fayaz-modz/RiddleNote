@@ -335,8 +335,19 @@ async function hydrateOne(embedEl: HTMLElement, opts: ResolvedEmbedOptions): Pro
     } else if (kind === "html") {
       const rawHtml = await readVaultFile(vp, src);
       const frameId = nextIframeId("rn-embed-frame");
-      registerIframeContext(frameId, vp, src);
-      const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(rawHtml, allowJs, frameId);
+      registerIframeContext(frameId, vp, src, {
+        vaultEntries: vaultFiles.map((relPath) => ({
+          relPath,
+          name: relPath.split("/").pop() ?? relPath,
+          ext: relPath.split(".").pop()?.toLowerCase() ?? "",
+          isDir: false,
+          size: 0,
+          modifiedMs: 0,
+        })),
+      });
+      const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(rawHtml, allowJs, frameId, {
+        relPath: src,
+      });
       const finalDoc = allowJs
         ? srcdoc
         : await resolveHtmlStringAssets(srcdoc, vp, src);

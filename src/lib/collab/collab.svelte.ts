@@ -15,6 +15,7 @@ import {
   collabSyncNow,
 } from "$lib/api/collab";
 import { resolveVaultRelPath } from "$lib/markdown/htmlUtils";
+import { pushPluginNotification } from "$lib/plugins/notifications.svelte";
 import type {
   CollabPresence,
   CollabStateResponse,
@@ -71,6 +72,15 @@ export const collabStore = $state<{
   peerAliases: Record<string, string>;
   syncing: boolean;
   syncStatus: SyncStatusPayload;
+  lastSyncResult: {
+    at: number;
+    updatedFiles: string[];
+    pushedFiles: string[];
+    mergedFiles: string[];
+    conflictFiles: string[];
+    errors: string[];
+    peersContacted: number;
+  } | null;
   status: string;
   dialogRequest: ShareDialogRequest | null;
 }>({
@@ -94,6 +104,7 @@ export const collabStore = $state<{
     totalFiles: 0,
     message: "Synced",
   },
+  lastSyncResult: null,
   status: "",
   dialogRequest: null,
 });
@@ -148,11 +159,11 @@ export async function restoreRejectedDelete(
 export function getPeerDisplayName(nodeId: string, fallbackName = ""): string {
   const alias = collabStore.peerAliases[nodeId]?.trim();
   if (alias) return alias;
-  if (fallbackName.trim()) return fallbackName.trim();
   const status = collabStore.peerStatuses.find((p) => p.nodeId === nodeId);
-  if (status?.name) return status.name;
+  if (status?.name?.trim()) return status.name.trim();
   const trusted = collabStore.trustedDevices.find((d) => d.nodeId === nodeId);
-  if (trusted?.name) return trusted.name;
+  if (trusted?.name?.trim()) return trusted.name.trim();
+  if (fallbackName.trim()) return fallbackName.trim();
   return nodeId ? nodeId.slice(0, 8) : "Peer";
 }
 
@@ -378,7 +389,7 @@ export async function beginCollabScan(
 
 export function parseInviteLink(
   invite: string
-): { id?: string; ownerNodeId?: string; name?: string } | null {
+): { id?: string; ownerNodeId?: string; inviterNodeId?: string; inviterName?: string; name?: string } | null {
   const trimmed = invite.trim();
   if (!trimmed.startsWith("riddlenote://invite")) return null;
   const encoded = trimmed.split("payload=")[1]?.split("&")[0];
@@ -399,29 +410,80 @@ export async function syncCollabShare(vaultPath: string, shareId: string) {
   collabStore.syncing = true;
   try {
     const res = await collabSyncNow(vaultPath, shareId);
-    const total =
-      res.updatedFiles.length +
-      res.mergedFiles.length +
-      (res.pushedFiles?.length ?? 0) +
-      res.conflictFiles.length;
-    if (res.errors.length > 0) {
+    const updated = res.updatedFiles ?? [];
+    const pushed = res.pushedFiles ?? [];
+    const merged = res.mergedFiles ?? [];
+    const conflicts = res.conflictFiles ?? [];
+    const errors = res.errors ?? [];
+    collabStore.lastSyncResult = {
+      at: Date.now(),
+      updatedFiles: updated,
+      pushedFiles: pushed,
+      mergedFiles: merged,
+      conflictFiles: conflicts,
+      errors,
+      peersContacted: res.peersContacted,
+    };
+    const total = updated.length + merged.length + pushed.length + conflicts.length;
+    if (errors.length > 0) {
       collabStore.status =
         res.peersContacted === 0
-          ? `Sync offline: ${res.errors[0]}`
-          : `Sync warning (${res.errors.length}): ${res.errors[0]}`;
+          ? `Sync offline: ${errors[0]}`
+          : `Sync warning (${errors.length}): ${errors[0]}`;
+      pushPluginNotification("collab", errors[0], {
+        title: `Sync error (${errors.length})`,
+        kind: "error",
+        durationMs: 6000,
+      });
+    } else if (conflicts.length > 0) {
+      collabStore.status = `${conflicts.length} conflict(s) found`;
+      pushPluginNotification(
+        "collab",
+        `Conflicts in: ${conflicts.slice(0, 3).join(", ")}`,
+        {
+          title: "Sync conflicts detected",
+          kind: "warning",
+          durationMs: 6000,
+        }
+      );
     } else {
       collabStore.status =
         total > 0
-          ? `Synced ${res.updatedFiles.length} down, ${res.pushedFiles?.length ?? 0} up, ${res.mergedFiles.length} merged`
+          ? `Synced ${updated.length} down, ${pushed.length} up, ${merged.length} merged`
           : `Synced (${res.peersContacted} peer${res.peersContacted === 1 ? "" : "s"})`;
     }
     return res;
+  } catch (err) {
+    const msg = String(err);
+    collabStore.status = `Sync failed: ${msg}`;
+    collabStore.lastSyncResult = {
+      at: Date.now(),
+      updatedFiles: [],
+      pushedFiles: [],
+      mergedFiles: [],
+      conflictFiles: [],
+      errors: [msg],
+      peersContacted: 0,
+    };
+    collabStore.syncStatus = {
+      state: "error",
+      bytesPerSec: 0,
+      completedFiles: 0,
+      totalFiles: 0,
+      message: msg,
+    };
+    pushPluginNotification("collab", msg, {
+      title: "Sync failed",
+      kind: "error",
+      durationMs: 6000,
+    });
+    throw err;
   } finally {
     collabStore.syncing = false;
   }
 }
 
-export function buildInviteLink(share: ShareEntry): string {
+export function buildInviteLink(share: ShareEntry, inviterName = ""): string {
   const payload = {
     id: share.id,
     name: share.name,
@@ -430,6 +492,8 @@ export function buildInviteLink(share: ShareEntry): string {
     topicId: share.topicId,
     ownerNodeId: share.ownerNodeId || collabStore.localNodeId,
     ownerName: share.ownerName ?? "",
+    inviterNodeId: collabStore.localNodeId,
+    inviterName: inviterName || "",
     shareMedia: share.shareMedia,
   };
   const json = JSON.stringify(payload);

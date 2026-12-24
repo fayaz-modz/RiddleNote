@@ -539,6 +539,18 @@ export function renderMarkdownToHtml(
     })
   );
 
+  // Collect ```js: block sources before stashing so inline <script> tags share their definitions synchronously.
+  const jsPreambleParts: string[] = [];
+  if (allowInlineJs) {
+    const jsFenceRe = /```js:[ \t]*\r?\n([\s\S]*?)```/g;
+    let m: RegExpExecArray | null;
+    while ((m = jsFenceRe.exec(processed)) !== null) {
+      const src = m[1].trim();
+      if (src) jsPreambleParts.push(src);
+    }
+  }
+  const notebookJsPreamble = jsPreambleParts.join("\n/*__RN_JS_BLOCK__*/\n");
+
   // Executable sql: fenced blocks (hydrated by MarkdownPreview via vault_query)
   processed = processed.replace(
     /```sql:\r?\n([\s\S]*?)```/g,
@@ -593,7 +605,8 @@ export function renderMarkdownToHtml(
           const { srcdoc, hadBlockedJs } = buildSandboxedHtmlSrcdoc(
             htmlBlock.rawHtml,
             allowInlineJs,
-            frameId
+            frameId,
+            { jsPreamble: notebookJsPreamble }
           );
           const { html: strippedOnly } = sanitizeHtmlForNoJs(htmlBlock.rawHtml);
           if (!allowInlineJs && !strippedOnly.trim() && hadBlockedJs) {

@@ -56,6 +56,27 @@ pub async fn collab_get_state(
     }
 
     let node = engine.ensure_node(&app).await?;
+    let local_name_now = engine.inner.local_device_name.read().await.clone();
+    if !local_name_now.trim().is_empty() {
+        if let Ok(mut state) = load_collab_file(&vault_path) {
+            let mut dirty = false;
+            for s in &mut state.shares {
+                if s.owner_node_id == node.node_id_str && s.owner_name != local_name_now {
+                    s.owner_name = local_name_now.clone();
+                    dirty = true;
+                }
+                for p in &mut s.peers {
+                    if p.node_id == node.node_id_str && p.name != local_name_now {
+                        p.name = local_name_now.clone();
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = save_collab_file(&vault_path, &state);
+            }
+        }
+    }
     engine.start_background_loop(&app);
 
     let eng_c = engine.inner.clone();
@@ -81,6 +102,27 @@ pub async fn collab_save_share(
 ) -> Result<CollabStateResponse, String> {
     *engine.inner.active_vault.write().await = Some(vault_path.clone());
     let node = engine.ensure_node(&app).await?;
+    let local_name_now = engine.inner.local_device_name.read().await.clone();
+    if !local_name_now.trim().is_empty() {
+        if let Ok(mut state) = load_collab_file(&vault_path) {
+            let mut dirty = false;
+            for s in &mut state.shares {
+                if s.owner_node_id == node.node_id_str && s.owner_name != local_name_now {
+                    s.owner_name = local_name_now.clone();
+                    dirty = true;
+                }
+                for p in &mut s.peers {
+                    if p.node_id == node.node_id_str && p.name != local_name_now {
+                        p.name = local_name_now.clone();
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = save_collab_file(&vault_path, &state);
+            }
+        }
+    }
     engine.start_background_loop(&app);
 
     if share.topic_id.trim().is_empty() {
@@ -98,6 +140,7 @@ pub async fn collab_save_share(
 
     let mut state = load_collab_file(&vault_path)?;
     let mut removed_peers: Vec<String> = Vec::new();
+    let mut added_peers: Vec<SharePeerPermission> = Vec::new();
 
     if let Some(idx) = state.shares.iter().position(|s| s.id == share.id) {
         let prev = &state.shares[idx];
@@ -116,6 +159,14 @@ pub async fn collab_save_share(
                     && !share.peers.iter().any(|np| np.node_id == old_p.node_id)
                 {
                     removed_peers.push(old_p.node_id.clone());
+                }
+            }
+        } else {
+            for np in &share.peers {
+                if np.node_id != node.node_id_str
+                    && !prev.peers.iter().any(|old_p| old_p.node_id == np.node_id)
+                {
+                    added_peers.push(np.clone());
                 }
             }
         }
@@ -145,8 +196,18 @@ pub async fn collab_save_share(
                 });
             }
         }
-    } else {
-        let _ = engine.ensure_share_doc(&app, &vault_path, &share.id).await;
+    } else if let Ok((doc, updated_share)) = engine.ensure_share_doc(&app, &vault_path, &share.id).await {
+        for peer in &added_peers {
+            let _ = engine
+                .publish_member_add(&doc, node.my_author, &updated_share.id, peer, &node.node_id_str)
+                .await;
+        }
+        if !added_peers.is_empty() {
+            let addrs = super::docs_sync::all_member_addrs(&updated_share, &node.node_id_str);
+            if !addrs.is_empty() {
+                let _ = doc.start_sync(addrs).await;
+            }
+        }
     }
 
     let eng_c = engine.inner.clone();
@@ -238,7 +299,17 @@ pub async fn collab_request_join(
     }
     let node = engine.ensure_node(&app).await?;
     let payload = parse_invite(&invite)?;
-    if payload.owner_node_id == node.node_id_str {
+    let inviter_node_id = if payload.inviter_node_id.trim().is_empty() {
+        payload.owner_node_id.clone()
+    } else {
+        payload.inviter_node_id.trim().to_string()
+    };
+    let inviter_name = if payload.inviter_name.trim().is_empty() {
+        payload.owner_name.clone()
+    } else {
+        payload.inviter_name.trim().to_string()
+    };
+    if inviter_node_id == node.node_id_str {
         return Err("Cannot join your own share invite".to_string());
     }
 
@@ -251,7 +322,9 @@ pub async fn collab_request_join(
         topic_id: payload.topic_id.clone(),
         owner_node_id: payload.owner_node_id.clone(),
         owner_name: payload.owner_name.clone(),
-        pairing_code: pairing_code(&payload.id, &payload.owner_node_id, &node.node_id_str),
+        inviter_node_id: inviter_node_id.clone(),
+        inviter_name,
+        pairing_code: pairing_code(&payload.id, &inviter_node_id, &node.node_id_str),
         status: "waiting".to_string(),
         local_path: String::new(),
         last_error: String::new(),
@@ -266,10 +339,9 @@ pub async fn collab_request_join(
         .retain(|j| j.share_id != join.share_id);
     state.outgoing_joins.push(join.clone());
 
-    let owner_ep = payload
-        .owner_node_id
+    let inviter_ep = inviter_node_id
         .parse::<EndpointId>()
-        .map_err(|e| format!("Invalid owner node id: {e}"))?;
+        .map_err(|e| format!("Invalid inviter node id: {e}"))?;
     let req = SyncWireRequest::JoinRequest {
         share_id: payload.id.clone(),
         requester_node_id: node.node_id_str.clone(),
@@ -280,7 +352,7 @@ pub async fn collab_request_join(
         },
     };
 
-    match CollabEngine::send_request(&node, owner_ep, &req).await {
+    match CollabEngine::send_request(&node, inviter_ep, &req).await {
         Ok(resp @ SyncWireResponse::JoinAccepted { .. }) => {
             engine.apply_join_accepted(&mut state, &join, &resp);
         }
@@ -388,20 +460,48 @@ pub async fn collab_respond_join(
             .ensure_share_doc(&app, &vault_path, &req_item.share_id)
             .await
         {
-            let _ = engine
-                .publish_members_manifest(&doc, node.my_author, &updated_share)
-                .await;
+            let is_owner = updated_share.owner_node_id == node.node_id_str
+                || updated_share.owner_node_id.is_empty();
+            if is_owner {
+                let _ = engine
+                    .publish_members_manifest(&doc, node.my_author, &updated_share)
+                    .await;
+            } else if let Some(added_peer) = updated_share
+                .peers
+                .iter()
+                .find(|p| p.node_id == req_item.requester_node_id)
+            {
+                let _ = engine
+                    .publish_member_add(
+                        &doc,
+                        node.my_author,
+                        &updated_share.id,
+                        added_peer,
+                        &node.node_id_str,
+                    )
+                    .await;
+                let addrs = super::docs_sync::all_member_addrs(&updated_share, &node.node_id_str);
+                if !addrs.is_empty() {
+                    let _ = doc.start_sync(addrs).await;
+                }
+            }
             let _ = engine.ensure_topic_sender(&app, &updated_share).await;
 
             if let Ok(peer_ep) = req_item.requester_node_id.parse::<EndpointId>() {
+                let true_owner_id = if updated_share.owner_node_id.is_empty() {
+                    node.node_id_str.clone()
+                } else {
+                    updated_share.owner_node_id.clone()
+                };
                 let notify = SyncWireRequest::JoinNotify {
                     share_id: updated_share.id.clone(),
                     share_name: updated_share.name.clone(),
                     scope: updated_share.scope.clone(),
                     target_path: updated_share.target_path.clone(),
                     topic_id: updated_share.topic_id.clone(),
-                    owner_node_id: node.node_id_str.clone(),
+                    owner_node_id: true_owner_id,
                     owner_name: updated_share.owner_name.clone(),
+                    sender_node_id: node.node_id_str.clone(),
                     namespace_id: updated_share.namespace_id.clone(),
                     doc_ticket: updated_share.doc_ticket.clone(),
                     owner_author_id: updated_share.owner_author_id.clone(),
@@ -638,7 +738,9 @@ pub async fn collab_open_doc(
                 has_doc: true,
                 update_b64,
                 ..
-            }) = CollabEngine::send_request_with_timeout(&node, peer, &req, 4_000).await
+            }) = engine
+                .send_request_with_timeout_pooled(&node, peer, &req, 4_000)
+                .await
             {
                 peer_had_doc = true;
                 if let Ok(bytes) = BASE64.decode(&update_b64) {
@@ -671,7 +773,14 @@ pub async fn collab_open_doc(
 
     if !applied_remote && !peer_had_doc {
         if crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() && !is_json_rel_path(&clean_p) {
-            crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &seed_content);
+            if crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &seed_content) {
+                engine
+                    .inner
+                    .doc_registry
+                    .lock()
+                    .await
+                    .mark_dirty(&key, &node.node_id_str);
+            }
         } else if has_local && !is_dirty && !is_json_rel_path(&clean_p) {
             let existing_str = crdt::doc_text(&doc);
             let disk_hash = hex::encode(blake3::hash(seed_content.as_bytes()).as_bytes());
@@ -901,6 +1010,27 @@ pub async fn collab_sync_now(
     vault_path: String,
     share_id: String,
 ) -> Result<CollabSyncResult, String> {
+    append_sync_log(
+        &vault_path,
+        &format!("sync_now: start share={share_id}"),
+    );
+    struct SyncNowGuard(CollabEngine);
+    impl Drop for SyncNowGuard {
+        fn drop(&mut self) {
+            self.0
+                .inner
+                .sync_now_depth
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    engine
+        .inner
+        .sync_now_depth
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _sync_guard = SyncNowGuard(engine.inner().clone());
+    engine
+        .emit_sync_status(&app, "indexing", 0, 0, 0, "Refreshing network & peers…".to_string())
+        .await;
     if let Ok(node) = engine.ensure_node(&app).await {
         node.endpoint.network_change().await;
     }
@@ -913,11 +1043,42 @@ pub async fn collab_sync_now(
     let mut local_res = engine
         .rescan_and_sync_share(&app, &vault_path, &share_id)
         .await?;
+    append_sync_log(
+        &vault_path,
+        &format!(
+            "sync_now: local pass share={share_id} up={} down={} merged={} conflicts={} err={:?}",
+            local_res.pushed_files.len(),
+            local_res.updated_files.len(),
+            local_res.merged_files.len(),
+            local_res.conflict_files.len(),
+            local_res.errors
+        ),
+    );
 
+    let mut contacted_peers = 0usize;
+    let mut acked_peers = 0usize;
+    let mut offline_peers: Vec<String> = Vec::new();
     if let Ok(node) = engine.ensure_node(&app).await {
         if let Ok(state) = load_collab_file(&vault_path) {
             if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
                 let peers = CollabEngine::peer_ids_for_share(share, &node.node_id_str);
+                contacted_peers = peers.len();
+                if contacted_peers > 0 {
+                    engine
+                        .emit_sync_status(
+                            &app,
+                            "syncing",
+                            0,
+                            0,
+                            contacted_peers,
+                            format!("Asking {contacted_peers} peer(s) to reindex…"),
+                        )
+                        .await;
+                }
+                append_sync_log(
+                    &vault_path,
+                    &format!("sync_now: sending SyncTrigger share={share_id} to {contacted_peers} peer(s)"),
+                );
                 let mut tasks = Vec::new();
                 for peer_ep in peers {
                     let eng_c = engine.inner().clone();
@@ -929,7 +1090,7 @@ pub async fn collab_sync_now(
                         tauri::async_runtime::spawn(async move {
                             let req = SyncWireRequest::SyncTrigger { share_id: sid };
                             eng_c
-                                .send_request_with_timeout_pooled(&node_c, peer_ep, &req, 15_000)
+                                .send_request_with_timeout_pooled(&node_c, peer_ep, &req, 6_000)
                                 .await
                         }),
                     ));
@@ -938,21 +1099,60 @@ pub async fn collab_sync_now(
                     let short = &peer_label[..peer_label.len().min(8)];
                     match task.await {
                         Ok(Ok(SyncWireResponse::SyncAck { ok, errors })) => {
+                            acked_peers += 1;
+                            append_sync_log(
+                                &vault_path,
+                                &format!("sync_now: SyncAck from {short} ok={ok} errors={errors:?}"),
+                            );
                             if !ok {
                                 local_res.errors.extend(errors);
                             }
                         }
                         Ok(Ok(SyncWireResponse::Error { message })) => {
-                            local_res.errors.push(format!("Peer {short}: {message}"));
+                            append_sync_log(
+                                &vault_path,
+                                &format!("sync_now: Error from {short}: {message}"),
+                            );
+                            let msg = format!("Peer {short}: {message}");
+                            if !local_res.errors.contains(&msg) {
+                                local_res.errors.push(msg);
+                            }
                         }
                         Ok(Ok(_)) => {
-                            local_res.errors.push(format!("Peer {short}: unexpected sync response"));
+                            append_sync_log(
+                                &vault_path,
+                                &format!("sync_now: unexpected response from {short}"),
+                            );
+                            let msg = format!("Peer {short}: unexpected sync response");
+                            if !local_res.errors.contains(&msg) {
+                                local_res.errors.push(msg);
+                            }
                         }
                         Ok(Err(e)) => {
-                            local_res.errors.push(format!("Peer {short}: {e}"));
+                            append_sync_log(
+                                &vault_path,
+                                &format!("sync_now: trigger failed for {short}: {e}"),
+                            );
+                            // Unreachable/offline peer should not abort or fail sync with online peers.
+                            if e.to_lowercase().contains("timed out")
+                                || e.to_lowercase().contains("connect")
+                            {
+                                let s = short.to_string();
+                                if !offline_peers.contains(&s) {
+                                    offline_peers.push(s);
+                                }
+                            } else {
+                                let msg = format!("Peer {short}: {e}");
+                                if !local_res.errors.contains(&msg) {
+                                    local_res.errors.push(msg);
+                                }
+                            }
                         }
                         Err(_) => {
-                            local_res.errors.push(format!("Peer {short}: sync trigger task failed"));
+                            let msg = format!("Peer {short}: sync trigger task failed");
+                            if !local_res.errors.contains(&msg) {
+                                local_res.errors.push(msg);
+                            }
                         }
                     }
                 }
@@ -960,10 +1160,121 @@ pub async fn collab_sync_now(
         }
     }
 
+    // Pull any new files/edits that online peers discovered and published during SyncTrigger.
+    if contacted_peers > 0 && (acked_peers > 0 || local_res.peers_contacted > 0) {
+        engine
+            .emit_sync_status(&app, "syncing", 0, 0, 0, "Pulling updates from peers…".to_string())
+            .await;
+        if let Ok(follow_up) = engine
+            .sync_share_internal(&app, &vault_path, &share_id)
+            .await
+        {
+            append_sync_log(
+                &vault_path,
+                &format!(
+                    "sync_now: follow_up share={share_id} up={} down={} merged={} conflicts={} err={:?}",
+                    follow_up.pushed_files.len(),
+                    follow_up.updated_files.len(),
+                    follow_up.merged_files.len(),
+                    follow_up.conflict_files.len(),
+                    follow_up.errors
+                ),
+            );
+            for f in follow_up.updated_files {
+                if !local_res.updated_files.contains(&f) {
+                    local_res.updated_files.push(f);
+                }
+            }
+            for f in follow_up.merged_files {
+                if !local_res.merged_files.contains(&f) {
+                    local_res.merged_files.push(f);
+                }
+            }
+            for f in follow_up.pushed_files {
+                if !local_res.pushed_files.contains(&f) {
+                    local_res.pushed_files.push(f);
+                }
+            }
+            for f in follow_up.conflict_files {
+                if !local_res.conflict_files.contains(&f) {
+                    local_res.conflict_files.push(f);
+                }
+            }
+            for err in follow_up.errors {
+                if !local_res.errors.contains(&err) {
+                    local_res.errors.push(err);
+                }
+            }
+            local_res.peers_contacted = local_res.peers_contacted.max(follow_up.peers_contacted);
+        }
+    }
+    local_res.peers_contacted = local_res.peers_contacted.max(acked_peers);
+
     if local_res.errors.is_empty() {
         engine.gc_share_databases(&app, &vault_path, &share_id).await;
     }
 
+    let total_done = local_res.updated_files.len()
+        + local_res.pushed_files.len()
+        + local_res.merged_files.len();
+    let offline_note = if offline_peers.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} offline: {})", offline_peers.len(), offline_peers.join(", "))
+    };
+    if !local_res.errors.is_empty() {
+        engine
+            .emit_sync_status(&app, "error", 0, total_done, total_done, local_res.errors[0].clone())
+            .await;
+    } else if !local_res.conflict_files.is_empty() {
+        engine
+            .emit_sync_status(
+                &app,
+                "conflict",
+                0,
+                total_done,
+                total_done,
+                format!("{} conflict(s) detected{offline_note}", local_res.conflict_files.len()),
+            )
+            .await;
+    } else if contacted_peers > 0 && acked_peers == 0 && !offline_peers.is_empty() {
+        engine
+            .emit_sync_status(
+                &app,
+                "offline",
+                0,
+                total_done,
+                total_done,
+                format!("All peers offline{offline_note}"),
+            )
+            .await;
+    } else {
+        let msg = if total_done > 0 {
+            format!(
+                "Synced {} down, {} up, {} merged{offline_note}",
+                local_res.updated_files.len(),
+                local_res.pushed_files.len(),
+                local_res.merged_files.len()
+            )
+        } else {
+            format!("Up to date{offline_note}")
+        };
+        engine
+            .emit_sync_status(&app, "idle", 0, total_done, total_done, msg)
+            .await;
+    }
+
+    append_sync_log(
+        &vault_path,
+        &format!(
+            "sync_now: done share={share_id} up={:?} down={:?} merged={:?} conflicts={:?} offline={offline_peers:?} err={:?}",
+            local_res.pushed_files,
+            local_res.updated_files,
+            local_res.merged_files,
+            local_res.conflict_files,
+            local_res.errors
+        ),
+    );
     let _ = app.emit("collab-sync-result", local_res.clone());
     Ok(local_res)
 }

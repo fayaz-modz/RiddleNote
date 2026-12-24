@@ -190,6 +190,44 @@ pub fn extract_linked_paths(markdown: &str) -> Vec<String> {
     results
 }
 
+pub fn collect_share_dirs(
+    vault_path: &str,
+    share: &ShareEntry,
+    local_node_id: &str,
+) -> Result<Vec<String>, String> {
+    if share.scope == ShareScope::File {
+        return Ok(Vec::new());
+    }
+    let base = share_base_dir(vault_path, share, local_node_id)?;
+    let mut out = Vec::new();
+    fn walk_dirs(dir: &Path, base: &Path, out: &mut Vec<String>) -> Result<(), String> {
+        let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+                walk_dirs(&path, base, out)?;
+            }
+        }
+        Ok(())
+    }
+    if base.exists() {
+        walk_dirs(&base, &base, &mut out)?;
+    }
+    let excluded = excluded_nested_prefixes(vault_path, share, local_node_id);
+    if !excluded.is_empty() {
+        out.retain(|rel| !is_excluded_nested(rel, &excluded));
+    }
+    Ok(out)
+}
+
 pub fn collect_share_files(
     vault_path: &str,
     share: &ShareEntry,
@@ -399,16 +437,62 @@ pub fn load_docs_sync_state(vault_path: &str) -> DocsSyncLocalState {
     if !path.exists() {
         return DocsSyncLocalState::default();
     }
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let raw = match fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[collab] failed to read collab-docs-state.json: {e}");
+            return DocsSyncLocalState::default();
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("[collab] failed to parse collab-docs-state.json: {e}");
+            DocsSyncLocalState::default()
+        }
+    }
+}
+
+pub fn append_sync_log(vault_path: &str, line: &str) {
+    let Ok(root) = PathBuf::from(vault_path).canonicalize() else {
+        return;
+    };
+    let meta = root.join(".riddlenote");
+    if fs::create_dir_all(&meta).is_err() {
+        return;
+    }
+    let path = meta.join("collab-sync.log");
+    const MAX_LOG_BYTES: u64 = 512 * 1024;
+    if let Ok(m) = fs::metadata(&path) {
+        if m.len() > MAX_LOG_BYTES {
+            if let Ok(existing) = fs::read_to_string(&path) {
+                let keep_from = existing.len() / 2;
+                let tail = existing[keep_from..]
+                    .find('\n')
+                    .map(|idx| &existing[keep_from + idx + 1..])
+                    .unwrap_or(&existing[keep_from..]);
+                let _ = fs::write(&path, tail);
+            }
+        }
+    }
+    let ts = now_unix_ms();
+    let entry = format!("[{ts}] {line}\n");
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(entry.as_bytes());
+    }
 }
 
 pub fn save_docs_sync_state(vault_path: &str, state: &DocsSyncLocalState) {
     if let Ok(path) = docs_sync_state_path(vault_path) {
         if let Ok(json) = serde_json::to_string_pretty(state) {
-            let _ = fs::write(path, json);
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::write(&path, &json);
+                }
+            }
         }
     }
 }

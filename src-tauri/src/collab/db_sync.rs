@@ -6,11 +6,14 @@ use iroh_docs::api::Doc as IrohDoc;
 use iroh_docs::AuthorId;
 use tauri::{AppHandle, Emitter, Manager};
 
-use super::docs_sync::all_member_addrs;
+use super::docs_sync::{all_member_addrs, is_delete_pending, is_locally_deleted};
 use super::host::CollabHost;
 use super::paths::{clean_rel, share_base_dir, vault_rel_to_share_rel};
-use super::store::{is_authorized_for_path, is_excluded_nested, load_collab_file, now_unix_secs};
-use super::types::{GossipMessage, ShareEntry};
+use super::store::{
+    is_authorized_for_path, is_excluded_nested, load_collab_file, load_docs_sync_state,
+    now_unix_secs,
+};
+use super::types::{CollabFileState, DocsSyncLocalState, GossipMessage, ShareEntry};
 use super::CollabEngine;
 use crate::database::{Database, DatabasePool, Op};
 
@@ -50,10 +53,14 @@ pub fn notify_db_ops(app: &AppHandle, abs_db_path: &str, ops: Vec<Op>) {
             return;
         };
 
+        let sync_state = load_docs_sync_state(&vp);
         for share in &state.shares {
             let Some(share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &vault_rel) else {
                 continue;
             };
+            if is_locally_deleted(&sync_state, &share.id, &share_rel) {
+                continue;
+            }
             if !is_authorized_for_path(share, &node.node_id_str, &share_rel, true) {
                 continue;
             }
@@ -189,6 +196,13 @@ impl CollabEngine {
         if clean.is_empty() {
             return 0;
         }
+        let sync_state = load_docs_sync_state(vault_path);
+        let collab_state = load_collab_file(vault_path).unwrap_or_default();
+        if is_locally_deleted(&sync_state, &share.id, &clean)
+            || is_delete_pending(&collab_state, &share.id, &clean)
+        {
+            return 0;
+        }
         let abs = base.join(&clean);
         let created_new = !abs.exists();
         if created_new {
@@ -222,12 +236,16 @@ impl CollabEngine {
     pub(crate) async fn reconcile_db_ops_with_host(
         &self,
         host: &dyn CollabHost,
+        vault_path: &str,
         doc: &IrohDoc,
         base: &Path,
         share: &ShareEntry,
         local_id: &str,
         author_to_node: &HashMap<AuthorId, String>,
         excluded_nested: &[String],
+        local_sync_state: &DocsSyncLocalState,
+        collab_file_snapshot: &CollabFileState,
+        remaining_doc_rels: &mut std::collections::HashSet<String>,
         disk_changed: &mut bool,
         updated_files: &mut Vec<String>,
     ) {
@@ -247,6 +265,12 @@ impl CollabEngine {
             if rel.is_empty() || is_excluded_nested(&rel, excluded_nested) {
                 continue;
             }
+            remaining_doc_rels.insert(rel.clone());
+            if is_delete_pending(collab_file_snapshot, &share.id, &rel)
+                || is_locally_deleted(local_sync_state, &share.id, &rel)
+            {
+                continue;
+            }
             let Some(sender_node) = author_to_node.get(&entry.author()) else {
                 continue;
             };
@@ -261,6 +285,9 @@ impl CollabEngine {
         }
         for (rel, ops) in dbops_by_rel {
             if ops.is_empty() {
+                continue;
+            }
+            if is_locally_deleted(&load_docs_sync_state(vault_path), &share.id, &rel) {
                 continue;
             }
             let abs = base.join(&rel);

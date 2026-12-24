@@ -130,9 +130,19 @@ impl CollabEngine {
                 let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() else {
                     return SyncWireResponse::JoinRejected;
                 };
-                if share.owner_node_id != local_id && !share.owner_node_id.is_empty() {
+                let is_owner = share.owner_node_id == local_id || share.owner_node_id.is_empty();
+                let is_editor = share
+                    .peers
+                    .iter()
+                    .any(|p| p.node_id == local_id && p.role != "viewer");
+                if !is_owner && !is_editor {
                     return SyncWireResponse::JoinRejected;
                 }
+                let true_owner_id = if share.owner_node_id.is_empty() {
+                    local_id.clone()
+                } else {
+                    share.owner_node_id.clone()
+                };
                 if share.peers.iter().any(|p| p.node_id == remote_peer) {
                     drop(state);
                     let share = match self.ensure_share_doc(app, &vp, &share_id).await {
@@ -145,7 +155,7 @@ impl CollabEngine {
                         scope: share.scope,
                         target_path: share.target_path,
                         topic_id: share.topic_id,
-                        owner_node_id: local_id,
+                        owner_node_id: true_owner_id,
                         owner_name: share.owner_name,
                         namespace_id: share.namespace_id,
                         doc_ticket: share.doc_ticket,
@@ -237,18 +247,36 @@ impl CollabEngine {
                 topic_id,
                 owner_node_id,
                 owner_name,
+                sender_node_id,
                 namespace_id,
                 doc_ticket,
                 owner_author_id,
                 peers,
             } => {
-                if owner_node_id != remote_peer {
+                let effective_sender = if sender_node_id.is_empty() {
+                    owner_node_id.as_str()
+                } else {
+                    sender_node_id.as_str()
+                };
+                if effective_sender != remote_peer {
                     return SyncWireResponse::Error {
-                        message: "Mismatched owner identity".to_string(),
+                        message: "Mismatched sender identity".to_string(),
                     };
                 }
                 if let Some(vp) = vault_opt {
                     if let Ok(mut state) = load_collab_file(&vp) {
+                        let authorized_inviter = owner_node_id == remote_peer
+                            || peers.iter().any(|p| p.node_id == remote_peer)
+                            || state.outgoing_joins.iter().any(|j| {
+                                j.share_id == share_id
+                                    && (j.inviter_node_id == remote_peer
+                                        || j.owner_node_id == remote_peer)
+                            });
+                        if !authorized_inviter {
+                            return SyncWireResponse::Error {
+                                message: "Unauthorized share inviter".to_string(),
+                            };
+                        }
                         let accepted = SyncWireResponse::JoinAccepted {
                             share_id: share_id.clone(),
                             share_name,
@@ -270,6 +298,8 @@ impl CollabEngine {
                             topic_id: String::new(),
                             owner_node_id: String::new(),
                             owner_name: String::new(),
+                            inviter_node_id: String::new(),
+                            inviter_name: String::new(),
                             pairing_code: String::new(),
                             status: "accepted".to_string(),
                             local_path: String::new(),
@@ -403,15 +433,43 @@ impl CollabEngine {
                 if requester_node_id == remote_peer {
                     self.mark_peer_online(app, vault_opt.as_deref(), remote_peer, None)
                         .await;
-                    if !scoped_open_files.is_empty() {
+                    let mut status_dirty = false;
+                    {
                         let mut map = self.inner.peer_statuses.lock().await;
                         if let Some(st) = map.get_mut(remote_peer) {
-                            st.open_files = scoped_open_files;
+                            if st.open_files != scoped_open_files {
+                                st.open_files = scoped_open_files;
+                                status_dirty = true;
+                            }
+                            let clean_name = requester_name.trim();
+                            if !clean_name.is_empty() && st.name != clean_name {
+                                st.name = clean_name.to_string();
+                                status_dirty = true;
+                            }
+                            if !requester_avatar_id.trim().is_empty() && st.avatar_id != requester_avatar_id {
+                                st.avatar_id = requester_avatar_id.clone();
+                                status_dirty = true;
+                            }
                         }
                     }
                     if let Some(ref vp) = vault_opt {
                         if let Ok(mut state) = load_collab_file(vp) {
                             let mut dirty = false;
+                            let clean_name = requester_name.trim();
+                            if !clean_name.is_empty() {
+                                for s in &mut state.shares {
+                                    if s.owner_node_id == remote_peer && s.owner_name != clean_name {
+                                        s.owner_name = clean_name.to_string();
+                                        dirty = true;
+                                    }
+                                    for p in &mut s.peers {
+                                        if p.node_id == remote_peer && p.name != clean_name {
+                                            p.name = clean_name.to_string();
+                                            dirty = true;
+                                        }
+                                    }
+                                }
+                            }
                             if state.trusted_devices.iter().any(|d| d.node_id == remote_peer)
                                 && upsert_trusted_device(
                                     &mut state,
@@ -429,6 +487,8 @@ impl CollabEngine {
                             }
                             if dirty {
                                 let _ = save_collab_file(vp, &state);
+                                self.emit_state(app, vp).await;
+                            } else if status_dirty {
                                 self.emit_state(app, vp).await;
                             }
                             for sid in updated_shares {
@@ -495,15 +555,38 @@ impl CollabEngine {
                         errors: vec!["No active vault".to_string()],
                     };
                 };
+                let short = &remote_peer[..remote_peer.len().min(8)];
+                append_sync_log(
+                    &vp,
+                    &format!("wire: SyncTrigger received from {short} for share={share_id}"),
+                );
                 match self.rescan_and_sync_share(app, &vp, &share_id).await {
-                    Ok(res) => SyncWireResponse::SyncAck {
-                        ok: res.errors.is_empty(),
-                        errors: res.errors,
-                    },
-                    Err(e) => SyncWireResponse::SyncAck {
-                        ok: false,
-                        errors: vec![e],
-                    },
+                    Ok(res) => {
+                        append_sync_log(
+                            &vp,
+                            &format!(
+                                "wire: SyncTrigger done share={share_id} up={} down={} merged={} err={:?}",
+                                res.pushed_files.len(),
+                                res.updated_files.len(),
+                                res.merged_files.len(),
+                                res.errors
+                            ),
+                        );
+                        SyncWireResponse::SyncAck {
+                            ok: res.errors.is_empty(),
+                            errors: res.errors,
+                        }
+                    }
+                    Err(e) => {
+                        append_sync_log(
+                            &vp,
+                            &format!("wire: SyncTrigger failed share={share_id}: {e}"),
+                        );
+                        SyncWireResponse::SyncAck {
+                            ok: false,
+                            errors: vec![e],
+                        }
+                    }
                 }
             }
         }

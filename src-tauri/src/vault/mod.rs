@@ -80,6 +80,7 @@ pub fn watch_vault(app: &AppHandle, vault_path: &str) -> Result<(), String> {
     *guard = None;
 
     let app_handle = app.clone();
+    let watched_vp = vault_path.to_string();
     let mut watcher = notify::recommended_watcher(
         move |res: Result<notify::Event, notify::Error>| {
             let Ok(event) = res else { return };
@@ -102,7 +103,14 @@ pub fn watch_vault(app: &AppHandle, vault_path: &str) -> Result<(), String> {
             if !paths.is_empty() && paths.iter().all(|p| is_metadata_path(p)) {
                 return;
             }
-            let _ = app_handle.emit("vault-fs-changed", paths);
+            let _ = app_handle.emit("vault-fs-changed", &paths);
+            let external_change = paths.iter().any(|p| {
+                !is_metadata_path(p)
+                    && !is_recently_written_locally(Path::new(p), std::time::Duration::from_secs(3))
+            });
+            if external_change {
+                crate::collab::notify_fs_change(&app_handle, &watched_vp);
+            }
         },
     )
     .map_err(|e| e.to_string())?;
@@ -413,6 +421,7 @@ pub fn write_vault_binary_file(
 
 #[tauri::command]
 pub fn create_vault_entry(
+    app: AppHandle,
     vault_path: String,
     rel_path: String,
     is_dir: bool,
@@ -422,7 +431,7 @@ pub fn create_vault_entry(
         return Err("Entry already exists".to_string());
     }
     if is_dir {
-        fs::create_dir_all(target).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&target).map_err(|e| e.to_string())?;
     } else {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -436,8 +445,10 @@ pub fn create_vault_entry(
         } else {
             String::new()
         };
-        fs::write(target, initial).map_err(|e| e.to_string())?;
+        mark_recent_local_write(&target);
+        fs::write(&target, initial).map_err(|e| e.to_string())?;
     }
+    crate::collab::notify_local_create(&app, &vault_path, &rel_path, is_dir);
     Ok(())
 }
 
@@ -470,9 +481,13 @@ pub async fn delete_vault_entry(
     }
     let is_dir = target.is_dir();
     if is_dir {
-        fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
     } else {
-        fs::remove_file(target).map_err(|e| e.to_string())?;
+        if rel_path.to_lowercase().ends_with(".rdb") {
+            app.state::<crate::database::DatabasePool>()
+                .evict(&target.to_string_lossy().replace('\\', "/"));
+        }
+        fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
     crate::collab::notify_local_deletes(&app, &vault_path, &[(rel_path, is_dir)]).await;
     Ok(())
@@ -492,9 +507,13 @@ pub async fn delete_vault_entries(
         }
         let is_dir = target.is_dir();
         if is_dir {
-            fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+            fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
         } else {
-            fs::remove_file(target).map_err(|e| e.to_string())?;
+            if rel.to_lowercase().ends_with(".rdb") {
+                app.state::<crate::database::DatabasePool>()
+                    .evict(&target.to_string_lossy().replace('\\', "/"));
+            }
+            fs::remove_file(&target).map_err(|e| e.to_string())?;
         }
         deleted.push((rel, is_dir));
     }

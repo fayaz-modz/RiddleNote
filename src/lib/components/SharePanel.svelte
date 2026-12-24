@@ -196,7 +196,7 @@
     )
   );
 
-  let inviteLink = $derived(activeShare ? buildInviteLink(activeShare) : "");
+  let inviteLink = $derived(activeShare ? buildInviteLink(activeShare, deviceName) : "");
 
   function formatCode(code: string): string {
     const clean = (code || "").toUpperCase();
@@ -357,7 +357,6 @@
         ...share,
         peers: [...share.peers, nextPeer],
       });
-      if (newPeerName.trim()) setPeerDisplayName(key, newPeerName.trim());
       await pushShareToPeer(vaultPath, share.id, key, nextPeer.name);
       newPeerKey = "";
       newPeerName = "";
@@ -988,7 +987,7 @@
               <img src={qrDataUrl} alt="Share QR code" />
             {/if}
             <div class="rn-setting-desc">
-              Scanning opens RiddleNote directly via <code>riddlenote://</code> deep link.
+              Scanning connects through <strong>{deviceName}</strong> via <code>riddlenote://</code> deep link. New devices sync to all members once approved.
             </div>
           </div>
         {:else}
@@ -1012,7 +1011,7 @@
       <div class="rn-settings-group-title">
         Devices & Users ({activeShare.peers.length})
       </div>
-      {#if !activeShare.ownerNodeId || activeShare.ownerNodeId === collabStore.localNodeId}
+      {#if !activeShare.ownerNodeId || activeShare.ownerNodeId === collabStore.localNodeId || activeShare.peers.some((p) => p.nodeId === collabStore.localNodeId && p.role !== "viewer")}
         <div class="rn-row" style="width: 100%; flex-wrap: wrap; gap: 0.4rem;">
           <Input
             bind:value={newPeerName}

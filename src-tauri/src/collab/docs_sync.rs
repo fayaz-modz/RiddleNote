@@ -28,7 +28,7 @@ use super::store::{
 };
 use super::types::{
     CollabFileState, CollabSyncResult, DeleteTombstoneStatus, DocDeleteAck, DocDeleteOp,
-    DocMembersManifest, DocRenameOp, DocsSyncLocalState, IncomingDeleteNotice,
+    DocMemberAddOp, DocMembersManifest, DocRenameOp, DocsSyncLocalState, IncomingDeleteNotice,
     LocalDeleteTombstone, ShareEntry, SharePeerPermission, ShareScope, SignedAuthorClaim,
     SyncWireRequest, TrustedDevice,
 };
@@ -36,9 +36,11 @@ use super::is_share_pending_mount;
 use super::CollabEngine;
 
 pub(super) const KEY_MEMBERS: &[u8] = b"__meta__/members.json";
+pub(super) const PREFIX_MEMBER_ADD: &str = "__meta__/member-add/";
 pub(super) const PREFIX_AUTHOR: &str = "__meta__/author/";
 pub(crate) const PREFIX_CRDT: &str = "crdt/";
 pub(super) const PREFIX_BLOB: &str = "blob/";
+pub(super) const PREFIX_DIR: &str = "dir/";
 pub(super) const PREFIX_DELETE: &str = "del/";
 pub(super) const PREFIX_DELETE_ACK: &str = "del-ack/";
 pub(super) const PREFIX_RENAME: &str = "ren/";
@@ -98,7 +100,8 @@ pub(super) fn is_locally_deleted(sync_state: &DocsSyncLocalState, share_id: &str
 }
 
 pub(crate) use super::tombstones::{
-    add_local_delete_tombstone, add_local_delete_tombstone_tracked, apply_delete_ack_to_tombstones,
+    add_local_delete_tombstone, add_local_delete_tombstone_acked, add_local_delete_tombstone_tracked,
+    apply_delete_ack_to_tombstones, gc_acked_tombstones_when_clean,
     gc_tombstones_for_removed_peers, DeleteAckOutcome,
 };
 
@@ -236,19 +239,37 @@ impl CollabEngine {
         );
         if let Ok(bytes) = serde_json::to_vec(&claim) {
             let key = format!("{PREFIX_AUTHOR}{local_id}");
-            let needs_publish = doc
-                .get_exact(my_author, key.as_bytes(), false)
-                .await
-                .ok()
-                .flatten()
-                .is_none();
+            let needs_publish = match doc.get_exact(my_author, key.as_bytes(), false).await {
+                Ok(Some(existing)) => self
+                    .read_entry_bytes_with_host(host, &existing)
+                    .await
+                    .and_then(|b| serde_json::from_slice::<SignedAuthorClaim>(&b).ok())
+                    .map(|old| {
+                        old.name != claim.name
+                            || old.avatar_id != claim.avatar_id
+                            || old.author_id != claim.author_id
+                            || !verify_author_claim(&share.id, &old)
+                    })
+                    .unwrap_or(true),
+                _ => true,
+            };
             if needs_publish {
-                let _ = doc.set_bytes(my_author, key.into_bytes(), bytes).await;
+                if let Err(e) = doc.set_bytes(my_author, key.into_bytes(), bytes).await {
+                    crate::collab::store::append_sync_log(
+                        vault_path,
+                        &format!("author_claim: set_bytes failed for share={}: {e}", share.id),
+                    );
+                }
             }
         }
 
         if share.owner_node_id == local_id {
-            let _ = self.publish_members_manifest(&doc, my_author, &share).await;
+            // Only seed the initial manifest if none exists yet so opening the doc
+            // on reconnect does not bump `updated_at` past a peer's pending member-add ops.
+            let has_manifest = matches!(doc.get_exact(my_author, KEY_MEMBERS, false).await, Ok(Some(_)));
+            if !has_manifest {
+                let _ = self.publish_members_manifest(&doc, my_author, &share).await;
+            }
         }
 
         let first_subscribe = {
@@ -317,6 +338,35 @@ impl CollabEngine {
         doc.set_bytes(owner_author, KEY_MEMBERS.to_vec(), bytes)
             .await
             .map_err(|e| format!("Failed to publish share members manifest: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn publish_member_add(
+        &self,
+        doc: &IrohDoc,
+        author: AuthorId,
+        share_id: &str,
+        peer: &SharePeerPermission,
+        added_by_node_id: &str,
+    ) -> Result<(), String> {
+        let op = DocMemberAddOp {
+            share_id: share_id.to_string(),
+            node_id: peer.node_id.clone(),
+            name: peer.name.clone(),
+            role: if peer.role.is_empty() {
+                "editor".to_string()
+            } else {
+                peer.role.clone()
+            },
+            allowed_paths: peer.allowed_paths.clone(),
+            added_by_node_id: added_by_node_id.to_string(),
+            added_at: now_unix_secs(),
+        };
+        let bytes = serde_json::to_vec(&op).map_err(|e| e.to_string())?;
+        let key = format!("{PREFIX_MEMBER_ADD}{}", peer.node_id);
+        doc.set_bytes(author, key.into_bytes(), bytes)
+            .await
+            .map_err(|e| format!("Failed to publish member-add op: {e}"))?;
         Ok(())
     }
 
@@ -425,6 +475,42 @@ impl CollabEngine {
             .await
             .ok()
             .map(|b| b.to_vec())
+    }
+
+    pub(crate) async fn read_entry_bytes_or_fetch(
+        &self,
+        host: &dyn CollabHost,
+        entry: &Entry,
+        peer_ids: &[EndpointId],
+    ) -> Result<Vec<u8>, String> {
+        let node = self.ensure_node_with_host(host).await?;
+        let hash: BlobHash = entry.content_hash();
+        if !node.blob_store.blobs().has(hash).await.unwrap_or(false) {
+            if peer_ids.is_empty() {
+                return Err(format!("missing blob {} (no peers)", hash.to_hex()));
+            }
+            let dl = iroh_blobs::api::downloader::Downloader::new(&node.blob_store, &node.endpoint);
+            match tokio::time::timeout(
+                Duration::from_millis(2500),
+                dl.download(hash, peer_ids.to_vec()),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(format!("blob {} download failed: {e}", hash.to_hex()));
+                }
+                Err(_) => {
+                    return Err(format!("blob {} download timed out", hash.to_hex()));
+                }
+            }
+        }
+        node.blob_store
+            .blobs()
+            .get_bytes(hash)
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("blob {} read failed: {e}", hash.to_hex()))
     }
 
     pub(crate) async fn read_entries_with_prefix(&self, doc: &IrohDoc, prefix: &str) -> Vec<Entry> {
@@ -638,15 +724,19 @@ impl CollabEngine {
         rel_path: &str,
         is_dir: bool,
     ) -> usize {
-        let (crdt_key, blob_key) = if is_dir {
+        let (crdt_key, blob_key, dbops_key, dir_key) = if is_dir {
             (
                 format!("{PREFIX_CRDT}{rel_path}/"),
                 format!("{PREFIX_BLOB}{rel_path}/"),
+                format!("{}{rel_path}/", super::db_sync::PREFIX_DBOPS),
+                format!("{PREFIX_DIR}{rel_path}"),
             )
         } else {
             (
                 format!("{PREFIX_CRDT}{rel_path}"),
                 format!("{PREFIX_BLOB}{rel_path}"),
+                format!("{}{rel_path}/", super::db_sync::PREFIX_DBOPS),
+                String::new(),
             )
         };
         let mut removed = 0usize;
@@ -655,6 +745,17 @@ impl CollabEngine {
         }
         if let Ok(n) = doc.del(author, blob_key.into_bytes()).await {
             removed += n;
+        }
+        if let Ok(n) = doc.del(author, dbops_key.into_bytes()).await {
+            removed += n;
+        }
+        if !dir_key.is_empty() {
+            if let Ok(n) = doc.del(author, dir_key.into_bytes()).await {
+                removed += n;
+            }
+            if let Ok(n) = doc.del(author, format!("{PREFIX_DIR}{rel_path}/").into_bytes()).await {
+                removed += n;
+            }
         }
         removed
     }
@@ -762,6 +863,10 @@ impl CollabEngine {
         // republished under its old path during reconcile.
         self.erase_own_path_entries_for_doc(&doc, node.my_author, &op.old_path, op.is_dir)
             .await;
+        let addrs = all_member_addrs(share, &node.node_id_str);
+        if !addrs.is_empty() {
+            let _ = doc.start_sync(addrs).await;
+        }
         let _ = self.reconcile_share_doc(app, vault_path, &share.id).await;
     }
 }

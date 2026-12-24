@@ -61,9 +61,34 @@ const BLOCK_HTML_TAGS = new Set([
 const OPEN_TAG_START_RE = /^\s*<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/;
 const SPECIAL_URL_RE = /^(?:https?:|data:|blob:|mailto:|tel:|asset:|tauri:|javascript:|#)/i;
 
+import type { VaultEntry } from "$lib/types";
+
+export interface IframeContext {
+  vaultPath: string;
+  baseRelPath: string;
+  vaultEntries?: VaultEntry[];
+  notebookId?: string;
+}
+
+export interface RiddleBridgeHandler {
+  buildShim: (currentPath: string, opts?: { frameId?: string; notebookId?: string }) => string;
+  handleCall: (
+    ctx: IframeContext,
+    method: string,
+    args: Record<string, unknown>
+  ) => Promise<unknown>;
+  registerNotebookFrame?: (notebookId: string, win: Window) => void;
+  handleNotebookMessage?: (notebookId: string, data: Record<string, unknown>, source: Window | null) => boolean;
+}
+
 let heightListenerInstalled = false;
 let iframeSeq = 0;
-const iframeContexts = new Map<string, { vaultPath: string; baseRelPath: string }>();
+let riddleBridge: RiddleBridgeHandler | null = null;
+const iframeContexts = new Map<string, IframeContext>();
+
+export function setRiddleBridgeHandler(handler: RiddleBridgeHandler): void {
+  riddleBridge = handler;
+}
 
 export function nextIframeId(prefix = "rn-frame"): string {
   iframeSeq += 1;
@@ -73,10 +98,20 @@ export function nextIframeId(prefix = "rn-frame"): string {
 export function registerIframeContext(
   frameId: string,
   vaultPath: string,
-  baseRelPath: string
+  baseRelPath: string,
+  opts?: { vaultEntries?: VaultEntry[]; notebookId?: string }
 ): void {
   if (!vaultPath) return;
-  iframeContexts.set(frameId, { vaultPath, baseRelPath });
+  iframeContexts.set(frameId, {
+    vaultPath,
+    baseRelPath,
+    vaultEntries: opts?.vaultEntries,
+    notebookId: opts?.notebookId,
+  });
+}
+
+export function getIframeContext(frameId: string): IframeContext | undefined {
+  return iframeContexts.get(frameId);
 }
 
 /**
@@ -248,6 +283,39 @@ export function installIframeHeightListener(): void {
       void readVaultBinaryDataUrl(ctx.vaultPath, resolved)
         .then((dataUrl) => reply({ ok: true, dataUrl }))
         .catch((err) => reply({ ok: false, error: String(err) }));
+      return;
+    }
+
+    if (data.type === "rn-riddle-call" && typeof data.frameId === "string" && riddleBridge) {
+      const targetWin = event.source as Window | null;
+      const ctx = iframeContexts.get(data.frameId);
+      const reply = (payload: Record<string, unknown>) => {
+        targetWin?.postMessage({ type: "rn-riddle-response", id: data.id, ...payload }, "*");
+      };
+      if (!ctx) {
+        reply({ error: "Missing vault context for iframe" });
+        return;
+      }
+      const { type: _t, id: _id, method, frameId: _fid, ...args } = data;
+      void riddleBridge
+        .handleCall(ctx, String(method ?? ""), args)
+        .then((result) => reply({ result }))
+        .catch((err) => reply({ error: String(err) }));
+      return;
+    }
+
+    if (
+      (data.type === "rn-notebook-register" ||
+        data.type === "rn-notebook-export" ||
+        data.type === "rn-notebook-call") &&
+      typeof data.notebookId === "string" &&
+      riddleBridge?.handleNotebookMessage
+    ) {
+      riddleBridge.handleNotebookMessage(
+        data.notebookId,
+        data as Record<string, unknown>,
+        event.source as Window | null
+      );
     }
   });
 }
@@ -317,10 +385,46 @@ function getThemeBaseCss(): string {
   return `:root{color-scheme:${scheme};}html,body{margin:0;padding:0;background:transparent;color:${fg};font-family:${font};font-size:14px;line-height:1.5;}body{padding:8px;box-sizing:border-box;}`;
 }
 
+function hasTopLevelReturnOrAwait(code: string): boolean {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (quote) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < code.length && code[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") { depth++; continue; }
+    if (ch === "}") { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0 && (i === 0 || !/[A-Za-z0-9_$]/.test(code[i - 1]))) {
+      const rest = code.slice(i);
+      if (/^(?:return|await)(?![A-Za-z0-9_$])/.test(rest)) return true;
+    }
+  }
+  return false;
+}
+
 export function buildSandboxedHtmlSrcdoc(
   rawHtml: string,
   allowJs: boolean,
-  frameId?: string
+  frameId?: string,
+  opts?: { relPath?: string; notebookId?: string; jsPreamble?: string }
 ): { srcdoc: string; hadBlockedJs: boolean } {
   const { html: cleanHtml, hadBlockedJs } = allowJs
     ? { html: rawHtml, hadBlockedJs: false }
@@ -331,12 +435,33 @@ export function buildSandboxedHtmlSrcdoc(
       ? `<script>(function(){var id=${JSON.stringify(frameId)};var pending={};var seq=0;var origFetch=window.fetch?window.fetch.bind(window):null;function isVaultUrl(u){return typeof u==="string"&&u.trim()&&!/^(?:https?:|data:|blob:|mailto:|tel:|asset:|tauri:|javascript:|#)/i.test(u.trim());}window.addEventListener("message",function(e){var d=e.data;if(!d||d.type!=="rn-iframe-fetch-res")return;var cb=pending[d.reqId];if(!cb)return;delete pending[d.reqId];cb(d);});function reqVault(url){return new Promise(function(resolve,reject){var reqId="r"+(++seq);pending[reqId]=function(res){if(!res.ok)return reject(new Error(res.error||"Not found"));resolve(res.dataUrl);};parent.postMessage({type:"rn-iframe-fetch",id:id,reqId:reqId,url:String(url)},"*");});}if(origFetch){window.fetch=function(input,init){var url=typeof input==="string"?input:(input&&input.url)||"";if(isVaultUrl(url)){return reqVault(url).then(function(dataUrl){return origFetch(dataUrl);});}return origFetch(input,init);};}function resolveEl(el){if(!el||el.nodeType!==1||!el.getAttribute)return;var attr=el.tagName==="VIDEO"&&el.hasAttribute("poster")&&!el.hasAttribute("src")?"poster":"src";var raw=el.getAttribute(attr);if(!isVaultUrl(raw)||(el.dataset&&el.dataset.rnResolved===raw))return;if(el.dataset)el.dataset.rnResolved=raw;reqVault(raw).then(function(dataUrl){el.setAttribute(attr,dataUrl);}).catch(function(){});}function scan(root){if(!root||!root.querySelectorAll)return;var list=root.querySelectorAll("img[src],video[src],audio[src],source[src],video[poster]");for(var i=0;i<list.length;i++)resolveEl(list[i]);}if(window.MutationObserver){new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var added=muts[i].addedNodes;for(var j=0;j<added.length;j++){if(added[j].nodeType===1){resolveEl(added[j]);scan(added[j]);}}}}).observe(document.documentElement,{childList:true,subtree:true});}window.addEventListener("DOMContentLoaded",function(){scan(document);});})();<\/script>`
       : "";
 
+  const riddleScript =
+    allowJs && frameId && riddleBridge
+      ? `<script>${riddleBridge.buildShim(opts?.relPath ?? "", { frameId, notebookId: opts?.notebookId }).replaceAll("</script", "<\\/script")}<\/script>`
+      : "";
+
+  const jsPreambleScript =
+    allowJs && opts?.jsPreamble?.trim()
+      ? `<script>(function(){var __noop=function(){};if(window.riddlenote){window.__rnSavedView=window.riddlenote.view;window.riddlenote.view={table:__noop,list:__noop,header:__noop,text:__noop,markdown:__noop,html:__noop};}})();<\/script>${opts.jsPreamble
+          .split("\n/*__RN_JS_BLOCK__*/\n")
+          .map((block) => block.trim())
+          .filter(Boolean)
+          .map((block) => {
+            const safe = block.replaceAll("</script", "<\\/script");
+            const wrapped = hasTopLevelReturnOrAwait(safe)
+              ? `(async()=>{try{${safe}\n}catch(_){}})();`
+              : safe;
+            return `<script>${wrapped}<\/script>`;
+          })
+          .join("")}<script>(function(){if(window.riddlenote&&window.__rnSavedView){window.riddlenote.view=window.__rnSavedView;delete window.__rnSavedView;}})();<\/script>`
+      : "";
+
   const resizeScript =
     allowJs && frameId
       ? `<script>(function(){var id=${JSON.stringify(frameId)};function send(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);parent.postMessage({type:"rn-iframe-height",id:id,height:h},"*");}if(window.ResizeObserver){new ResizeObserver(send).observe(document.documentElement);}window.addEventListener("load",send);setTimeout(send,30);send();})();<\/script>`
       : "";
 
-  const baseHead = `<style>${getThemeBaseCss()}</style>${bridgeScript}`;
+  const baseHead = `<style>${getThemeBaseCss()}</style>${bridgeScript}${riddleScript}${jsPreambleScript}`;
   if (/<html[\s>]/i.test(cleanHtml)) {
     let doc = cleanHtml;
     if (/<head[\s>]/i.test(doc)) {

@@ -75,6 +75,32 @@ pub(crate) fn add_local_delete_tombstone_tracked(
     }
 }
 
+pub(crate) fn add_local_delete_tombstone_acked(
+    sync_state: &mut DocsSyncLocalState,
+    op_id: &str,
+    share_id: &str,
+    rel_path: &str,
+    is_dir: bool,
+    created_at: u64,
+) {
+    add_local_delete_tombstone_tracked(
+        sync_state,
+        op_id,
+        share_id,
+        rel_path,
+        is_dir,
+        created_at,
+        Vec::new(),
+    );
+    if let Some(t) = sync_state
+        .local_delete_tombstones
+        .iter_mut()
+        .find(|t| t.share_id == share_id && t.rel_path == rel_path)
+    {
+        t.status = DeleteTombstoneStatus::Acked;
+    }
+}
+
 pub(crate) fn apply_delete_ack_to_tombstones(
     sync_state: &mut DocsSyncLocalState,
     ack: &DocDeleteAck,
@@ -102,6 +128,7 @@ pub(crate) fn apply_delete_ack_to_tombstones(
             }
             t.rejected_peers.retain(|p| p != &ack.peer_node_id);
             if t.pending_peers.is_empty() && t.rejected_peers.is_empty() {
+                t.status = DeleteTombstoneStatus::Acked;
                 DeleteAckOutcome::GcDeleted
             } else if changed {
                 DeleteAckOutcome::Updated
@@ -126,13 +153,36 @@ pub(crate) fn apply_delete_ack_to_tombstones(
         }
     };
 
-    if outcome == DeleteAckOutcome::GcDeleted {
-        let removed = sync_state.local_delete_tombstones.remove(idx);
-        if !removed.op_id.is_empty() {
-            sync_state.seen_delete_ids.retain(|id| id != &removed.op_id);
+    outcome
+}
+
+pub(crate) fn gc_acked_tombstones_when_clean(
+    sync_state: &mut DocsSyncLocalState,
+    share_id: &str,
+    existing_rels: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut removed_keys = Vec::new();
+    let mut i = 0;
+    while i < sync_state.local_delete_tombstones.len() {
+        let should_gc = {
+            let t = &sync_state.local_delete_tombstones[i];
+            t.share_id == share_id
+                && t.status == DeleteTombstoneStatus::Acked
+                && !existing_rels
+                    .iter()
+                    .any(|rel| path_matches_delete(rel, &t.rel_path, t.is_dir))
+        };
+        if should_gc {
+            let removed = sync_state.local_delete_tombstones.remove(i);
+            if !removed.op_id.is_empty() {
+                sync_state.seen_delete_ids.retain(|id| id != &removed.op_id);
+            }
+            removed_keys.push((removed.share_id, removed.rel_path));
+        } else {
+            i += 1;
         }
     }
-    outcome
+    removed_keys
 }
 
 pub(crate) fn gc_tombstones_for_removed_peers(
@@ -200,6 +250,20 @@ mod tests {
             ..ack_b
         };
         assert_eq!(apply_delete_ack_to_tombstones(&mut st, &ack_c), DeleteAckOutcome::GcDeleted);
+        assert_eq!(st.local_delete_tombstones.len(), 1);
+        assert_eq!(st.local_delete_tombstones[0].status, DeleteTombstoneStatus::Acked);
+        assert!(st.seen_delete_ids.contains(&"del-1".to_string()));
+
+        // While stale entries remain in the replica, tombstone must stay alive.
+        let mut remaining = std::collections::HashSet::new();
+        remaining.insert("note.md".to_string());
+        assert!(gc_acked_tombstones_when_clean(&mut st, "s1", &remaining).is_empty());
+        assert_eq!(st.local_delete_tombstones.len(), 1);
+
+        // Once all entries for the path are gone, GC removes tombstone and seen id.
+        remaining.clear();
+        let removed = gc_acked_tombstones_when_clean(&mut st, "s1", &remaining);
+        assert_eq!(removed, vec![("s1".to_string(), "note.md".to_string())]);
         assert!(st.local_delete_tombstones.is_empty());
         assert!(!st.seen_delete_ids.contains(&"del-1".to_string()));
     }

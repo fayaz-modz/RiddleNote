@@ -368,8 +368,14 @@ pub fn read_vault_settings(vault_path: String) -> Result<VaultSettings, String> 
 }
 
 #[tauri::command]
-pub fn write_vault_settings(vault_path: String, settings: VaultSettings) -> Result<(), String> {
+pub fn write_vault_settings(
+    app: tauri::AppHandle,
+    vault_path: String,
+    settings: VaultSettings,
+) -> Result<(), String> {
     let path = vault_settings_path(&vault_path)?;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    fs::write(path, json).map_err(|e| e.to_string())?;
+    crate::collab::notify_fs_change(&app, &vault_path);
+    Ok(())
 }

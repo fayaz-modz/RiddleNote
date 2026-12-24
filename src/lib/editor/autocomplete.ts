@@ -17,6 +17,7 @@ import { extractBlocks } from "$lib/markdown/links";
 import type { VaultEntry } from "$lib/types";
 import { getPluginSlashCommands } from "$lib/plugins/contributions";
 import { pluginManager } from "$lib/plugins/manager.svelte";
+import { embeddedIdeCompletionSource, tryExpandEmmet } from "$lib/editor/embeddedIde";
 
 interface MathSymbolSpec {
   label: string;
@@ -675,6 +676,10 @@ export function createRiddlenoteAutocomplete(options: {
       maxRenderedOptions: 40,
       override: [
         (ctx) =>
+          embeddedIdeCompletionSource(ctx, {
+            getVaultEntries: options.getVaultEntries,
+            getVaultPath: options.getVaultPath,
+          }) ??
           riddlenoteCompletionSource(
             ctx,
             options.getVaultEntries,
@@ -686,7 +691,7 @@ export function createRiddlenoteAutocomplete(options: {
       keymap.of([
         {
           key: "Tab",
-          run: (view) => acceptCompletion(view) || nextSnippetField(view),
+          run: (view) => acceptCompletion(view) || nextSnippetField(view) || tryExpandEmmet(view),
         },
         {
           key: "Shift-Tab",
