@@ -184,6 +184,7 @@
   import { hotkeyRegistry } from "$lib/hotkeys/registry.svelte";
   import { buildSystemHotkeys } from "$lib/hotkeys/defaults";
   import { notifyPreviewFileChanged } from "$lib/markdown/embeds";
+  import { riddleEventBus } from "$lib/markdown/riddleEvents";
   import { notifyDbFileChanged } from "$lib/api/database";
   import {
     loadLayeredSettings,
@@ -260,6 +261,21 @@
   let tabs = $state<OpenTab[]>([]);
   let activeNotePath = $state<string | null>(null);
   let viewMode = $state<EditorViewMode>("edit");
+  let paneViewModes = $state<Record<string, EditorViewMode>>({});
+
+  function getPaneViewMode(paneId?: string | null): EditorViewMode {
+    if (paneId && paneViewModes[paneId]) return paneViewModes[paneId];
+    return viewMode;
+  }
+
+  function setPaneViewMode(mode: EditorViewMode, paneId?: string | null) {
+    const targetId = paneId ?? layout.focusedPaneId;
+    if (targetId) {
+      paneViewModes = { ...paneViewModes, [targetId]: mode };
+    } else {
+      viewMode = mode;
+    }
+  }
   let sidebarOpen = $state(true);
   let leftSidebarWidth = $state(
     (() => {
@@ -1089,6 +1105,7 @@
     const payload = JSON.stringify({
       sidebarOpen,
       viewMode,
+      paneViewModes,
       expandedDirs,
       stashedSidebar,
     });
@@ -1506,6 +1523,16 @@
           : [];
       notifyPreviewFileChanged(paths);
       notifyDbFileChanged(paths);
+      if (vaultPath) {
+        const vpPrefix = vaultPath.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+        for (const absPath of paths) {
+          if (absPath.includes("/.riddlenote/") || absPath.endsWith("/.riddlenote")) continue;
+          const rel = absPath.startsWith(vpPrefix) ? absPath.slice(vpPrefix.length) : absPath;
+          if (/\.(md|markdown|txt)$/i.test(rel)) {
+            void index.refreshFromDisk(rel);
+          }
+        }
+      }
       if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
         void refreshVaultFonts();
       }
@@ -1889,6 +1916,11 @@
   function setTabPendingEdit(relPath: string, pending: boolean) {
     if (pending) {
       tabSave.markPending(relPath);
+      if (tabs.some((tab) => tab.relPath === relPath && !tab.edited)) {
+        tabs = tabs.map((tab) =>
+          tab.relPath === relPath ? { ...tab, edited: true } : tab
+        );
+      }
       statusMsg = "Saving…";
       if (!tabSave.hasTimer(relPath) && !tabSave.isInFlight(relPath)) {
         tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
@@ -2096,7 +2128,8 @@
             paletteOpen = true;
           },
           toggleViewMode: () => {
-            viewMode = viewMode === "edit" ? "preview" : "edit";
+            const cur = getPaneViewMode(layout.focusedPaneId);
+            setPaneViewMode(cur === "edit" ? "preview" : "edit", layout.focusedPaneId);
           },
           openSettings: () => {
             settingsOpen = !settingsOpen;
@@ -2188,13 +2221,24 @@
       statusMsg = `Unsupported file type: ${relPath}`;
     } else if (!tabs.some((tab) => tab.relPath === relPath)) {
       const content = isPdf || isDb || isMedia ? "" : await readVaultFile(vaultPath, relPath);
-      const name = relPath.split("/").pop() ?? relPath;
-      tabs = [
-        ...tabs,
-        { relPath, name, content, savedContent: content, dirty: false },
-      ];
-      if (!isPdf && !isDb && !isMedia) {
-        index.setContent(relPath, content);
+      if (!tabs.some((tab) => tab.relPath === relPath)) {
+        const name = relPath.split("/").pop() ?? relPath;
+        tabs = [
+          ...tabs,
+          { relPath, name, content, savedContent: content, dirty: false, edited: false },
+        ];
+        if (!isPdf && !isDb && !isMedia) {
+          index.setContent(relPath, content);
+        }
+      }
+    } else {
+      const openInAnyPane = layout
+        .panes()
+        .some((p) => p.tabs.some((t) => t.kind === "note" && t.relPath === relPath));
+      if (!openInAnyPane) {
+        tabs = tabs.map((t) =>
+          t.relPath === relPath && !t.dirty && t.edited ? { ...t, edited: false } : t
+        );
       }
     }
 
@@ -2232,7 +2276,14 @@
         activeTab && activeTab.kind === "note"
           ? tabs.find((t) => t.relPath === activeTab.relPath)
           : null;
-      if (activeTab && activeTab.kind === "note" && activeNote && !activeNote.dirty) {
+      if (
+        activeTab &&
+        activeTab.kind === "note" &&
+        activeNote &&
+        !activeNote.dirty &&
+        !activeNote.edited &&
+        !tabSave.isPending(activeNote.relPath)
+      ) {
         const nextTab = makeNoteTab(relPath);
         layout.addTab(pane.id, nextTab, activeIdx);
         layout.removeTab(activeTab.id, true);
@@ -2243,7 +2294,7 @@
     }
     activeNotePath = relPath;
     if (ext !== "md" && ext !== "typ") {
-      viewMode = "preview";
+      setPaneViewMode("preview", pane.id);
     }
     if (isMobile) {
       leftDrawerOpen = false;
@@ -2251,6 +2302,73 @@
     }
     statusMsg = `Opened ${relPath}`;
   }
+
+  // Safety net: if any pane displays a note tab whose document isn't loaded yet
+  // (e.g. after drag-to-split or layout restore), load it automatically so it
+  // never stays stuck on "Loading note…".
+  const autoLoadingDocs = new Set<string>();
+  $effect(() => {
+    const vp = vaultPath;
+    if (!vp) return;
+    const loadedPaths = new Set(tabs.map((t) => t.relPath));
+    for (const p of layout.panes()) {
+      const active = p.tabs.find((t) => t.id === p.activeTabId);
+      if (!active || active.kind !== "note" || !active.relPath) continue;
+      const rel = active.relPath;
+      if (loadedPaths.has(rel) || autoLoadingDocs.has(rel)) continue;
+      const support = classifyFileSupport(rel);
+      if (
+        support.kind === "database" ||
+        support.kind === "media" ||
+        support.kind === "plugin-disabled" ||
+        support.kind === "unsupported"
+      ) {
+        continue;
+      }
+      autoLoadingDocs.add(rel);
+      const isPdf = support.kind === "pdf";
+      void (isPdf ? Promise.resolve("") : readVaultFile(vp, rel))
+        .then((content) => {
+          if (vaultPath !== vp) return;
+          if (!tabs.some((t) => t.relPath === rel)) {
+            const name = rel.split("/").pop() ?? rel;
+            tabs = [
+              ...tabs,
+              { relPath: rel, name, content, savedContent: content, dirty: false, edited: false },
+            ];
+            if (!isPdf) index.setContent(rel, content);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          autoLoadingDocs.delete(rel);
+        });
+    }
+  });
+
+  // Mark open .rdb tabs as edited on local mutations so clicking another file
+  // opens a new tab instead of replacing the database tab being edited.
+  $effect(() => {
+    const vp = vaultPath;
+    if (!vp) return;
+    return riddleEventBus.subscribe({ kind: "db" }, (ev) => {
+      if (ev.kind !== "db" || ev.action === "sync") return;
+      const evPath = ev.path.replace(/\\/g, "/").toLowerCase();
+      if (
+        tabs.some(
+          (t) =>
+            !t.edited &&
+            dbAbsolutePath(vp, t.relPath).replace(/\\/g, "/").toLowerCase() === evPath
+        )
+      ) {
+        tabs = tabs.map((t) =>
+          dbAbsolutePath(vp, t.relPath).replace(/\\/g, "/").toLowerCase() === evPath
+            ? { ...t, edited: true }
+            : t
+        );
+      }
+    });
+  });
 
   let tagIndexStatus = $state<TagIndexStatus>({
     state: "idle",
@@ -2322,7 +2440,8 @@
       if (tab.relPath !== relPath) return tab;
       const dirty = next !== tab.savedContent;
       becameDirty = dirty;
-      return { ...tab, content: next, dirty };
+      const edited = Boolean(tab.edited || dirty || next !== tab.content);
+      return { ...tab, content: next, dirty, edited };
     });
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
     const isMarkdownFile = ext === "md" || ext === "markdown";
@@ -2712,10 +2831,11 @@
       return tabs;
     },
     get viewMode() {
-      return viewMode;
+      return getPaneViewMode(layout.focusedPaneId);
     },
-    setViewMode: (mode) => {
-      viewMode = mode;
+    getViewMode: (paneId) => getPaneViewMode(paneId),
+    setViewMode: (mode, paneId) => {
+      setPaneViewMode(mode, paneId);
     },
     get colorScheme() {
       return colorScheme;
@@ -2960,11 +3080,19 @@
         const ui = JSON.parse(uiRaw) as {
           sidebarOpen?: boolean;
           viewMode?: EditorViewMode;
+          paneViewModes?: Record<string, EditorViewMode>;
           expandedDirs?: Record<string, boolean>;
           stashedSidebar?: LayoutNode | null;
         };
         if (typeof ui.sidebarOpen === "boolean") sidebarOpen = ui.sidebarOpen;
         if (ui.viewMode === "edit" || ui.viewMode === "preview") viewMode = ui.viewMode;
+        if (ui.paneViewModes && typeof ui.paneViewModes === "object") {
+          const nextModes: Record<string, EditorViewMode> = {};
+          for (const [k, v] of Object.entries(ui.paneViewModes)) {
+            if (v === "edit" || v === "preview") nextModes[k] = v;
+          }
+          paneViewModes = nextModes;
+        }
         if (ui.expandedDirs && typeof ui.expandedDirs === "object" && !Array.isArray(ui.expandedDirs)) {
           expandedDirs = ui.expandedDirs;
         }
@@ -3565,13 +3693,13 @@
   }
 
   async function confirmRename() {
-    if (!renamingEntry || !renameValue.trim()) {
-      renamingEntry = null;
-      return;
-    }
-    const oldRel = renamingEntry.relPath;
+    const entry = renamingEntry;
+    const nextName = renameValue.trim();
+    renamingEntry = null;
+    if (!entry || !nextName) return;
+    const oldRel = entry.relPath;
     const parts = oldRel.split("/");
-    parts[parts.length - 1] = renameValue.trim();
+    parts[parts.length - 1] = nextName;
     const newRel = parts.join("/");
     if (newRel !== oldRel) {
       await renameVaultEntry(vaultPath, oldRel, newRel);
@@ -3581,7 +3709,6 @@
       statusMsg = `Renamed to ${newRel}`;
       void handlePostRenameLinks(oldRel, newRel);
     }
-    renamingEntry = null;
   }
 
   interface FileMetadataInfo {
@@ -4495,10 +4622,11 @@
                 fileCtxMenu = { x: e.clientX, y: e.clientY, entry };
               }}
               onkeydown={(e) => {
+                if (renamingEntry?.relPath === entry.relPath) return;
                 if (e.key === "Enter") {
                   if (entry.isDir) toggleDir(entry.relPath);
                   else openFile(entry.relPath);
-                } else if (e.key === "Delete" && renamingEntry?.relPath !== entry.relPath) {
+                } else if (e.key === "Delete") {
                   e.preventDefault();
                   requestDeleteEntry(entry);
                 }
@@ -4535,6 +4663,7 @@
                     onpointerdown={(e) => e.currentTarget.focus()}
                     onblur={confirmRename}
                     onkeydown={(e) => {
+                      e.stopPropagation();
                       if (e.key === "Escape") renamingEntry = null;
                     }}
                   />

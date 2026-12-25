@@ -168,6 +168,7 @@ const HTML_ATTRS = [
 const RIDDLENOTE_ROOT_ITEMS: Completion[] = [
   { label: "vault", type: "namespace", detail: "Vault query & index API" },
   { label: "db", type: "function", detail: "db(name) or db.create(path)" },
+  { label: "typst", type: "namespace", detail: "Compile, export & format Typst" },
   { label: "pages", type: "function", detail: "pages(filter?) → Promise<Page[]>" },
   { label: "page", type: "function", detail: "page(path) → Promise<Page>" },
   { label: "tasks", type: "function", detail: "tasks(filter?) → Promise<Task[]>" },
@@ -176,8 +177,24 @@ const RIDDLENOTE_ROOT_ITEMS: Completion[] = [
   { label: "folders", type: "function", detail: "folders() → Promise<Folder[]>" },
   { label: "current", type: "function", detail: "current() → Promise<Page>" },
   { label: "currentNote", type: "function", detail: "currentNote() → { path }" },
+  { label: "on", type: "function", detail: "on(kind, filterOrCb, cb?) → unsubscribe" },
+  { label: "onNote", type: "function", detail: "onNote(filterOrCb, cb?) → unsubscribe" },
+  { label: "onProperty", type: "function", detail: "onProperty(filterOrCb, cb?) → unsubscribe" },
+  { label: "onTag", type: "function", detail: "onTag(tagOrFilter, cb?) → unsubscribe" },
+  { label: "onDb", type: "function", detail: "onDb(dbName, cb) → unsubscribe" },
+  { label: "onTable", type: "function", detail: "onTable(dbName, table, cb) → unsubscribe" },
+  { label: "onColumn", type: "function", detail: "onColumn(dbName, table, column, cb) → unsubscribe" },
   { label: "view", type: "namespace", detail: "Render output in js: blocks" },
   { label: "notebook", type: "namespace", detail: "Share functions within notebook" },
+];
+
+const RIDDLENOTE_EVENT_KINDS: Completion[] = [
+  { label: "note", type: "constant", detail: "Note create / update / delete" },
+  { label: "property", type: "constant", detail: "Frontmatter property added / updated / removed" },
+  { label: "tag", type: "constant", detail: "Tag added / removed / linked note updated" },
+  { label: "db", type: "constant", detail: "Any change or sync on a .rdb database" },
+  { label: "table", type: "constant", detail: "Changes on a specific .rdb table" },
+  { label: "column", type: "constant", detail: "Changes on a specific .rdb column" },
 ];
 
 const RIDDLENOTE_VAULT_ITEMS: Completion[] = [
@@ -195,7 +212,8 @@ const RIDDLENOTE_DB_INSTANCE_ITEMS: Completion[] = [
   { label: "exec", type: "method", detail: "exec(sql, params?)" },
   { label: "tables", type: "method", detail: "tables() → schema" },
   { label: "rows", type: "method", detail: "rows(table, limit?)" },
-  { label: "table", type: "method", detail: "table(name).rows(limit?)" },
+  { label: "table", type: "method", detail: "table(name) → { rows, onChange, onColumn }" },
+  { label: "onChange", type: "method", detail: "onChange(cb) → unsubscribe" },
   { label: "createTable", type: "method", detail: "createTable(name, [{ name, kind }])" },
   { label: "addTable", type: "method", detail: "Alias for createTable" },
   { label: "addColumn", type: "method", detail: "addColumn(table, name, kind)" },
@@ -204,6 +222,23 @@ const RIDDLENOTE_DB_INSTANCE_ITEMS: Completion[] = [
   { label: "insertRow", type: "method", detail: "insertRow(table, values)" },
   { label: "updateRow", type: "method", detail: "updateRow(table, rowId, values)" },
   { label: "deleteRow", type: "method", detail: "deleteRow(table, rowId)" },
+];
+
+const RIDDLENOTE_DB_TABLE_ITEMS: Completion[] = [
+  { label: "rows", type: "method", detail: "rows(limit?) → Promise<Row[]>" },
+  { label: "onChange", type: "method", detail: "onChange(cb) → unsubscribe" },
+  { label: "onColumn", type: "method", detail: "onColumn(column, cb) → unsubscribe" },
+];
+
+const RIDDLENOTE_TYPST_ITEMS: Completion[] = [
+  { label: "render", type: "method", detail: "render(sourceOrOpts, opts?) → Promise<{ pages, diagnostics }>" },
+  { label: "exportPdf", type: "method", detail: "exportPdf(sourceOrOpts, outPath, opts?) → Promise<{ files, pageCount }>" },
+  { label: "exportSvg", type: "method", detail: "exportSvg(sourceOrOpts, outPath, opts?) → Promise<{ files, pageCount }>" },
+  { label: "format", type: "method", detail: "format(source) → Promise<string>" },
+  { label: "complete", type: "method", detail: "complete(sourceOrOpts, cursor, explicit?)" },
+  { label: "hover", type: "method", detail: "hover(sourceOrOpts, cursor)" },
+  { label: "definition", type: "method", detail: "definition(sourceOrOpts, cursor)" },
+  { label: "initTemplate", type: "method", detail: "initTemplate(spec, targetDir?)" },
 ];
 
 const RIDDLENOTE_VIEW_ITEMS: Completion[] = [
@@ -363,8 +398,30 @@ function jsCompletions(
 ): CompletionResult | null {
   const before = ctx.state.doc.sliceString(Math.max(0, ctx.pos - 160), ctx.pos);
 
-  // Inside riddlenote.db("...") or riddle.db("...")
-  const dbNameMatch = before.match(/(?:riddlenote|riddle)\.db\(\s*["']([^"']*)$/);
+  const findSchema = (name: string) => {
+    const wanted = name.toLowerCase();
+    return schemas.find(
+      (s) =>
+        s.shortName.toLowerCase() === wanted ||
+        s.baseName.toLowerCase() === wanted ||
+        s.relPath.toLowerCase() === wanted
+    );
+  };
+
+  // Inside riddlenote.on("...") -> event kind completions
+  const eventKindMatch = before.match(/(?:riddlenote|riddle)\.on\(\s*["']([^"']*)$/);
+  if (eventKindMatch) {
+    return {
+      from: ctx.pos - eventKindMatch[1].length,
+      options: RIDDLENOTE_EVENT_KINDS,
+      validFor: /^[^"']*$/,
+    };
+  }
+
+  // Inside riddlenote.db("..."), onDb("..."), onTable("..."), onColumn("...")
+  const dbNameMatch = before.match(
+    /(?:riddlenote|riddle)\.(?:db|onDb|onTable|onColumn)\(\s*["']([^"']*)$/
+  );
   if (dbNameMatch) {
     return {
       from: ctx.pos - dbNameMatch[1].length,
@@ -378,18 +435,39 @@ function jsCompletions(
     };
   }
 
-  // Inside riddlenote.db("name").rows("...") or .table("...")
-  const tableNameMatch = before.match(
-    /(?:riddlenote|riddle)\.db\(\s*["']([^"']+)["']\s*\)\.(?:rows|table)\(\s*["']([^"']*)$/
-  );
-  if (tableNameMatch) {
-    const wanted = tableNameMatch[1].toLowerCase();
-    const schema = schemas.find(
-      (s) =>
-        s.shortName.toLowerCase() === wanted ||
-        s.baseName.toLowerCase() === wanted ||
-        s.relPath.toLowerCase() === wanted
+  // Inside riddlenote.db("name").table("tbl").onColumn("...") or riddlenote.onColumn("name", "tbl", "...")
+  const colNameMatch =
+    before.match(
+      /(?:riddlenote|riddle)\.db\(\s*["']([^"']+)["']\s*\)\.table\(\s*["']([^"']+)["']\s*\)\.onColumn\(\s*["']([^"']*)$/
+    ) ??
+    before.match(
+      /(?:riddlenote|riddle)\.onColumn\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']\s*,\s*["']([^"']*)$/
     );
+  if (colNameMatch) {
+    const schema = findSchema(colNameMatch[1]);
+    const table = schema?.tables.find((t) => t.name.toLowerCase() === colNameMatch[2].toLowerCase());
+    return {
+      from: ctx.pos - colNameMatch[3].length,
+      options: (table?.columns ?? []).map((c) => ({
+        label: c.name,
+        type: "property",
+        detail: `${table?.name ?? "table"} (${c.kind})`,
+        boost: 5,
+      })),
+      validFor: /^[^"']*$/,
+    };
+  }
+
+  // Inside riddlenote.db("name").rows("...") / .table("...") or onTable("name", "...") / onColumn("name", "...")
+  const tableNameMatch =
+    before.match(
+      /(?:riddlenote|riddle)\.db\(\s*["']([^"']+)["']\s*\)\.(?:rows|table)\(\s*["']([^"']*)$/
+    ) ??
+    before.match(
+      /(?:riddlenote|riddle)\.(?:onTable|onColumn)\(\s*["']([^"']+)["']\s*,\s*["']([^"']*)$/
+    );
+  if (tableNameMatch) {
+    const schema = findSchema(tableNameMatch[1]);
     const tables = schema?.tables ?? [];
     return {
       from: ctx.pos - tableNameMatch[2].length,
@@ -400,6 +478,18 @@ function jsCompletions(
         boost: 5,
       })),
       validFor: /^[^"']*$/,
+    };
+  }
+
+  // Member completions on riddlenote.db("...").table("...").*
+  const dbTableMember = before.match(
+    /(?:riddlenote|riddle)\.db\([^)]*\)\.table\([^)]*\)\.([A-Za-z_$]*)$/
+  );
+  if (dbTableMember) {
+    return {
+      from: ctx.pos - dbTableMember[1].length,
+      options: RIDDLENOTE_DB_TABLE_ITEMS,
+      validFor: /^[A-Za-z0-9_$]*$/,
     };
   }
 
@@ -422,14 +512,16 @@ function jsCompletions(
     };
   }
 
-  const nsMember = before.match(/(?:riddlenote|riddle)\.(vault|view|notebook)\.([A-Za-z_$]*)$/);
+  const nsMember = before.match(/(?:riddlenote|riddle)\.(vault|view|notebook|typst)\.([A-Za-z_$]*)$/);
   if (nsMember) {
     const options =
       nsMember[1] === "vault"
         ? RIDDLENOTE_VAULT_ITEMS
         : nsMember[1] === "view"
           ? RIDDLENOTE_VIEW_ITEMS
-          : RIDDLENOTE_NOTEBOOK_ITEMS;
+          : nsMember[1] === "typst"
+            ? RIDDLENOTE_TYPST_ITEMS
+            : RIDDLENOTE_NOTEBOOK_ITEMS;
     return {
       from: ctx.pos - nsMember[2].length,
       options,

@@ -79,6 +79,7 @@ export interface RiddleBridgeHandler {
   ) => Promise<unknown>;
   registerNotebookFrame?: (notebookId: string, win: Window) => void;
   handleNotebookMessage?: (notebookId: string, data: Record<string, unknown>, source: Window | null) => boolean;
+  handleSubscriptionMessage?: (ctx: IframeContext | undefined, data: Record<string, unknown>, source: Window | null) => boolean;
 }
 
 let heightListenerInstalled = false;
@@ -305,6 +306,18 @@ export function installIframeHeightListener(): void {
     }
 
     if (
+      (data.type === "rn-riddle-sub" ||
+        data.type === "rn-riddle-unsub" ||
+        data.type === "rn-riddle-unsub-all") &&
+      riddleBridge?.handleSubscriptionMessage
+    ) {
+      const ctx = typeof data.frameId === "string" ? iframeContexts.get(data.frameId) : undefined;
+      if (riddleBridge.handleSubscriptionMessage(ctx, data as Record<string, unknown>, event.source as Window | null)) {
+        return;
+      }
+    }
+
+    if (
       (data.type === "rn-notebook-register" ||
         data.type === "rn-notebook-export" ||
         data.type === "rn-notebook-call") &&
@@ -424,7 +437,7 @@ export function buildSandboxedHtmlSrcdoc(
   rawHtml: string,
   allowJs: boolean,
   frameId?: string,
-  opts?: { relPath?: string; notebookId?: string; jsPreamble?: string; autoHeight?: boolean }
+  opts?: { relPath?: string; notebookId?: string; jsPreamble?: string }
 ): { srcdoc: string; hadBlockedJs: boolean } {
   const { html: cleanHtml, hadBlockedJs } = allowJs
     ? { html: rawHtml, hadBlockedJs: false }
@@ -457,7 +470,7 @@ export function buildSandboxedHtmlSrcdoc(
       : "";
 
   const resizeScript =
-    allowJs && frameId && opts?.autoHeight !== false
+    allowJs && frameId
       ? `<script>(function(){var id=${JSON.stringify(frameId)};function send(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);parent.postMessage({type:"rn-iframe-height",id:id,height:h},"*");}if(window.ResizeObserver){new ResizeObserver(send).observe(document.documentElement);}window.addEventListener("load",send);setTimeout(send,30);send();})();<\/script>`
       : "";
 

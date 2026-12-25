@@ -1,5 +1,5 @@
 import { EditorView, WidgetType } from "@codemirror/view";
-import { vaultQuery } from "$lib/api/database";
+import { subscribeDbChanges, vaultQuery } from "$lib/api/database";
 import { pluginManager } from "$lib/plugins/manager.svelte";
 import {
   attachRiddleIframe,
@@ -176,9 +176,8 @@ export class ExecBlockWidget extends WidgetType {
       );
     }
 
-    // Re-run when any note in the vault changes (index updates are debounced
-    // by callers; we debounce again before hitting the query engine).
-    this.unsubVault = subscribeVaultContentChanges(() => {
+    // Re-run when any note or .rdb in the vault changes (debounced).
+    const scheduleRefresh = () => {
       if (this.refreshTimer) clearTimeout(this.refreshTimer);
       this.refreshTimer = setTimeout(() => {
         if (!wrap.isConnected) return;
@@ -188,8 +187,14 @@ export class ExecBlockWidget extends WidgetType {
           const fr = wrap.querySelector("iframe");
           if (fr) fr.srcdoc = riddleSrcdoc(this.code, this.relPath, false);
         }
-      }, 600);
-    });
+      }, 300);
+    };
+    const u1 = subscribeVaultContentChanges(scheduleRefresh);
+    const u2 = subscribeDbChanges(scheduleRefresh);
+    this.unsubVault = () => {
+      u1();
+      u2();
+    };
 
     wrap.addEventListener("mousedown", (e) => {
       if (view.state.readOnly) return;

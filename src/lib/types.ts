@@ -59,6 +59,8 @@ export interface OpenTab {
   content: string;
   savedContent: string;
   dirty: boolean;
+  /** True once the user has edited this tab since opening it (survives auto-save). */
+  edited?: boolean;
   externalVersion?: number;
 }
 

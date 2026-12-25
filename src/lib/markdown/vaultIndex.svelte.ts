@@ -1,5 +1,6 @@
 import { readVaultFile } from "$lib/api/vault";
 import type { VaultEntry } from "$lib/types";
+import { riddleEventBus } from "./riddleEvents";
 import {
   displayLinkTarget,
   noteLabel,
@@ -113,6 +114,7 @@ export class VaultIndex {
   }
 
   setContent(relPath: string, content: string) {
+    const prev = this.files[relPath];
     this.overrides.set(relPath, content);
     const meta = parseFile(content);
     if (!relPath.toLowerCase().endsWith(".md")) {
@@ -120,6 +122,31 @@ export class VaultIndex {
     }
     this.files = { ...this.files, [relPath]: meta };
     for (const fn of [...contentChangeListeners]) fn(relPath);
+    riddleEventBus.emitVaultDiff(relPath, prev, meta, prev ? "updated" : "created");
+  }
+
+  /** Re-read a synced/externally modified text note from disk and notify listeners
+   *  (including sql:/js: blocks and embeds) even when the note isn't open in a tab. */
+  async refreshFromDisk(relPath: string) {
+    if (!this.vaultPath || !relPath) return;
+    const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
+    if (!TEXT_EXTS.has(ext)) return;
+    try {
+      const prev = this.files[relPath];
+      const content = await readVaultFile(this.vaultPath, relPath);
+      if (this.overrides.has(relPath)) {
+        this.overrides.set(relPath, content);
+      }
+      const meta = parseFile(content);
+      if (!relPath.toLowerCase().endsWith(".md")) {
+        meta.tags = [];
+      }
+      this.files = { ...this.files, [relPath]: meta };
+      for (const fn of [...contentChangeListeners]) fn(relPath);
+      riddleEventBus.emitVaultDiff(relPath, prev, meta, prev ? "updated" : "created");
+    } catch {
+      // File may have been deleted or renamed; ignore here.
+    }
   }
 
   /** Live open-buffer content for a note, if it is currently open/edited. */
@@ -128,6 +155,7 @@ export class VaultIndex {
   }
 
   forget(relPath: string) {
+    const prev = this.files[relPath];
     this.overrides.delete(relPath);
     if (this.files[relPath]) {
       const next = { ...this.files };
@@ -136,6 +164,7 @@ export class VaultIndex {
     }
     this.signature = "";
     for (const fn of [...contentChangeListeners]) fn(relPath);
+    if (prev) riddleEventBus.emitVaultDiff(relPath, prev, undefined, "deleted");
   }
 
   paths(): string[] {

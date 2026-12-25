@@ -1,6 +1,6 @@
 # RiddleNote API (`window.riddlenote`)
 
-`window.riddlenote` (also aliased as `window.riddle`) is the runtime JavaScript API available inside notes and HTML files in RiddleNote. It provides read/write access to your vault index, `.rdb` databases, the built-in Typst compiler, view rendering, and per-notebook function sharing.
+`window.riddlenote` (also aliased as `window.riddle`) is the runtime JavaScript API available inside notes and HTML files in RiddleNote. It provides read/write access to your vault index, `.rdb` databases, live reactive event subscriptions, the built-in Typst compiler, view rendering, and per-notebook function sharing.
 
 ## Where it is available
 
@@ -101,6 +101,9 @@ const { path, id } = await riddlenote.db.create("Work/tracker.rdb");
 | `db.deleteRow(table, rowId)` | Delete a row. |
 | `db.query(sql, params?)` | Run a read query returning `{ columns, rows }`. |
 | `db.exec(sql, params?)` | Run a write/DDL SQL statement. |
+| `db.onChange(cb)` | Subscribe to any change on this `.rdb` file (see [Events API](#events-api-riddlenoteon)). |
+| `db.table(table).onChange(cb)` | Subscribe to changes on a specific table in this `.rdb` file. |
+| `db.table(table).onColumn(column, cb)` | Subscribe to changes on a specific column in a table. |
 
 ### Example
 
@@ -118,6 +121,77 @@ await db.insertRow("logs", { habit: "Read 20 pages", done: true, date: "2026-12-
 const rows = await db.rows("logs");
 return rows;
 ```
+
+## Events API (`riddlenote.on*`)
+
+Subscribe to live changes in notes, frontmatter properties, tags, and `.rdb` databases. Every listener returns an `unsubscribe()` function and is automatically cleaned up when its note, preview, or iframe closes.
+
+### Subscription methods
+
+| Method | Filter / arguments | Description |
+| --- | --- | --- |
+| `onNote(filterOrCb, cb?)` | Omitted, `"path/to/note.md"`, `"folder"`, or `{ path?, folder? }` | Fires on note create, update, or delete. Strings ending in `.md`, `.markdown`, or `.txt` match a file path; other strings match a folder prefix. |
+| `onProperty(filterOrCb, cb?)` | Omitted, `"propertyKey"`, or `{ path?, folder?, property? \| key? }` | Fires when a frontmatter property is added, updated, or removed. Property keys are matched case-insensitively and can be combined with `path` or `folder`. |
+| `onTag(tagOrFilter, cb?)` | Omitted, `"#work"` / `"work"`, or `{ tag?, includeNoteUpdates? }` | Fires when a tag is added or removed on a note, and by default (`includeNoteUpdates: true`) when any note carrying that tag is updated. Matches hierarchical subtags (e.g. `#work` matches `#work/urgent`). |
+| `onDb(dbName, cb)` | `dbName` (path, filename, or basename) | Fires on any mutation or sync on the `.rdb` database. Alias: `db(name).onChange(cb)`. |
+| `onTable(dbName, table, cb)` | `dbName`, `table` (case-insensitive) | Fires on changes to a specific table. Alias: `db(name).table(table).onChange(cb)`. |
+| `onColumn(dbName, table, column, cb)` | `dbName`, `table`, `column` (case-insensitive) | Fires on changes to a specific column. Alias: `db(name).table(table).onColumn(column, cb)`. |
+| `on(kind, filterOrCb, cb?)` | `kind`: `"note" \| "property" \| "tag" \| "db" \| "table" \| "column"` | Generic dispatcher. For `"db"`, pass a callback directly to listen to all databases; for `"table"` / `"column"`, pass `{ db, table }` / `{ db, table, column }`. |
+
+### Event payloads
+
+- **`note`**: `{ kind: "note", action: "created" | "updated" | "deleted", path, folder }`
+- **`property`**: `{ kind: "property", action: "added" | "updated" | "removed", path, folder, key, value, prevValue }` (`value` and `prevValue` are `string | null`)
+- **`tag`**: `{ kind: "tag", action: "added" | "removed" | "note-updated", tag, path, folder }`
+- **`db` / `table` / `column`**: `{ kind: "db" | "table" | "column", action: "insert" | "update" | "delete" | "restore" | "schema" | "exec" | "sync" | "change", path, table?, columns? }`
+
+### Examples
+
+Watch notes, properties, and tag-linked notes:
+
+```js
+// Any edit inside the Projects folder
+const stopNotes = riddlenote.onNote("Projects", (ev) => {
+  console.log(ev.action, ev.path);
+});
+
+// Watch the "status" property across the Projects folder
+riddlenote.onProperty({ folder: "Projects", property: "status" }, (ev) => {
+  console.log(`${ev.path}: ${ev.prevValue} -> ${ev.value}`);
+});
+
+// Watch #urgent additions/removals and edits to #urgent notes
+riddlenote.onTag("#urgent", (ev) => {
+  console.log(ev.action, ev.tag, ev.path);
+});
+
+// Stop a listener manually at any time
+stopNotes();
+```
+
+Live-refresh an HTML widget when a `.rdb` column changes:
+
+```html
+<div id="hours">Loading...</div>
+<script>
+  const db = window.riddlenote.db("timelog");
+
+  async function render() {
+    const rows = await db.table("entries").rows();
+    const total = rows.reduce((sum, r) => sum + (Number(r.hours) || 0), 0);
+    document.getElementById("hours").textContent = `Total: ${total}h`;
+  }
+
+  render();
+  db.table("entries").onColumn("hours", () => render());
+</script>
+```
+
+### Lifecycle & P2P sync behavior
+
+- **Automatic disposal**: You can call the returned `unsubscribe()` function manually, or let RiddleNote clean up automatically. All listeners owned by a note, HTML embed, or custom plugin iframe are disposed on tab close, preview unmount, and iframe `pagehide` / `beforeunload` (with dead-window cleanup on dispatch).
+- **Synced notes**: Incoming P2P note edits re-index the changed file and diff its metadata in memory, so `onNote`, `onProperty`, and `onTag` fire exact diffs for remote changes as well as local edits.
+- **Synced `.rdb` databases**: Local `.rdb` mutations emit exact `{ table, columns }` metadata (table-wide mutations such as row deletes or schema changes wake all column listeners on that table). Remote P2P `.rdb` syncs (`action: "sync"`) and raw `db.exec()` calls without table metadata fan out to all `onDb`, `onTable`, and `onColumn` listeners on that `.rdb` file so widgets always refresh.
 
 ## Typst API (`riddlenote.typst`)
 

@@ -440,14 +440,14 @@ export class DockLayout {
     this.focusedPaneId = newPane.id;
   }
 
-  splitPane(paneId: string, side: "left" | "right" | "top" | "bottom", tab?: DockTab) {
+  splitPane(paneId: string, side: "left" | "right" | "top" | "bottom", tab?: DockTab): string | null {
     const orientation = side === "left" || side === "right" ? "horizontal" : "vertical";
     const before = side === "left" || side === "top";
     const newTab = tab ?? makeNoteTab("");
-    if (!newTab.relPath && newTab.kind === "note") return;
+    if (!newTab.relPath && newTab.kind === "note") return null;
     const tree = $state.snapshot(this.root) as LayoutNode;
     const target = findPane(tree, paneId);
-    if (!target) return;
+    if (!target) return null;
     const newPane = makePane([newTab], newTab.id);
     if (target.sidebar) newPane.sidebar = true;
     const parent = findParentSplit(tree, paneId);
@@ -469,10 +469,11 @@ export class DockLayout {
       const next = replaceNode(tree, paneId, split);
       this.root = normalize(next) ?? split;
       this.focusedPaneId = newPane.id;
-      return;
+      return newPane.id;
     }
     this.root = normalize(tree) ?? newPane;
     this.focusedPaneId = newPane.id;
+    return newPane.id;
   }
 
   attachRight(node: LayoutNode) {
