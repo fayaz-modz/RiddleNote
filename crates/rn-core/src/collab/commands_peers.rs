@@ -8,10 +8,6 @@ use std::time::Duration;
 use futures_lite::StreamExt;
 use iroh::EndpointId;
 
-use super::docs_sync::{
-    add_local_delete_tombstone, add_local_delete_tombstone_acked,
-    add_local_delete_tombstone_tracked,
-};
 use super::paths::*;
 use super::store::*;
 use super::types::*;
@@ -107,15 +103,6 @@ pub async fn collab_push_share_to_peer(
             .await
             .insert((vault_path.clone(), share_id.clone(), clean_peer), offer);
     }
-
-    let eng_c = engine.inner.clone();
-    let app_c = host.clone();
-    let vp_c = vault_path.clone();
-    let sid_c = share_id.clone();
-    crate::spawn(async move {
-        let eng = CollabEngine { inner: eng_c };
-        let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
-    });
 
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
@@ -323,80 +310,8 @@ pub async fn collab_respond_delete_notice(
             }
             let _ = host.emit_event("vault-fs-changed", serde_json::to_value(vec![target.to_string_lossy().to_string()],).unwrap_or(serde_json::Value::Null));
         }
-        if let Some(share) = &share_opt {
-            // Always keep a local tombstone until all CRDT/blob entries for this path
-            // are gone from iroh-docs; otherwise a 2-peer share respawns the file immediately.
-            let other_pending: Vec<String> = share_peer_set(share, &node.node_id_str)
-                .into_iter()
-                .filter(|id| id != &notice.sender_node_id)
-                .collect();
-            let mut sync_state = load_docs_sync_state(&vault_path);
-            if other_pending.is_empty() {
-                add_local_delete_tombstone_acked(
-                    &mut sync_state,
-                    &notice.id,
-                    &share.id,
-                    &notice.rel_path,
-                    notice.is_dir,
-                    notice.created_at,
-                );
-            } else {
-                add_local_delete_tombstone_tracked(
-                    &mut sync_state,
-                    &notice.id,
-                    &share.id,
-                    &notice.rel_path,
-                    notice.is_dir,
-                    notice.created_at,
-                    other_pending,
-                );
-            }
-            save_docs_sync_state(&vault_path, &sync_state);
-            engine
-                .forget_local_deleted_paths(
-                    &vault_path,
-                    &share.id,
-                    &notice.rel_path,
-                    notice.is_dir,
-                )
-                .await;
-            engine
-                .erase_own_path_entries(
-                    &host,
-                    &vault_path,
-                    &share.id,
-                    &notice.rel_path,
-                    notice.is_dir,
-                )
-                .await;
-        }
     }
     save_collab_file(&vault_path, &state)?;
-
-    if let Some(share) = share_opt {
-        let local_name = engine.inner.local_device_name.read().await.clone();
-        let local_avatar = engine.inner.local_avatar_id.read().await.clone();
-        let ack = DocDeleteAck {
-            op_id: notice.id.clone(),
-            share_id: share.id.clone(),
-            rel_path: notice.rel_path.clone(),
-            is_dir: notice.is_dir,
-            peer_node_id: node.node_id_str.clone(),
-            peer_name: local_name,
-            peer_avatar_id: local_avatar,
-            accepted: accept,
-            created_at: now_unix_secs(),
-        };
-        let app_c = host.clone();
-        let eng_c = engine.clone();
-        let vp_c = vault_path.clone();
-        let sender_id = notice.sender_node_id.clone();
-        crate::spawn(async move {
-            let eng = eng_c;
-            eng.publish_delete_ack(&app_c, &vp_c, &share, &sender_id, &ack)
-                .await;
-        });
-    }
 
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
@@ -410,40 +325,10 @@ pub async fn collab_restore_rejected_delete(
     host: Arc<dyn CollabHost>,
     engine: &CollabEngine,
     vault_path: String,
-    share_id: String,
-    rel_path: String,
+    _share_id: String,
+    _rel_path: String,
 ) -> Result<CollabStateResponse, String> {
     let node = engine.ensure_node(&host).await?;
-    let clean_p = clean_rel(&rel_path);
-    let mut sync_state = load_docs_sync_state(&vault_path);
-    let mut removed_op_ids: Vec<String> = Vec::new();
-    sync_state.local_delete_tombstones.retain(|t| {
-        let drop_it = t.share_id == share_id && t.rel_path == clean_p;
-        if drop_it && !t.op_id.is_empty() {
-            removed_op_ids.push(t.op_id.clone());
-        }
-        !drop_it
-    });
-    for op_id in &removed_op_ids {
-        sync_state.seen_delete_ids.retain(|id| id != op_id);
-    }
-    save_docs_sync_state(&vault_path, &sync_state);
-
-    for op_id in removed_op_ids {
-        engine
-            .erase_own_delete_op(&host, &vault_path, &share_id, &op_id)
-            .await;
-    }
-
-    let app_c = host.clone();
-    let eng_c = engine.clone();
-    let vp_c = vault_path.clone();
-    let sid_c = share_id.clone();
-    crate::spawn(async move {
-        let eng = eng_c;
-        let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
-    });
-
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
@@ -455,27 +340,10 @@ pub async fn collab_dismiss_rejected_delete(
     host: Arc<dyn CollabHost>,
     engine: &CollabEngine,
     vault_path: String,
-    share_id: String,
-    rel_path: String,
+    _share_id: String,
+    _rel_path: String,
 ) -> Result<CollabStateResponse, String> {
     let node = engine.ensure_node(&host).await?;
-    let clean_p = clean_rel(&rel_path);
-    let mut sync_state = load_docs_sync_state(&vault_path);
-    for t in sync_state.local_delete_tombstones.iter_mut() {
-        if t.share_id == share_id
-            && t.rel_path == clean_p
-            && t.status == crate::collab::types::DeleteTombstoneStatus::Rejected
-        {
-            t.status = if t.pending_peers.is_empty() {
-                crate::collab::types::DeleteTombstoneStatus::Acked
-            } else {
-                crate::collab::types::DeleteTombstoneStatus::Pending
-            };
-            t.rejected_peers.clear();
-        }
-    }
-    save_docs_sync_state(&vault_path, &sync_state);
-
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
@@ -563,231 +431,14 @@ pub fn notify_local_rename(
             }
         }
 
-        let mut sync_state = load_docs_sync_state(&vp);
-        let mut sync_dirty = false;
-        let mut pending_renames: Vec<(ShareEntry, DocRenameOp)> = Vec::new();
-
-        for share in &state.shares {
-            if remapped_share_ids.contains(&share.id) {
-                continue;
-            }
-            let Some(old_share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &old_r) else {
-                continue;
-            };
-            let Some(new_share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &new_r) else {
-                continue;
-            };
-            if old_share_rel == new_share_rel {
-                continue;
-            }
-            if !is_authorized_for_path(share, &node.node_id_str, &old_share_rel, true)
-                || !is_authorized_for_path(share, &node.node_id_str, &new_share_rel, true)
-            {
-                continue;
-            }
-            let op_id = next_op_id("ren");
-            if !sync_state.seen_rename_ids.contains(&op_id) {
-                sync_state.seen_rename_ids.push(op_id.clone());
-            }
-            let created_at = now_unix_secs();
-            // The old path no longer exists locally after rename; tombstone it so
-            // remote CRDT/blob entries do not restore a duplicate copy.
-            add_local_delete_tombstone(
-                &mut sync_state,
-                &share.id,
-                &old_share_rel,
-                is_dir,
-                created_at,
-            );
-            sync_dirty = true;
-            let op = DocRenameOp {
-                id: op_id,
-                old_path: old_share_rel,
-                new_path: new_share_rel,
-                is_dir,
-                sender_node_id: node.node_id_str.clone(),
-                created_at,
-                update_links: false,
-            };
-            pending_renames.push((share.clone(), op));
-        }
-        if sync_dirty {
-            save_docs_sync_state(&vp, &sync_state);
-        }
-        for (share, op) in pending_renames {
-            engine.publish_rename_op(&app_c, &vp, &share, &op).await;
-            engine
-                .forget_local_deleted_paths(&vp, &share.id, &op.old_path, op.is_dir)
-                .await;
-        }
     });
 }
 
-pub fn notify_fs_change(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault_path: &str) {
-    static FS_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let generation = FS_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let app_c = host.clone();
-    let eng_c = engine.clone();
-    let vp = vault_path.to_string();
-    crate::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        if FS_SYNC_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
-            return;
-        }
-        let engine = eng_c;
-        // Power-aware scheduling: outside a sync window, watcher events
-        // only queue the shares for the next window — no reconcile scan
-        // and no network traffic until then. (Receiving changes via
-        // iroh-docs subscriptions is unaffected and stays live.)
-        if engine.should_defer_sync().await {
-            engine.mark_pending_sync(&vp).await;
-            return;
-        }
-        let Ok(node) = engine.ensure_node(&app_c).await else {
-            return;
-        };
-        let Ok(state) = load_collab_file(&vp) else {
-            return;
-        };
-        for share in &state.shares {
-            if is_share_pending_mount(&state, share, &node.node_id_str) {
-                continue;
-            }
-            if let Ok(res) = engine.reconcile_share_doc(&app_c, &vp, &share.id).await {
-                if !res.updated_files.is_empty()
-                    || !res.merged_files.is_empty()
-                    || !res.pushed_files.is_empty()
-                    || !res.conflict_files.is_empty()
-                {
-                    let _ = app_c.emit_event("collab-sync-result", serde_json::to_value(res).unwrap_or(serde_json::Value::Null));
-                }
-            }
-        }
-    });
-}
+/// Legacy v1 watcher hook (no-op: `rn-sync` v2 owns vault file & `.rdb` sync).
+pub fn notify_fs_change(_engine: &CollabEngine, _host: &Arc<dyn CollabHost>, _vault_path: &str) {}
 
-pub fn notify_local_create(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault_path: &str, rel_path: &str, is_dir: bool) {
-    let clean_p = clean_rel(rel_path);
-    if clean_p.is_empty() {
-        return;
-    }
-    let app_c = host.clone();
-    let eng_c = engine.clone();
-    let vp = vault_path.to_string();
-    crate::spawn(async move {
-        let engine = eng_c;
-        let Ok(node) = engine.ensure_node(&app_c).await else {
-            return;
-        };
-        let Ok(state) = load_collab_file(&vp) else {
-            return;
-        };
-        for share in &state.shares {
-            let Some(share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &clean_p) else {
-                continue;
-            };
-            if !is_authorized_for_path(share, &node.node_id_str, &share_rel, true) {
-                continue;
-            }
-            if let Ok((doc, _)) = engine.ensure_share_doc(&app_c, &vp, &share.id).await {
-                if is_dir {
-                    let key = format!("{}{share_rel}", super::docs_sync::PREFIX_DIR);
-                    if let Err(e) = doc.set_bytes(node.my_author, key.into_bytes(), b"1".to_vec()).await {
-                        append_sync_log(&vp, &format!("create_dir: set_bytes failed for {share_rel}: {e}"));
-                    }
-                    let addrs = super::docs_sync::all_member_addrs(share, &node.node_id_str);
-                    if !addrs.is_empty() {
-                        let _ = doc.start_sync(addrs).await;
-                    }
-                } else {
-                    let _ = engine.reconcile_share_doc(&app_c, &vp, &share.id).await;
-                }
-            }
-        }
-    });
-}
+/// Legacy v1 create hook (no-op: `rn-sync` v2 owns vault file & `.rdb` sync).
+pub fn notify_local_create(_engine: &CollabEngine, _host: &Arc<dyn CollabHost>, _vault_path: &str, _rel_path: &str, _is_dir: bool) {}
 
-pub async fn notify_local_deletes(engine: &CollabEngine, host: &Arc<dyn CollabHost>, vault_path: &str, items: &[(String, bool)]) {
-    let items_vec: Vec<(String, bool)> = items
-        .iter()
-        .map(|(p, d)| (clean_rel(p), *d))
-        .filter(|(p, _)| !p.is_empty())
-        .collect();
-    if items_vec.is_empty() {
-        return;
-    }
-
-    let Ok(node) = engine.ensure_node(&host).await else {
-        return;
-    };
-    let Ok(state) = load_collab_file(vault_path) else {
-        return;
-    };
-    let mut sync_state = load_docs_sync_state(vault_path);
-    let mut sync_dirty = false;
-    let mut to_publish: Vec<(ShareEntry, DocDeleteOp)> = Vec::new();
-    let local_name = engine.inner.local_device_name.read().await.clone();
-    let local_avatar = engine.inner.local_avatar_id.read().await.clone();
-
-    let mut forget_targets: Vec<(String, String, bool)> = Vec::new();
-    for (vault_rel, is_dir) in items_vec {
-        for share in &state.shares {
-            let Some(share_rel) = vault_rel_to_share_rel(share, &node.node_id_str, &vault_rel) else {
-                continue;
-            };
-            if !is_authorized_for_path(share, &node.node_id_str, &share_rel, true) {
-                continue;
-            }
-            let op_id = next_op_id("del");
-            if !sync_state.seen_delete_ids.contains(&op_id) {
-                sync_state.seen_delete_ids.push(op_id.clone());
-            }
-            let created_at = now_unix_secs();
-            let pending_peers = share_peer_set(share, &node.node_id_str);
-            if !pending_peers.is_empty() {
-                add_local_delete_tombstone_tracked(
-                    &mut sync_state,
-                    &op_id,
-                    &share.id,
-                    &share_rel,
-                    is_dir,
-                    created_at,
-                    pending_peers,
-                );
-                sync_dirty = true;
-            }
-            forget_targets.push((share.id.clone(), share_rel.clone(), is_dir));
-            let op = DocDeleteOp {
-                id: op_id,
-                rel_path: share_rel,
-                is_dir,
-                sender_node_id: node.node_id_str.clone(),
-                sender_name: local_name.clone(),
-                sender_avatar_id: local_avatar.clone(),
-                created_at,
-            };
-            to_publish.push((share.clone(), op));
-        }
-    }
-    if sync_dirty {
-        save_docs_sync_state(vault_path, &sync_state);
-    }
-    for (share_id, share_rel, is_dir) in forget_targets {
-        engine
-            .forget_local_deleted_paths(vault_path, &share_id, &share_rel, is_dir)
-            .await;
-    }
-
-    if !to_publish.is_empty() {
-        let app_c = host.clone();
-        let eng_c = engine.clone();
-        let vp = vault_path.to_string();
-        crate::spawn(async move {
-            let engine = eng_c;
-            for (share, op) in to_publish {
-                engine.publish_delete_op(&app_c, &vp, &share, &op).await;
-            }
-        });
-    }
-}
-
+/// Legacy v1 delete hook (no-op: `rn-sync` v2 owns vault file & `.rdb` sync).
+pub async fn notify_local_deletes(_engine: &CollabEngine, _host: &Arc<dyn CollabHost>, _vault_path: &str, _items: &[(String, bool)]) {}

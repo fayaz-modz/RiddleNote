@@ -20,11 +20,13 @@ mod ops;
 pub mod sql;
 mod sql_eval;
 mod sync;
+pub mod sync_backend;
 pub mod types;
 
 pub use codec::*;
 pub use commands::*;
 pub use sql::{canonical_json_string, vault_query_tables};
+pub use sync_backend::RealDbSyncBackend;
 pub use types::*;
 
 #[allow(dead_code)]
@@ -130,12 +132,22 @@ impl Database {
         // PRAGMA statements that return a row must go through query_row.
         // Use DELETE journal mode so every commit flushes directly into the `.rdb`
         // file without leaving `-wal` / `-shm` sidecar files on disk.
-        conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))?;
+        // Only issue write-capable PRAGMAs when needed so opening an existing `.rdb`
+        // does not mutate its SQLite header / mtime and trigger VaultFsWatcher loops.
+        let current_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !current_mode.eq_ignore_ascii_case("delete") {
+            conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))?;
+        }
         conn.pragma_update(None, "synchronous", synchronous)?;
+        conn.pragma_update(None, "busy_timeout", 10_000)?;
         conn.pragma_update(None, "cache_size", -2000)?;
         conn.pragma_update(None, "mmap_size", 0)?;
         conn.pragma_update(None, "temp_store", "FILE")?;
-        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        if create {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.execute_batch(META_DDL)?;
         // Additive migration: databases created before the column existed.
         {
@@ -153,11 +165,11 @@ impl Database {
         if create {
             let db_id = new_id();
             conn.execute(
-                "INSERT INTO _rn_meta(key,value) VALUES('db_id',?1)",
+                "INSERT OR IGNORE INTO _rn_meta(key,value) VALUES('db_id',?1)",
                 params![db_id],
             )?;
             conn.execute(
-                "INSERT INTO _rn_local_state(id,node_id,last_phys,last_logical,next_seq) VALUES(1,?1,0,0,1)",
+                "INSERT OR IGNORE INTO _rn_local_state(id,node_id,last_phys,last_logical,next_seq) VALUES(1,?1,0,0,1)",
                 params![node_id],
             )?;
         }
@@ -172,7 +184,7 @@ impl Database {
             fail_after: None,
             apply_counter: 0,
         };
-        db.reload_local_state()?;
+        db.reload_local_state_for_open(node_id)?;
         Ok(db)
     }
 
@@ -182,15 +194,208 @@ impl Database {
             .map_err(|e| DbError(e.to_string()))
     }
 
-    pub(super) fn reload_local_state(&mut self) -> DbResult<()> {
-        let (node, phys, logical, next) = self.conn.query_row(
+    /// Atomically replace `_rn_meta.db_id` (used when a deleted `.rdb` is recreated).
+    pub fn set_db_id(&mut self, new_db_id: &str) -> DbResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let res = self.conn.execute(
+            "INSERT INTO _rn_meta(key,value) VALUES('db_id',?1)              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![new_db_id],
+        );
+        match res {
+            Ok(_) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Mint and persist a fresh writer `node_id` (used when an older `.rdb` backup is
+    /// restored externally so `(origin, seq)` pairs are never reused).
+    pub fn rotate_writer_id(&mut self) -> DbResult<String> {
+        let new_writer = format!("w-{}", new_id());
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let res = self.conn.execute(
+            "UPDATE _rn_local_state SET node_id=?1, next_seq=1 WHERE id=1",
+            params![new_writer],
+        );
+        match res {
+            Ok(_) => {
+                self.conn.execute("COMMIT", [])?;
+                self.node_id = new_writer.clone();
+                self.next_seq = 1;
+                Ok(new_writer)
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Run SQLite `PRAGMA integrity_check` and fail unless SQLite reports `"ok"`.
+    pub fn integrity_check(&self) -> DbResult<()> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if result.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            err(format!("SQLite integrity_check failed: {result}"))
+        }
+    }
+
+    /// Export a transactionally consistent, self-contained single-file SQLite snapshot
+    /// via `VACUUM INTO` (zero `-wal`/`-shm` sidecars) and verify `PRAGMA integrity_check`.
+    pub fn export_clean_snapshot_bytes(&self) -> DbResult<Vec<u8>> {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "rn_rdb_export_{}_{}.rdb",
+            std::process::id(),
+            new_id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+        let tmp_str = tmp_path.to_string_lossy().to_string();
+        self.conn.execute("VACUUM INTO ?1", params![tmp_str])?;
+
+        let verify = (|| -> DbResult<Vec<u8>> {
+            let check_conn = Connection::open(&tmp_path)?;
+            check_conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))?;
+            check_conn.pragma_update(None, "synchronous", "FULL")?;
+            let status: String =
+                check_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if !status.eq_ignore_ascii_case("ok") {
+                return err(format!("exported snapshot failed integrity_check: {status}"));
+            }
+            drop(check_conn);
+            Ok(std::fs::read(&tmp_path)?)
+        })();
+        let _ = std::fs::remove_file(&tmp_path);
+        verify
+    }
+
+    /// Validate and atomically install a clean single-file SQLite snapshot at `target_path`.
+    /// Rejects corrupt or truncated bytes via `PRAGMA integrity_check` BEFORE touching
+    /// `target_path`, forces `PRAGMA journal_mode=DELETE`, and removes any stray WAL/SHM files.
+    pub fn import_clean_snapshot_bytes(target_path: &Path, bytes: &[u8]) -> DbResult<()> {
+        if bytes.len() < 100 || &bytes[..16] != b"SQLite format 3\0" {
+            return err("invalid SQLite snapshot header");
+        }
+        let parent = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let file_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("db.rdb");
+        let tmp_path = parent.join(format!(
+            ".{file_name}.rn-snap-{}-{}.tmp",
+            std::process::id(),
+            new_id()
+        ));
+
+        let install = (|| -> DbResult<()> {
+            {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp_path)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+            }
+            {
+                let check_conn = Connection::open(&tmp_path)?;
+                check_conn.query_row("PRAGMA journal_mode=DELETE", [], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                check_conn.pragma_update(None, "synchronous", "FULL")?;
+                let status: String =
+                    check_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+                if !status.eq_ignore_ascii_case("ok") {
+                    return err(format!("incoming snapshot failed integrity_check: {status}"));
+                }
+                // Confirm RiddleNote metadata table is present and readable.
+                let _: String = check_conn
+                    .query_row("SELECT value FROM _rn_meta WHERE key='db_id'", [], |r| r.get(0))
+                    .map_err(|e| DbError(format!("incoming snapshot missing _rn_meta.db_id: {e}")))?;
+            }
+            // Remove any stray sidecar files left by external tools before atomic swap.
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = format!("{}{}", target_path.display(), suffix);
+                let _ = std::fs::remove_file(sidecar);
+            }
+            std::fs::rename(&tmp_path, target_path)?;
+            #[cfg(unix)]
+            {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+
+        if install.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        install
+    }
+
+    fn max_seen_seq_for_origin(&self, origin: &str) -> DbResult<i64> {
+        let frontier_seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(seq, 0) FROM _rn_frontier WHERE origin=?1",
+                params![origin],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let delta_seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM _rn_delta WHERE origin=?1",
+                params![origin],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(frontier_seq.max(delta_seq))
+    }
+
+    /// Initialize writer state on `Database::open` without mutating the file on disk.
+    /// When a `.rdb` was created on another device and synced over, its `_rn_local_state`
+    /// still holds the remote creator's `node_id`; using `caller_node_id` ensures each
+    /// device writes under its own unique origin and never collides on `(origin, seq)`.
+    fn reload_local_state_for_open(&mut self, caller_node_id: &str) -> DbResult<()> {
+        let (stored_node, phys, logical, stored_next) = self.conn.query_row(
             "SELECT node_id,last_phys,last_logical,next_seq FROM _rn_local_state WHERE id=1",
             [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))?;
-        self.node_id = node;
+        let use_caller = !caller_node_id.trim().is_empty() && !stored_node.starts_with("w-");
+        let effective_node = if use_caller {
+            caller_node_id.to_string()
+        } else {
+            stored_node.clone()
+        };
+        let max_seen = self.max_seen_seq_for_origin(&effective_node)?;
+        self.node_id = effective_node.clone();
         self.last_phys = phys;
         self.last_logical = logical;
-        self.next_seq = next;
+        self.next_seq = if effective_node == stored_node {
+            stored_next.max(max_seen + 1)
+        } else {
+            max_seen + 1
+        };
         Ok(())
+    }
+
+    pub(super) fn reload_local_state(&mut self) -> DbResult<()> {
+        let current = self.node_id.clone();
+        self.reload_local_state_for_open(&current)
     }
 
     fn save_local_state(&self) -> DbResult<()> {

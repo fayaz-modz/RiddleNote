@@ -10,9 +10,6 @@ use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, StateVector, Transact};
 
 use super::crdt::doc_is_empty_sv;
-use super::docs_sync::{
-    apply_delete_ack_to_tombstones, DeleteAckOutcome,
-};
 use super::paths::*;
 use super::store::*;
 use super::types::*;
@@ -324,15 +321,7 @@ impl CollabEngine {
                             .unwrap_or(false);
                         let _ = save_collab_file(&vp, &state);
                         self.emit_state(host, &vp).await;
-                        if is_mounted {
-                            let eng = self.clone();
-                            let app_c = host.clone();
-                            let vp_c = vp.clone();
-                            let sid_c = share_id.clone();
-                            crate::spawn(async move {
-                                let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
-                            });
-                        }
+                        let _ = is_mounted;
                     }
                 }
                 SyncWireResponse::LiveAck
@@ -371,12 +360,6 @@ impl CollabEngine {
                             existing_share.share_media = offer.share_media;
                             let _ = save_collab_file(&vp, &state);
                             self.emit_state(host, &vp).await;
-                            let eng = self.clone();
-                            let app_c = host.clone();
-                            let sid = offer.share_id.clone();
-                            crate::spawn(async move {
-                                let _ = eng.reconcile_share_doc(&app_c, &vp, &sid).await;
-                            });
                             return SyncWireResponse::LiveAck;
                         }
                         if offer.id.is_empty() {
@@ -510,14 +493,7 @@ impl CollabEngine {
                             } else if status_dirty {
                                 self.emit_state(host, vp).await;
                             }
-                            for sid in updated_shares {
-                                let eng = self.clone();
-                                let app_c = host.clone();
-                                let vp_c = vp.clone();
-                                crate::spawn(async move {
-                                    let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid).await;
-                                });
-                            }
+                            let _ = updated_shares;
                         }
                     }
                 }
@@ -550,23 +526,7 @@ impl CollabEngine {
                     share_tickets: out_tickets,
                 }
             }
-            SyncWireRequest::DeleteAck { ack } => {
-                if ack.peer_node_id == remote_peer {
-                    if let Some(ref vp) = vault_opt {
-                        let mut sync_state = load_docs_sync_state(vp);
-                        let outcome = apply_delete_ack_to_tombstones(&mut sync_state, &ack);
-                        if outcome != DeleteAckOutcome::NotFound {
-                            save_docs_sync_state(vp, &sync_state);
-                            if outcome == DeleteAckOutcome::GcDeleted && !ack.op_id.is_empty() {
-                                self.erase_own_delete_op(host, vp, &ack.share_id, &ack.op_id)
-                                    .await;
-                            }
-                            self.emit_state(host, vp).await;
-                        }
-                    }
-                }
-                SyncWireResponse::DeleteAckOk
-            }
+            SyncWireRequest::DeleteAck { .. } => SyncWireResponse::DeleteAckOk,
             SyncWireRequest::SyncTrigger { share_id } => {
                 let Some(vp) = vault_opt else {
                     return SyncWireResponse::SyncAck {

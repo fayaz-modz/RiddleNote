@@ -6695,7 +6695,6 @@ dependencies = [
  "hex",
  "iroh",
  "iroh-blobs",
- "iroh-docs",
  "iroh-gossip",
  "lopdf",
  "notify",
@@ -6703,6 +6702,7 @@ dependencies = [
  "rn-core",
  "rn-daemon",
  "rn-mcp",
+ "rn-sync",
  "rusqlite",
  "rustls",
  "serde",
@@ -6752,12 +6752,14 @@ dependencies = [
  "blake3",
  "brotli 9.1.6",
  "futures-lite",
+ "getrandom 0.2.17",
  "hex",
  "iroh",
  "iroh-blobs",
  "iroh-docs",
  "iroh-gossip",
  "notify",
+ "rn-sync",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6777,8 +6779,10 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "futures-lite",
+ "getrandom 0.2.17",
  "hex",
  "rn-core",
+ "rn-sync",
  "rustls",
  "serde",
  "serde_json",
@@ -6793,6 +6797,26 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "rn-sync"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "getrandom 0.2.17",
+ "hex",
+ "iroh",
+ "notify",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-normalization",
+ "uuid",
+ "yrs",
 ]
 
 [[package]]

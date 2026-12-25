@@ -77,6 +77,9 @@ impl VaultEventSink for TauriVaultSink {
     }
 
     fn on_external_change(&self, vault_path: &str, _paths: &[String]) {
+        self.app
+            .state::<rn_daemon::SyncV2Registry>()
+            .notify_fs_change(std::path::Path::new(vault_path));
         let hooks = sync_hooks(&self.app);
         rn_core::collab::notify_fs_change(&hooks.engine, &hooks.host, vault_path);
     }
@@ -127,7 +130,12 @@ pub fn create_vault(
 #[tauri::command]
 pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
     let watcher = watcher_of(&app);
-    rn_core::vault::open_vault(&app_paths(&app), &watcher, &vault_sink(&app), path)
+    let cfg = rn_core::vault::open_vault(&app_paths(&app), &watcher, &vault_sink(&app), path.clone())?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = open_sync_v2_host(&app2, &path).await;
+    });
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -193,14 +201,110 @@ pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Resul
     rn_core::vault::read_vault_binary_data_url(vault_path, rel_path)
 }
 
-#[tauri::command]
-pub fn write_vault_file(vault_path: String, rel_path: String, content: String) -> Result<(), String> {
-    rn_core::vault::write_vault_file(vault_path, rel_path, content)
+fn schedule_v2_sync_after(app: &AppHandle, delay_ms: u64, rescan: bool, reason: &'static str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static DIRTY_AGAIN: AtomicBool = AtomicBool::new(false);
+    static NEEDS_RESCAN: AtomicBool = AtomicBool::new(false);
+
+    if rescan {
+        NEEDS_RESCAN.store(true, Ordering::SeqCst);
+    }
+    let already_in_flight = IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err();
+    rn_sync::debug_log::log(
+        "sched",
+        format!("schedule_v2_sync_after reason={reason} delay_ms={delay_ms} rescan={rescan} already_in_flight={already_in_flight}"),
+    );
+    if already_in_flight {
+        DIRTY_AGAIN.store(true, Ordering::SeqCst);
+        return;
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        loop {
+            DIRTY_AGAIN.store(false, Ordering::SeqCst);
+            let do_rescan = NEEDS_RESCAN.swap(false, Ordering::SeqCst);
+            let _ = run_sync_v2_pass(&app2, do_rescan).await;
+            if !DIRTY_AGAIN.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Zero-scan delta push for normal file saves (`try_client_write` already updated `index.db`).
+fn schedule_debounced_v2_sync(app: &AppHandle) {
+    schedule_v2_sync_after(app, 300, false, "debounced_write");
+}
+
+/// Fast push for structural ops (`create`, `rename`, `move`, `delete`).
+fn schedule_immediate_v2_sync(app: &AppHandle) {
+    schedule_v2_sync_after(app, 50, true, "structural_op");
 }
 
 #[tauri::command]
-pub fn write_vault_binary_file(vault_path: String, rel_path: String, data: Vec<u8>) -> Result<(), String> {
-    rn_core::vault::write_vault_binary_file(vault_path, rel_path, data)
+pub fn write_vault_file(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let clean = rel_path.trim_start_matches('/');
+    let syncable = !rn_sync::paths::is_ignored_temp_or_backup(clean);
+    rn_sync::debug_log::log(
+        "cmd",
+        format!("write_vault_file rel={clean} syncable={syncable} bytes={}", content.len()),
+    );
+    if syncable {
+        if let Some(res) = app
+            .state::<rn_daemon::SyncV2Registry>()
+            .try_client_write(std::path::Path::new(&vault_path), clean, content.as_bytes().to_vec())
+        {
+            if res.is_ok() {
+                schedule_debounced_v2_sync(&app);
+            }
+            return res;
+        }
+    }
+    let res = rn_core::vault::write_vault_file(vault_path, rel_path, content);
+    if res.is_ok() && syncable {
+        schedule_debounced_v2_sync(&app);
+    }
+    res
+}
+
+#[tauri::command]
+pub fn write_vault_binary_file(
+    app: AppHandle,
+    vault_path: String,
+    rel_path: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    let clean = rel_path.trim_start_matches('/');
+    let syncable = !rn_sync::paths::is_ignored_temp_or_backup(clean);
+    if syncable {
+        if let Some(res) = app
+            .state::<rn_daemon::SyncV2Registry>()
+            .try_client_write(std::path::Path::new(&vault_path), clean, data.clone())
+        {
+            if res.is_ok() {
+                schedule_debounced_v2_sync(&app);
+            }
+            return res;
+        }
+    }
+    let res = rn_core::vault::write_vault_binary_file(vault_path, rel_path, data);
+    if res.is_ok() && syncable {
+        schedule_debounced_v2_sync(&app);
+    }
+    res
 }
 
 #[tauri::command]
@@ -211,7 +315,13 @@ pub fn create_vault_entry(
     is_dir: bool,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::vault::create_vault_entry(Some(&hooks), vault_path, rel_path, is_dir)
+    let res = rn_core::vault::create_vault_entry(Some(&hooks), vault_path.clone(), rel_path, is_dir);
+    if res.is_ok() {
+        app.state::<rn_daemon::SyncV2Registry>()
+            .notify_fs_change(std::path::Path::new(&vault_path));
+        schedule_immediate_v2_sync(&app);
+    }
+    res
 }
 
 #[tauri::command]
@@ -221,7 +331,14 @@ pub async fn delete_vault_entry(
     rel_path: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::vault::delete_vault_entry(Some(&hooks), vault_path, rel_path).await
+    rn_core::vault::delete_vault_entry(Some(&hooks), vault_path.clone(), rel_path).await?;
+    // Immediately commit the delete tombstone into rn-sync's index.db before returning
+    // so a concurrent peer sync can never respawn the deleted file.
+    if let Ok(host) = open_sync_v2_host(&app, &vault_path).await {
+        let _ = host.rescan();
+    }
+    schedule_v2_sync_after(&app, 50, false, "delete_entry");
+    Ok(())
 }
 
 #[tauri::command]
@@ -231,7 +348,12 @@ pub async fn delete_vault_entries(
     rel_paths: Vec<String>,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::vault::delete_vault_entries(Some(&hooks), vault_path, rel_paths).await
+    rn_core::vault::delete_vault_entries(Some(&hooks), vault_path.clone(), rel_paths).await?;
+    if let Ok(host) = open_sync_v2_host(&app, &vault_path).await {
+        let _ = host.rescan();
+    }
+    schedule_v2_sync_after(&app, 50, false, "delete_entry");
+    Ok(())
 }
 
 #[tauri::command]
@@ -242,7 +364,11 @@ pub fn rename_vault_entry(
     new_rel: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::vault::rename_vault_entry(Some(&hooks), vault_path, old_rel, new_rel)
+    rn_core::vault::rename_vault_entry(Some(&hooks), vault_path.clone(), old_rel, new_rel)?;
+    app.state::<rn_daemon::SyncV2Registry>()
+        .notify_fs_change(std::path::Path::new(&vault_path));
+    schedule_immediate_v2_sync(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -253,7 +379,13 @@ pub fn move_vault_entries(
     dest_dir: String,
 ) -> Result<Vec<MovedEntry>, String> {
     let hooks = sync_hooks(&app);
-    rn_core::vault::move_vault_entries(Some(&hooks), vault_path, sources, dest_dir)
+    let res = rn_core::vault::move_vault_entries(Some(&hooks), vault_path.clone(), sources, dest_dir);
+    if res.is_ok() {
+        app.state::<rn_daemon::SyncV2Registry>()
+            .notify_fs_change(std::path::Path::new(&vault_path));
+        schedule_immediate_v2_sync(&app);
+    }
+    res
 }
 
 #[tauri::command]
@@ -588,6 +720,7 @@ pub fn db_create(pool: State<'_, DatabasePool>, path: String, node_id: String) -
 
 #[tauri::command]
 pub fn db_open(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<JsonValue, String> {
+    rn_sync::debug_log::log("cmd", format!("db_open path={path}"));
     rn_core::database::db_open(&pool, path, node_id)
 }
 
@@ -687,6 +820,10 @@ pub fn db_set_column_indexed(
     rn_core::database::db_set_column_indexed(Some(&hooks), &pool, path, node_id, table, column, indexed)
 }
 
+fn notify_db_v2_mutated(app: &AppHandle) {
+    schedule_v2_sync_after(app, 150, false, "db_mutated");
+}
+
 #[tauri::command]
 pub fn db_insert_row(
     app: AppHandle,
@@ -697,7 +834,9 @@ pub fn db_insert_row(
     values: std::collections::BTreeMap<String, JsonValue>,
 ) -> Result<String, String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_insert_row(Some(&hooks), &pool, path, node_id, table, values)
+    let res = rn_core::database::db_insert_row(Some(&hooks), &pool, path, node_id, table, values)?;
+    notify_db_v2_mutated(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -711,7 +850,9 @@ pub fn db_update_cells(
     values: std::collections::BTreeMap<String, JsonValue>,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_update_cells(Some(&hooks), &pool, path, node_id, table, row_id, values)
+    rn_core::database::db_update_cells(Some(&hooks), &pool, path, node_id, table, row_id, values)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -724,7 +865,9 @@ pub fn db_delete_row(
     row_id: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_delete_row(Some(&hooks), &pool, path, node_id, table, row_id)
+    rn_core::database::db_delete_row(Some(&hooks), &pool, path, node_id, table, row_id)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -737,7 +880,9 @@ pub fn db_restore_row(
     row_id: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_restore_row(Some(&hooks), &pool, path, node_id, table, row_id)
+    rn_core::database::db_restore_row(Some(&hooks), &pool, path, node_id, table, row_id)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -766,7 +911,9 @@ pub fn db_exec(
     params: Option<Vec<JsonValue>>,
 ) -> Result<ExecResult, String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_exec(Some(&hooks), &pool, path, node_id, sql, params)
+    let res = rn_core::database::db_exec(Some(&hooks), &pool, path, node_id, sql, params)?;
+    notify_db_v2_mutated(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -875,19 +1022,11 @@ pub fn get_file_metadata(vault_path: String, rel_path: String) -> Result<FileMet
             || rel_path.starts_with(&format!("{}/", s.target_path))
     });
     let (share_id, owner_node_id, peer_count, last_synced_hash) = if let Some(s) = matched_share {
-        let sync_state = rn_core::collab::store::load_docs_sync_state(&vault_path);
-        let key = format!("{}|{}", s.id, rel_path);
-        let hash = sync_state
-            .published_crdt_hashes
-            .get(&key)
-            .cloned()
-            .or_else(|| sync_state.published_blob_hashes.get(&key).cloned())
-            .or_else(|| sync_state.applied_blob_hashes.get(&key).cloned());
         (
             Some(s.id.clone()),
             Some(s.owner_node_id.clone()),
             Some(s.peers.len()),
-            hash,
+            None,
         )
     } else {
         (None, None, None, None)
@@ -1090,6 +1229,7 @@ async fn start_embedded_server(app: &AppHandle) -> Result<(), String> {
         db_pool,
         plugin_pool: plugin_pool_of(app),
         engine,
+        sync_v2: rn_daemon::SyncV2Registry::clone(&*app.state::<rn_daemon::SyncV2Registry>()),
         watcher: watcher_of(app),
         sink,
         index_sink,
@@ -1144,8 +1284,20 @@ pub(crate) async fn maybe_autostart(app: &AppHandle) {
             &cfg.developer,
         ))
         .await;
+    if let Some(vault_path) = cfg.active_vault_path.clone().filter(|p| !p.trim().is_empty()) {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = open_sync_v2_host(&app2, &vault_path).await {
+                eprintln!("riddlenote: sync v2 autostart failed for {vault_path}: {e}");
+            }
+        });
+    }
     if cfg.developer.bg_service_enabled {
         let _ = crate::android_bg::start(app, &bg_summary_text(&cfg.developer)).await;
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = run_sync_v2_window(&app2).await;
+        });
     }
     if cfg.developer.api_enabled {
         if let Err(e) = start_embedded_server(app).await {
@@ -1218,7 +1370,11 @@ fn handle_bg_event(app: &AppHandle, event: &str, payload: &JsonValue) {
                     .map(|c| bg_window_secs(&c.developer))
                     .unwrap_or(60);
                 crate::android_bg::wake(&app2, secs + 30).await;
+                let _ = run_sync_v2_window(&app2).await;
             });
+        }
+        "collab-peer-reconnected" => {
+            schedule_v2_sync_after(app, 200, false, "peer_reconnected");
         }
         "bg-window-end" => {
             let app2 = app.clone();
@@ -1336,4 +1492,380 @@ pub async fn developer_set_background_sync(
         let _ = crate::android_bg::stop(&app).await;
     }
     Ok(bg_status(&app, &cfg).await)
+}
+
+// ---- sync v2 (rn-sync: riddlenote/sync/2) ----
+
+/// Open or retrieve the active `LiveVaultHost` attached to `CollabEngine`'s single shared
+/// `iroh_secret.key` Endpoint & Router, disable competing legacy `iroh-docs` file writes,
+/// and wire `.rdb` reload notifications to the frontend.
+async fn open_sync_v2_host(
+    app: &AppHandle,
+    vault_path: &str,
+) -> Result<Arc<rn_daemon::LiveVaultHost>, String> {
+    let collab_engine = engine_of(app);
+    let shared_ep = collab_engine.shared_endpoint(&collab_host(app)).await.ok();
+    let registry = app.state::<rn_daemon::SyncV2Registry>();
+    let host = registry
+        .open_or_get_with_endpoint(
+            &app_paths(app).data_dir,
+            std::path::Path::new(vault_path),
+            db_pool_of(app),
+            shared_ep,
+        )
+        .await?;
+    collab_engine.register_sync_v2_handler(host.node.accept_connection_fn());
+    let app_for_db = app.clone();
+    let vp_for_db = vault_path.to_string();
+    host.node.set_on_db_applied(Arc::new(move |rel_path: &str| {
+        let _ = app_for_db.emit(
+            "db-synced",
+            serde_json::json!({
+                "vaultPath": vp_for_db,
+                "relPath": rel_path,
+            }),
+        );
+    }));
+    let app_for_files = app.clone();
+    let vp_for_files = vault_path.trim_end_matches('/').to_string();
+    host.node.set_on_files_applied(Arc::new(move |rel_paths: Vec<String>| {
+        let abs_paths: Vec<String> = rel_paths
+            .into_iter()
+            .map(|r| format!("{vp_for_files}/{r}"))
+            .collect();
+        let _ = app_for_files.emit("vault-fs-changed", abs_paths);
+    }));
+    let app_for_peer = app.clone();
+    let vp_for_peer = vault_path.to_string();
+    host.node.set_on_peer_activity(Arc::new(move |peer_id: &str| {
+        let app_c = app_for_peer.clone();
+        let vp_c = vp_for_peer.clone();
+        let pid = peer_id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let eng = engine_of(&app_c);
+            let ch = collab_host(&app_c);
+            eng.mark_peer_online(&ch, Some(&vp_c), &pid, None).await;
+        });
+    }));
+    let app_for_scan = app.clone();
+    host.set_on_local_scan_changed(Arc::new(move || {
+        schedule_v2_sync_after(&app_for_scan, 150, false, "watcher_scan_changed");
+    }));
+    Ok(host)
+}
+
+#[tauri::command]
+pub async fn sync_v2_status(
+    app: AppHandle,
+    vault_path: String,
+) -> Result<JsonValue, String> {
+    let host = open_sync_v2_host(&app, &vault_path).await?;
+    host.status_json()
+}
+
+#[tauri::command]
+pub async fn sync_v2_scan(
+    app: AppHandle,
+    vault_path: String,
+) -> Result<JsonValue, String> {
+    let host = open_sync_v2_host(&app, &vault_path).await?;
+    let s = host.rescan()?;
+    Ok(serde_json::json!({
+        "unchanged": s.unchanged,
+        "created": s.created,
+        "edited": s.edited + s.atomic_saved,
+        "moved": s.moved_by_inode + s.moved_by_hash,
+        "deleted": s.deleted,
+    }))
+}
+
+#[tauri::command]
+pub async fn sync_v2_ipc(
+    app: AppHandle,
+    vault_path: String,
+    request: rn_sync::ipc::IpcRequest,
+) -> Result<rn_sync::ipc::IpcResponse, String> {
+    let host = open_sync_v2_host(&app, &vault_path).await?;
+    Ok(host.dispatcher.handle(request))
+}
+
+#[tauri::command]
+pub async fn sync_v2_sync_peer(
+    app: AppHandle,
+    vault_path: String,
+    peer_id: String,
+    share_id: Option<String>,
+) -> Result<JsonValue, String> {
+    let host = open_sync_v2_host(&app, &vault_path).await?;
+    let stats = host
+        .sync_peer(&peer_id, share_id.as_deref().unwrap_or("default"))
+        .await?;
+    Ok(serde_json::json!({
+        "peerId": stats.peer_id,
+        "sentMessages": stats.sent_messages,
+        "receivedMessages": stats.received_messages,
+        "fetchedBlobs": stats.fetched_blobs,
+        "dbOpsApplied": stats.db_ops_applied,
+    }))
+}
+
+/// Run a full `rn-sync` v2 rescan + peer sync pass for the active vault.
+/// Called by Android foreground sync wake windows (`bg-window-start`), app
+/// autostart (when background sync is enabled), `.rdb` mutations, and manual frontend triggers.
+fn emit_v2_sync_status(
+    app: &AppHandle,
+    state: &str,
+    completed_files: usize,
+    total_files: usize,
+    message: String,
+) {
+    let payload = rn_core::collab::SyncStatusPayload {
+        state: state.to_string(),
+        bytes_per_sec: 0,
+        completed_files,
+        total_files,
+        message: message.clone(),
+    };
+    let eng = engine_of(app);
+    tauri::async_runtime::spawn(async move {
+        eng.set_cached_sync_status(payload).await;
+    });
+    let _ = app.emit(
+        "collab-sync-status",
+        serde_json::json!({
+            "state": state,
+            "bytesPerSec": 0,
+            "completedFiles": completed_files,
+            "totalFiles": total_files,
+            "message": message,
+        }),
+    );
+}
+
+pub(crate) async fn run_sync_v2_window(app: &AppHandle) -> Result<JsonValue, String> {
+    run_sync_v2_pass(app, true).await
+}
+
+pub(crate) async fn run_sync_v2_pass(
+    app: &AppHandle,
+    do_rescan: bool,
+) -> Result<JsonValue, String> {
+    rn_sync::debug_log::log("sync", format!("run_sync_v2_pass start do_rescan={do_rescan}"));
+    let paths = app_paths(app);
+    let cfg = load_config(&paths)?;
+    let Some(vault_path) = cfg.active_vault_path.filter(|p| !p.trim().is_empty()) else {
+        return Ok(serde_json::json!({
+            "skipped": true,
+            "reason": "no_active_vault",
+        }));
+    };
+
+    if do_rescan {
+        emit_v2_sync_status(app, "indexing", 0, 0, "Indexing vault…".to_string());
+    }
+    let host = match open_sync_v2_host(app, &vault_path).await {
+        Ok(h) => h,
+        Err(e) => {
+            emit_v2_sync_status(app, "error", 0, 0, format!("Sync init failed: {e}"));
+            return Err(e);
+        }
+    };
+
+    let (total_indexed, changed_files, scan) = if do_rescan {
+        let host_for_scan = host.clone();
+        let s = match tokio::task::spawn_blocking(move || host_for_scan.rescan())
+            .await
+            .map_err(|e| format!("Indexing task failed: {e}"))
+            .and_then(|r| r)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                emit_v2_sync_status(app, "error", 0, 0, format!("Indexing failed: {e}"));
+                return Err(e);
+            }
+        };
+        let total = s.unchanged
+            + s.created
+            + s.edited
+            + s.atomic_saved
+            + s.moved_by_inode
+            + s.moved_by_hash;
+        let changed = s.created
+            + s.edited
+            + s.atomic_saved
+            + s.moved_by_inode
+            + s.moved_by_hash
+            + s.deleted;
+        emit_v2_sync_status(
+            app,
+            "indexing",
+            total,
+            total,
+            format!("Indexing {total} files completed ({changed} changed)"),
+        );
+        (total, changed, s)
+    } else {
+        let total = host
+            .engine
+            .lock()
+            .ok()
+            .and_then(|eng| eng.db.list_live_entries().ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        (total, 0, rn_sync::scanner::ScanSummary::default())
+    };
+
+    // Gather unique `(peer_node_id, share_id)` targets from collab.json.
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+    if let Ok(collab) = rn_core::collab::store::load_collab_file(&vault_path) {
+        for share in &collab.shares {
+            if !share.owner_node_id.is_empty()
+                && share.owner_node_id != host.node_id
+                && seen.insert(share.owner_node_id.clone())
+            {
+                targets.push((share.owner_node_id.clone(), share.id.clone()));
+            }
+            for peer in &share.peers {
+                if !peer.node_id.is_empty()
+                    && peer.node_id != host.node_id
+                    && seen.insert(peer.node_id.clone())
+                {
+                    targets.push((peer.node_id.clone(), share.id.clone()));
+                }
+            }
+        }
+        if targets.is_empty() {
+            for dev in &collab.trusted_devices {
+                if !dev.node_id.is_empty()
+                    && dev.node_id != host.node_id
+                    && seen.insert(dev.node_id.clone())
+                {
+                    targets.push((dev.node_id.clone(), "default".to_string()));
+                }
+            }
+        }
+    }
+
+    let total_peers = targets.len();
+    let mut synced_peers = 0usize;
+    let mut fetched_blobs = 0usize;
+    let mut db_ops_applied = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut offline_peers: usize = 0;
+
+    if total_peers > 0 {
+        emit_v2_sync_status(
+            app,
+            "syncing",
+            0,
+            total_peers,
+            format!("Syncing {total_peers} peer(s)… · {total_indexed} files indexed"),
+        );
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for (peer_id, share_id) in targets.iter().cloned() {
+        let host_c = host.clone();
+        join_set.spawn(async move {
+            let short_id: String = peer_id.chars().take(8).collect();
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                host_c.sync_peer(&peer_id, &share_id),
+            )
+            .await;
+            (short_id, res)
+        });
+    }
+    let mut completed_peers = 0usize;
+    while let Some(joined) = join_set.join_next().await {
+        completed_peers += 1;
+        match joined {
+            Ok((_, Ok(Ok(stats)))) => {
+                synced_peers += 1;
+                fetched_blobs += stats.fetched_blobs;
+                db_ops_applied += stats.db_ops_applied;
+                emit_v2_sync_status(
+                    app,
+                    "syncing",
+                    completed_peers,
+                    total_peers,
+                    format!(
+                        "Synced {synced_peers}/{total_peers} peers · {fetched_blobs} blobs, {db_ops_applied} db ops"
+                    ),
+                );
+            }
+            Ok((short_id, Ok(Err(e)))) => {
+                if e.contains("timed out") || e.contains("connect failed") {
+                    offline_peers += 1;
+                } else {
+                    errors.push(format!("{short_id}: {e}"));
+                }
+            }
+            Ok((_short_id, Err(_))) => offline_peers += 1,
+            Err(e) => errors.push(format!("sync task error: {e}")),
+        }
+    }
+
+    if !errors.is_empty() {
+        let summary = if synced_peers == 0 {
+            format!(
+                "Indexed {total_indexed} files · sync error: {}",
+                errors[0]
+            )
+        } else {
+            format!(
+                "Synced {synced_peers}/{total_peers} peers with {} error(s): {}",
+                errors.len(),
+                errors[0]
+            )
+        };
+        emit_v2_sync_status(app, "error", synced_peers, total_peers, summary);
+    } else {
+        let peer_word = if synced_peers == 1 { "peer" } else { "peers" };
+        let summary = if total_peers == 0 {
+            format!("Indexing {total_indexed} files completed ({changed_files} changed)")
+        } else if offline_peers > 0 {
+            format!(
+                "Indexed {total_indexed} files · synced {synced_peers}/{total_peers} {peer_word} ({offline_peers} offline)"
+            )
+        } else {
+            format!(
+                "Indexed {total_indexed} files · synced {synced_peers}/{total_peers} {peer_word}"
+            )
+        };
+        emit_v2_sync_status(app, "synced", total_indexed, total_indexed, summary);
+    }
+
+    let payload = serde_json::json!({
+        "vaultPath": vault_path,
+        "nodeId": host.node_id,
+        "totalIndexed": total_indexed,
+        "changedFiles": changed_files,
+        "syncedPeers": synced_peers,
+        "totalPeers": total_peers,
+        "fetchedBlobs": fetched_blobs,
+        "dbOpsApplied": db_ops_applied,
+        "errors": errors,
+        "scan": {
+            "unchanged": scan.unchanged,
+            "created": scan.created,
+            "edited": scan.edited + scan.atomic_saved,
+            "moved": scan.moved_by_inode + scan.moved_by_hash,
+            "deleted": scan.deleted,
+        },
+    });
+    rn_sync::debug_log::log(
+        "sync",
+        format!(
+            "run_sync_v2_pass done indexed={total_indexed} changed={changed_files} peers={synced_peers}/{total_peers} blobs={fetched_blobs} db_ops={db_ops_applied} offline={offline_peers} errs={}",
+            errors.len(),
+        ),
+    );
+    let _ = app.emit("sync-v2-window-complete", &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
+pub async fn sync_v2_run_bg_window(app: AppHandle) -> Result<JsonValue, String> {
+    run_sync_v2_window(&app).await
 }

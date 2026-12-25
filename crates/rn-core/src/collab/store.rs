@@ -414,10 +414,46 @@ pub fn load_collab_file(vault_path: &str) -> Result<CollabFileState, String> {
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
+fn collab_file_mutex(path: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn write_collab_file_atomic(path: &std::path::Path, state: &CollabFileState) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 pub fn save_collab_file(vault_path: &str, state: &CollabFileState) -> Result<(), String> {
     let path = collab_file_path(vault_path)?;
-    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())
+    let lock = collab_file_mutex(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    write_collab_file_atomic(&path, state)
 }
 
 pub fn docs_sync_state_path(vault_path: &str) -> Result<PathBuf, String> {
@@ -501,9 +537,17 @@ pub fn mutate_collab_state<F>(vault_path: &str, f: F) -> Result<CollabFileState,
 where
     F: FnOnce(&mut CollabFileState) -> Result<bool, String>,
 {
-    let mut state = load_collab_file(vault_path)?;
+    let path = collab_file_path(vault_path)?;
+    let lock = collab_file_mutex(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = if !path.exists() {
+        CollabFileState::default()
+    } else {
+        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+    };
     if f(&mut state)? {
-        save_collab_file(vault_path, &state)?;
+        write_collab_file_atomic(&path, &state)?;
     }
     Ok(state)
 }
@@ -599,5 +643,46 @@ mod tests {
         let md = "See [[Note A#Heading|Alias]] and ![[img/pic.png|200]] and [[#Local]].";
         let links = extract_linked_paths(md);
         assert_eq!(links, vec!["Note A#Heading".to_string(), "img/pic.png".to_string()]);
+    }
+}
+
+
+#[cfg(test)]
+mod collab_store_safety_tests {
+    use super::*;
+    use crate::collab::types::TrustedDevice;
+
+    #[test]
+    fn collab_json_concurrent_mutations_never_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "rn_collab_atomic_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let vault_str = dir.to_string_lossy().to_string();
+
+        let mut handles = Vec::new();
+        for i in 0..16u64 {
+            let v = vault_str.clone();
+            handles.push(std::thread::spawn(move || {
+                mutate_collab_state(&v, |st| {
+                    st.trusted_devices.push(TrustedDevice {
+                        node_id: format!("node-{i}"),
+                        name: format!("Device {i}"),
+                        avatar_id: "orbit-01".to_string(),
+                        trusted_at: i,
+                    });
+                    Ok(true)
+                })
+                .expect("mutate");
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+        let final_state = load_collab_file(&vault_str).expect("load");
+        assert_eq!(final_state.trusted_devices.len(), 16);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

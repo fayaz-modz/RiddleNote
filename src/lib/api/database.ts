@@ -97,6 +97,15 @@ function ensureDbEventBridge() {
   }).catch(() => {
     dbBridgeStarted = false;
   });
+  void listen<{ vaultPath?: string; relPath?: string }>("db-synced", (ev) => {
+    const vp = ev.payload?.vaultPath;
+    const rp = ev.payload?.relPath;
+    if (vp && rp) {
+      notifyDbChanged(dbAbsolutePath(vp, rp));
+    } else if (rp) {
+      notifyDbChanged(rp);
+    }
+  }).catch(() => {});
 }
 
 export function notifyDbChanged(absPath: string) {

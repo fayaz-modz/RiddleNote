@@ -112,6 +112,20 @@ pub fn share_rel_to_vault_rel(
     }
 }
 
+
+pub fn is_json_rel_path(rel_path: &str) -> bool {
+    let ext = std::path::Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    matches!(ext.as_str(), "json" | "excalidraw")
+}
+
+pub(crate) fn path_matches_delete(rel_path: &str, del_path: &str, is_dir: bool) -> bool {
+    rel_path == del_path || (is_dir && rel_path.starts_with(&format!("{del_path}/")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

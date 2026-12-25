@@ -23,9 +23,7 @@ use super::store::{
     now_unix_secs, save_collab_file, save_docs_sync_state, share_peer_set,
 };
 use super::types::{
-    CollabFileState, DocDeleteAck, DocDeleteOp,
-    DocMemberAddOp, DocMembersManifest, DocRenameOp, DocsSyncLocalState, ShareEntry, SharePeerPermission, SignedAuthorClaim,
-    SyncWireRequest,
+    DocMemberAddOp, DocMembersManifest, ShareEntry, SharePeerPermission, SignedAuthorClaim,
 };
 use super::CollabEngine;
 
@@ -33,11 +31,6 @@ pub(super) const KEY_MEMBERS: &[u8] = b"__meta__/members.json";
 pub(super) const PREFIX_MEMBER_ADD: &str = "__meta__/member-add/";
 pub(super) const PREFIX_AUTHOR: &str = "__meta__/author/";
 pub(crate) const PREFIX_CRDT: &str = "crdt/";
-pub(super) const PREFIX_BLOB: &str = "blob/";
-pub(super) const PREFIX_DIR: &str = "dir/";
-pub(super) const PREFIX_DELETE: &str = "del/";
-pub(super) const PREFIX_DELETE_ACK: &str = "del-ack/";
-pub(super) const PREFIX_RENAME: &str = "ren/";
 
 fn author_claim_message(share_id: &str, node_id: &str, author_id: &str) -> String {
     format!("riddlenote-author-v1:{share_id}:{node_id}:{author_id}")
@@ -77,27 +70,7 @@ pub(crate) fn verify_author_claim(share_id: &str, claim: &SignedAuthorClaim) -> 
     pk.verify(msg.as_bytes(), &sig).is_ok()
 }
 
-pub(super) use super::tombstones::path_matches_delete;
 
-pub(super) fn is_delete_pending(state: &CollabFileState, share_id: &str, rel_path: &str) -> bool {
-    state.incoming_deletes.iter().any(|d| {
-        d.share_id == share_id
-            && d.status == "pending"
-            && path_matches_delete(rel_path, &d.rel_path, d.is_dir)
-    })
-}
-
-pub(super) fn is_locally_deleted(sync_state: &DocsSyncLocalState, share_id: &str, rel_path: &str) -> bool {
-    sync_state.local_delete_tombstones.iter().any(|t| {
-        t.share_id == share_id && path_matches_delete(rel_path, &t.rel_path, t.is_dir)
-    })
-}
-
-pub(crate) use super::tombstones::{
-    add_local_delete_tombstone, add_local_delete_tombstone_acked, add_local_delete_tombstone_tracked,
-    apply_delete_ack_to_tombstones, gc_acked_tombstones_when_clean,
-    gc_tombstones_for_removed_peers, DeleteAckOutcome,
-};
 
 pub(super) fn all_member_addrs(share: &ShareEntry, local_node_id: &str) -> Vec<EndpointAddr> {
     let mut addrs = Vec::new();
@@ -388,63 +361,41 @@ impl CollabEngine {
                     .remove(&(vp.clone(), sid.clone()));
                 return;
             };
-            let mut pending = false;
-            let mut debounce = tokio::time::interval(Duration::from_millis(2000));
-            debounce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    ev = stream.next() => {
-                        match ev {
-                            Some(Ok(LiveEvent::InsertRemote { from, entry, content_status, .. })) => {
-                                engine.mark_peer_online(&app_clone, Some(&vp), &from.to_string(), None).await;
-                                let key_str = String::from_utf8_lossy(entry.key()).to_string();
-                                let is_open_crdt = if let Some(rel) = key_str.strip_prefix(PREFIX_CRDT) {
-                                    engine
-                                        .inner
-                                        .presence
-                                        .lock()
-                                        .await
-                                        .get(&sid)
-                                        .map(|open_rel| open_rel == rel)
-                                        .unwrap_or(false)
-                                } else {
-                                    false
-                                };
-                                if !is_open_crdt && matches!(content_status, iroh_docs::ContentStatus::Complete) {
-                                    pending = true;
-                                }
-                            }
-                            Some(Ok(LiveEvent::ContentReady { .. })) => {
-                                pending = true;
-                            }
-                            Some(Ok(LiveEvent::SyncFinished(ev))) => {
-                                engine.mark_peer_online(&app_clone, Some(&vp), &ev.peer.to_string(), None).await;
-                                pending = true;
-                            }
-                            Some(Ok(LiveEvent::NeighborUp(peer))) => {
-                                engine.mark_peer_online(&app_clone, Some(&vp), &peer.to_string(), None).await;
-                            }
-                            Some(Ok(LiveEvent::PendingContentReady)) => {
-                                if pending {
-                                    pending = false;
-                                    let _ = engine.reconcile_share_doc(&app_clone, &vp, &sid).await;
-                                }
-                            }
-                            Some(Ok(_)) => {}
-                            Some(Err(_)) | None => {
-                                engine.inner.subscribed_docs.lock().await.remove(&(vp.clone(), sid.clone()));
-                                break;
-                            }
-                        }
+            while let Some(ev) = stream.next().await {
+                match ev {
+                    Ok(LiveEvent::InsertRemote { from, .. }) => {
+                        engine
+                            .mark_peer_online(&app_clone, Some(&vp), &from.to_string(), None)
+                            .await;
                     }
-                    _ = debounce.tick() => {
-                        if pending {
-                            pending = false;
-                            let _ = engine.reconcile_share_doc(&app_clone, &vp, &sid).await;
-                        }
+                    Ok(LiveEvent::SyncFinished(ev)) => {
+                        engine
+                            .mark_peer_online(&app_clone, Some(&vp), &ev.peer.to_string(), None)
+                            .await;
+                    }
+                    Ok(LiveEvent::NeighborUp(peer)) => {
+                        engine
+                            .mark_peer_online(&app_clone, Some(&vp), &peer.to_string(), None)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        engine
+                            .inner
+                            .subscribed_docs
+                            .lock()
+                            .await
+                            .remove(&(vp.clone(), sid.clone()));
+                        break;
                     }
                 }
             }
+            engine
+                .inner
+                .subscribed_docs
+                .lock()
+                .await
+                .remove(&(vp.clone(), sid.clone()));
         });
     }
 
@@ -625,12 +576,6 @@ impl CollabEngine {
             if !is_authorized_for_path(&share, &local_id, &rel_path, true) {
                 continue;
             }
-            {
-                let sync_state = load_docs_sync_state(&vault_path);
-                if is_locally_deleted(&sync_state, &share_id, &rel_path) {
-                    continue;
-                }
-            }
             let state_bytes = doc_full_state(&ydoc);
             if state_bytes.is_empty() || doc_is_empty_sv(&ydoc) {
                 continue;
@@ -660,225 +605,4 @@ impl CollabEngine {
     }
 
 
-    /// Move cached per-path state after a local rename so old paths are not
-    /// re-published and the moved document keeps its live Yrs state.
-    pub(crate) async fn move_local_path_state(
-        &self,
-        vault_path: &str,
-        share_id: &str,
-        old_rel: &str,
-        new_rel: &str,
-        is_dir: bool,
-    ) {
-        self.inner
-            .doc_registry
-            .lock()
-            .await
-            .move_paths(vault_path, share_id, old_rel, new_rel, is_dir);
-    }
-
-    /// Drop in-memory per-path state after a local deletion so stale Yrs docs
-    /// cannot be flushed/re-published and rewrite the deleted path.
-    pub(crate) async fn forget_local_deleted_paths(
-        &self,
-        vault_path: &str,
-        share_id: &str,
-        rel_path: &str,
-        is_dir: bool,
-    ) {
-        self.inner
-            .doc_registry
-            .lock()
-            .await
-            .forget_paths(vault_path, share_id, rel_path, is_dir);
-    }
-
-    pub(crate) async fn publish_delete_op(
-        &self,
-        host: &Arc<dyn CollabHost>,
-        vault_path: &str,
-        share: &ShareEntry,
-        op: &DocDeleteOp,
-    ) {
-        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await else {
-            return;
-        };
-        let Ok(node) = self.ensure_node(host).await else {
-            return;
-        };
-        if !is_authorized_for_path(share, &node.node_id_str, &op.rel_path, true) {
-            return;
-        }
-        // Serialize the erase+publish section against flush/reconcile
-        // publishes; release before start_sync/reconcile below.
-        let publish_guard = self.inner.publish_lock.lock().await;
-        let _ = self
-            .erase_own_path_entries_for_doc(&doc, node.my_author, op.rel_path.as_str(), op.is_dir)
-            .await;
-        if let Ok(bytes) = serde_json::to_vec(op) {
-            let key = format!("{PREFIX_DELETE}{}", op.id);
-            let _ = doc.set_bytes(node.my_author, key.into_bytes(), bytes).await;
-        }
-        drop(publish_guard);
-        let addrs = all_member_addrs(share, &node.node_id_str);
-        if !addrs.is_empty() {
-            let _ = doc.start_sync(addrs).await;
-        }
-        let _ = self.reconcile_share_doc(host, vault_path, &share.id).await;
-    }
-
-    /// Delete this device's own CRDT/blob entries for a path (or directory).
-    /// `iroh-docs` only permits deleting entries authored locally.
-    pub(crate) async fn erase_own_path_entries_for_doc(
-        &self,
-        doc: &IrohDoc,
-        author: AuthorId,
-        rel_path: &str,
-        is_dir: bool,
-    ) -> usize {
-        let (crdt_key, blob_key, dbops_key, dir_key) = if is_dir {
-            (
-                format!("{PREFIX_CRDT}{rel_path}/"),
-                format!("{PREFIX_BLOB}{rel_path}/"),
-                format!("{}{rel_path}/", super::db_sync::PREFIX_DBOPS),
-                format!("{PREFIX_DIR}{rel_path}"),
-            )
-        } else {
-            (
-                format!("{PREFIX_CRDT}{rel_path}"),
-                format!("{PREFIX_BLOB}{rel_path}"),
-                format!("{}{rel_path}/", super::db_sync::PREFIX_DBOPS),
-                String::new(),
-            )
-        };
-        let mut removed = 0usize;
-        if let Ok(n) = doc.del(author, crdt_key.into_bytes()).await {
-            removed += n;
-        }
-        if let Ok(n) = doc.del(author, blob_key.into_bytes()).await {
-            removed += n;
-        }
-        if let Ok(n) = doc.del(author, dbops_key.into_bytes()).await {
-            removed += n;
-        }
-        if !dir_key.is_empty() {
-            if let Ok(n) = doc.del(author, dir_key.into_bytes()).await {
-                removed += n;
-            }
-            if let Ok(n) = doc.del(author, format!("{PREFIX_DIR}{rel_path}/").into_bytes()).await {
-                removed += n;
-            }
-        }
-        removed
-    }
-
-    /// Used when accepting a remote delete notice: remove our own stale entries
-    /// so we do not republish the deleted file back to the space later.
-    pub(crate) async fn erase_own_path_entries(
-        &self,
-        host: &Arc<dyn CollabHost>,
-        vault_path: &str,
-        share_id: &str,
-        rel_path: &str,
-        is_dir: bool,
-    ) {
-        let Ok(node) = self.ensure_node(host).await else {
-            return;
-        };
-        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, share_id).await else {
-            return;
-        };
-        let _ = self
-            .erase_own_path_entries_for_doc(&doc, node.my_author, rel_path, is_dir)
-            .await;
-    }
-
-    pub(crate) async fn publish_delete_ack(
-        &self,
-        host: &Arc<dyn CollabHost>,
-        vault_path: &str,
-        share: &ShareEntry,
-        sender_node_id: &str,
-        ack: &DocDeleteAck,
-    ) {
-        let Ok(node) = self.ensure_node(host).await else {
-            return;
-        };
-        if let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await {
-            if let Ok(bytes) = serde_json::to_vec(ack) {
-                let key = format!("{PREFIX_DELETE_ACK}{}/{}", ack.op_id, ack.peer_node_id);
-                let _ = doc.set_bytes(node.my_author, key.into_bytes(), bytes).await;
-            }
-            let addrs = all_member_addrs(share, &node.node_id_str);
-            if !addrs.is_empty() {
-                let _ = doc.start_sync(addrs).await;
-            }
-        }
-        if let Ok(peer_ep) = sender_node_id.parse::<EndpointId>() {
-            let req = SyncWireRequest::DeleteAck { ack: ack.clone() };
-            let _ = CollabEngine::send_request_with_timeout(&node, peer_ep, &req, 5_000).await;
-        }
-    }
-
-    pub(crate) async fn erase_own_delete_op(
-        &self,
-        host: &Arc<dyn CollabHost>,
-        vault_path: &str,
-        share_id: &str,
-        op_id: &str,
-    ) {
-        if op_id.is_empty() {
-            return;
-        }
-        let Ok(node) = self.ensure_node(host).await else {
-            return;
-        };
-        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, share_id).await else {
-            return;
-        };
-        let key = format!("{PREFIX_DELETE}{op_id}");
-        let _ = doc.del(node.my_author, key.into_bytes()).await;
-    }
-
-    pub(crate) async fn publish_rename_op(
-        &self,
-        host: &Arc<dyn CollabHost>,
-        vault_path: &str,
-        share: &ShareEntry,
-        op: &DocRenameOp,
-    ) {
-        let Ok((doc, _)) = self.ensure_share_doc(host, vault_path, &share.id).await else {
-            return;
-        };
-        let Ok(node) = self.ensure_node(host).await else {
-            return;
-        };
-        if !is_authorized_for_path(share, &node.node_id_str, &op.old_path, true)
-            || !is_authorized_for_path(share, &node.node_id_str, &op.new_path, true)
-        {
-            return;
-        }
-        if let Ok(bytes) = serde_json::to_vec(op) {
-            let key = format!("{PREFIX_RENAME}{}", op.id);
-            let _ = doc.set_bytes(node.my_author, key.into_bytes(), bytes).await;
-        }
-        // Move cached Yrs doc entry locally so edits continue smoothly under new path.
-        self.move_local_path_state(
-            vault_path,
-            &share.id,
-            &op.old_path,
-            &op.new_path,
-            op.is_dir,
-        )
-        .await;
-        // Drop our old-path CRDT/blob entries so the renamed file is not
-        // republished under its old path during reconcile.
-        self.erase_own_path_entries_for_doc(&doc, node.my_author, &op.old_path, op.is_dir)
-            .await;
-        let addrs = all_member_addrs(share, &node.node_id_str);
-        if !addrs.is_empty() {
-            let _ = doc.start_sync(addrs).await;
-        }
-        let _ = self.reconcile_share_doc(host, vault_path, &share.id).await;
-    }
 }

@@ -4,10 +4,12 @@ mod http;
 mod logstore;
 mod mcp;
 mod state;
+pub mod sync_ipc;
 
 pub use auth::{AuthStore, AuthUser};
 pub use logstore::{record_event, LogStore, DEFAULT_CAPACITY};
 pub use state::{now_ms, DaemonState, EventBus, Metrics, RateLimiter};
+pub use sync_ipc::{LiveVaultHost, SyncV2Registry};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -87,6 +89,7 @@ fn flag_present(args: &[String], name: &str) -> bool {
 struct DaemonVaultSink {
     events: broadcast::Sender<(String, JsonValue)>,
     hooks: SyncHooks,
+    sync_v2: SyncV2Registry,
     logs: Arc<LogStore>,
 }
 
@@ -97,37 +100,42 @@ impl VaultEventSink for DaemonVaultSink {
     }
 
     fn on_external_change(&self, vault_path: &str, _paths: &[String]) {
-        rn_core::collab::notify_fs_change(&self.hooks.engine, &self.hooks.host, vault_path);
+        self.sync_v2.notify_fs_change(std::path::Path::new(vault_path));
     }
 }
 
 pub struct DataDirLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl DataDirLock {
+    /// Acquire an OS-level advisory exclusive lock on `data_dir/daemon.lock`.
+    /// The kernel releases the lock automatically on process crash or SIGKILL,
+    /// so stale lock files can never wedge startup.
     pub fn acquire(data_dir: &PathBuf) -> Result<DataDirLock, String> {
+        use std::io::Write as _;
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
         let path = data_dir.join("daemon.lock");
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                let _ = writeln!(f, "{}", std::process::id());
-                Ok(DataDirLock { path })
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                Ok(DataDirLock { _file: file })
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-                "another riddlenote-daemon appears to be running (lock: {}); \
-                 if it crashed, delete the lock file and retry",
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "another riddlenote-daemon is already running (lock: {})",
                 path.display()
             )),
-            Err(e) => Err(e.to_string()),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
         }
-    }
-}
-
-impl Drop for DataDirLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -179,10 +187,12 @@ async fn serve(args: &[String]) -> Result<(), String> {
             .set_sync_schedule(rn_core::collab::scheduler::SyncSchedule::from_developer_config(&cfg.developer))
             .await;
     }
+    let sync_v2 = SyncV2Registry::default();
     let hooks = SyncHooks::new(engine.clone(), host);
     let sink: Arc<dyn VaultEventSink> = Arc::new(DaemonVaultSink {
         events: events_tx.clone(),
         hooks: hooks.clone(),
+        sync_v2: sync_v2.clone(),
         logs: logs.clone(),
     });
     let watcher = Arc::new(VaultWatcher::default());
@@ -217,11 +227,19 @@ async fn serve(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // Start the iroh node + background sync loop when a vault is active.
+    // Start the rn-sync v2 engine (QUIC riddlenote/sync/2 + watcher + .rdb backend + IPC)
+    // when a vault is active.
     if let Some(vp) = &active_vault {
-        match rn_core::collab::collab_get_state(hooks.host.clone(), &engine, vp.clone(), None, None).await {
-            Ok(resp) => {
-                eprintln!("riddlenote-daemon: node {} synced vault {vp}", resp.local_node_id);
+        match sync_v2
+            .open_or_get(&data_dir, std::path::Path::new(vp), db_pool.clone())
+            .await
+        {
+            Ok(live) => {
+                eprintln!(
+                    "riddlenote-daemon: sync v2 node {} active for vault {vp} (ipc: {})",
+                    live.node_id,
+                    live.ipc_socket_path.display()
+                );
                 let sink2 = index_sink.clone();
                 let vp2 = vp.clone();
                 tokio::spawn(async move {
@@ -229,8 +247,8 @@ async fn serve(args: &[String]) -> Result<(), String> {
                 });
             }
             Err(e) => {
-                eprintln!("riddlenote-daemon: collab startup failed (continuing headless): {e}");
-                logs.error("collab", format!("collab startup failed: {e}"));
+                eprintln!("riddlenote-daemon: sync v2 startup failed (continuing headless): {e}");
+                logs.error("collab", format!("sync v2 startup failed: {e}"));
             }
         }
     }
@@ -241,6 +259,7 @@ async fn serve(args: &[String]) -> Result<(), String> {
         db_pool,
         plugin_pool: Arc::new(PluginDbPool::default()),
         engine,
+        sync_v2,
         watcher,
         sink,
         index_sink,
@@ -478,4 +497,23 @@ pub async fn cli(args: Vec<String>) -> Result<(), String> {
         other => Err(format!("unknown subcommand '{other}'\n\n{HELP}")),
     };
     result
+}
+
+
+#[cfg(test)]
+mod lock_tests {
+    use super::DataDirLock;
+
+    #[test]
+    fn data_dir_lock_blocks_second_holder_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("rn_daemon_lock_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = DataDirLock::acquire(&dir).expect("first lock");
+        let second = DataDirLock::acquire(&dir);
+        assert!(second.is_err(), "second lock must fail while first is held");
+        drop(first);
+        let third = DataDirLock::acquire(&dir).expect("lock must succeed after drop");
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

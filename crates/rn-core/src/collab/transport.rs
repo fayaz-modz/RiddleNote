@@ -113,11 +113,15 @@ impl CollabEngine {
             engine: self.clone(),
         };
 
+        let sync_v2_bridge = super::SyncV2BridgeHandler {
+            slot: self.inner.sync_v2_handler.clone(),
+        };
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
             .accept(iroh_blobs::ALPN, blobs_proto)
             .accept(iroh_docs::ALPN, docs.clone())
             .accept(SYNC_ALPN, sync_handler)
+            .accept(super::SYNC_V2_ALPN, sync_v2_bridge)
             .spawn();
 
         let node = Arc::new(IrohNode {
@@ -151,7 +155,7 @@ impl CollabEngine {
         peer_ids
     }
 
-    pub(crate) async fn mark_peer_online(
+    pub async fn mark_peer_online(
         &self,
         host: &Arc<dyn CollabHost>,
         vault_path: Option<&str>,
@@ -163,10 +167,12 @@ impl CollabEngine {
         }
         let now = now_unix_secs();
         let mut changed = false;
+        let mut came_online = false;
         {
             let mut map = self.inner.peer_statuses.lock().await;
             let entry = map.entry(peer_id.to_string()).or_insert_with(|| {
                 changed = true;
+                came_online = true;
                 PeerStatus {
                     node_id: peer_id.to_string(),
                     name: String::new(),
@@ -179,6 +185,7 @@ impl CollabEngine {
             if !entry.online {
                 entry.online = true;
                 changed = true;
+                came_online = true;
             }
             entry.last_seen = now;
             if let Some((share_id, rel_path)) = open_file {
@@ -194,11 +201,41 @@ impl CollabEngine {
                 }
             }
         }
+        if came_online {
+            let mut cleared_offline = false;
+            {
+                let mut st = self.inner.sync_status.lock().await;
+                if st.state == "offline" || st.message.to_ascii_lowercase().contains("offline") {
+                    st.state = "synced".to_string();
+                    st.message = "Peer online · syncing…".to_string();
+                    cleared_offline = true;
+                }
+            }
+            if cleared_offline {
+                let st = self.inner.sync_status.lock().await.clone();
+                let _ = host.emit_event(
+                    "collab-sync-status",
+                    serde_json::to_value(st).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            let _ = host.emit_event(
+                "collab-peer-reconnected",
+                serde_json::json!({ "peers": [peer_id] }),
+            );
+        }
         if changed {
-            if let Some(vp) = vault_path {
-                self.emit_state(host, vp).await;
+            let vp_owned = match vault_path {
+                Some(vp) => Some(vp.to_string()),
+                None => self.inner.active_vault.read().await.clone(),
+            };
+            if let Some(vp) = vp_owned {
+                self.emit_state(host, &vp).await;
             }
         }
+    }
+
+    pub async fn set_cached_sync_status(&self, payload: SyncStatusPayload) {
+        *self.inner.sync_status.lock().await = payload;
     }
 
     pub(super) async fn get_sync_conn(
@@ -980,10 +1017,7 @@ impl CollabEngine {
                 }
                 self.mark_peer_online(host, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
                     .await;
-                if let Ok(ops) = serde_json::from_str::<Vec<crate::database::Op>>(&ops_json) {
-                    self.apply_remote_db_ops_to_share(host, &vp, share, &local_id, &clean_p, &ops)
-                        .await;
-                }
+                let _ = (share, ops_json); // .rdb sync is handled by rn-sync v2 over QUIC
             }
             GossipMessage::DbCursor {
                 share_id,

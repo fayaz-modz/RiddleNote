@@ -87,28 +87,9 @@ fn now_secs() -> u64 {
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
-    // /dev/urandom is available on every platform the daemon targets
-    // (Linux/macOS headless servers); fall back to time+pid mixing.
-    // NOTE: read exactly n bytes — /dev/urandom never reaches EOF.
-    use std::io::Read as _;
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = vec![0u8; n];
-        if f.read_exact(&mut buf).is_ok() {
-            return buf;
-        }
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut seed = now_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64) << 32;
-    while out.len() < n {
-        // xorshift64*
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        let v = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.truncate(n);
-    out
+    let mut buf = vec![0u8; n];
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable for auth token generation");
+    buf
 }
 
 fn token_hash(token: &str) -> String {

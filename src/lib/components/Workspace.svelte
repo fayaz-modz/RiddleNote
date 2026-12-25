@@ -128,7 +128,12 @@
     getPeerDisplayName,
     onlinePeerCount,
     openShareDialog,
+    decidePendingDeleteV2,
     refreshCollabState,
+    refreshSyncV2,
+    refreshSyncV2Versions,
+    restoreVersionV2,
+    syncNowV2,
     respondCollabJoin,
     respondDeleteNotice,
     restoreRejectedDelete,
@@ -1724,6 +1729,26 @@
         if (event.payload) setSyncStatus(event.payload);
       }
     );
+    unlistenSyncV2Window = await listen<{ vaultPath?: string; syncedPeers?: number }>(
+      "sync-v2-window-complete",
+      (event) => {
+        const vp = event.payload?.vaultPath || vaultPath;
+        if (vp) {
+          void refreshSyncV2(vp);
+          void refreshSyncV2Versions(vp);
+        }
+      }
+    );
+    unlistenDbSynced = await listen<{ vaultPath?: string; relPath?: string }>(
+      "db-synced",
+      (event) => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("riddlenote:db-synced", { detail: event.payload })
+          );
+        }
+      }
+    );
     await index.load(vaultPath, entries);
     await restoreLayout();
     workspaceRestored = true;
@@ -1740,6 +1765,13 @@
       [relPath]: !expandedDirs[relPath],
     };
   }
+
+  $effect(() => {
+    if (syncPopoverOpen && vaultPath) {
+      void refreshSyncV2(vaultPath);
+      void refreshSyncV2Versions(vaultPath);
+    }
+  });
 
   $effect(() => {
     const path = activeNotePath ?? "";
@@ -1941,6 +1973,9 @@
   let unlistenCollabJoin: (() => void) | null = null;
   let unlistenCollabSync: (() => void) | null = null;
   let unlistenCollabStatus: (() => void) | null = null;
+  let unlistenSyncV2Window: (() => void) | null = null;
+  let unlistenDbSynced: (() => void) | null = null;
+  let showV2Backups = $state(false);
   let backButtonListener: Awaited<ReturnType<typeof onBackButtonPress>> | null =
     null;
 
@@ -1981,6 +2016,10 @@
     unlistenCollabSync = null;
     unlistenCollabStatus?.();
     unlistenCollabStatus = null;
+    unlistenSyncV2Window?.();
+    unlistenSyncV2Window = null;
+    unlistenDbSynced?.();
+    unlistenDbSynced = null;
     clearPresence();
     clearVaultFonts();
     clearVaultThemesAndSnippets();
@@ -5134,36 +5173,101 @@
         {/each}
       </div>
     {/if}
+    {#if collabStore.syncV2}
+      <div class="rn-note-path">
+        {collabStore.syncV2.liveFiles} files indexed · sync v2
+      </div>
+    {/if}
     {#if total > 0}
       <div class="rn-note-path">{online}/{total} peers online</div>
     {/if}
-    {#if collabStore.shares.length > 0}
-      <Button
-        class="rn-btn-neutral"
-        data-rn-variant="neutral"
-        disabled={collabStore.syncing}
-        onclick={async () => {
-          for (const share of collabStore.shares) {
-            try {
-              await syncCollabShare(vaultPath, share.id);
-            } catch {
-              // Error toast & status already surfaced by syncCollabShare.
-            }
-          }
-          await refreshTree();
-          await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
-        }}
-      >
-        <ArrowsClockwise size={13} class={collabStore.syncing ? "rn-spin" : ""} />
-        <span>
-          {effectiveState === "indexing"
-            ? "Indexing…"
-            : collabStore.syncing
-              ? "Syncing…"
-              : "Sync now"}
-        </span>
-      </Button>
+    {#if collabStore.syncV2Errors.length > 0 && (!last || last.errors.length === 0)}
+      <div class="rn-note-path" style="color: var(--rn-red, #dc2626); word-break: break-word;">
+        {#each collabStore.syncV2Errors.slice(0, 3) as err}
+          <div>{err}</div>
+        {/each}
+      </div>
     {/if}
+    {#if collabStore.syncV2 && collabStore.syncV2.pendingItems.length > 0}
+      <div class="rn-note-path" style="margin-top: 0.25rem; font-weight: 600;">
+        Pending approvals ({collabStore.syncV2.pendingItems.length})
+      </div>
+      {#each collabStore.syncV2.pendingItems.slice(0, 4) as item (item.id)}
+        <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
+          <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+            {(() => { try { return JSON.parse(item.payload_json)?.relPath || item.file_id.slice(0, 12); } catch { return item.file_id.slice(0, 12); } })()}
+          </span>
+          <div class="rn-row" style="gap: 0.25rem;">
+            <Button
+              size="sm"
+              class="rn-btn-neutral"
+              onclick={async () => {
+                await decidePendingDeleteV2(vaultPath, item.file_id, true);
+                await refreshTree();
+              }}
+            >Delete</Button>
+            <Button
+              size="sm"
+              class="rn-btn-neutral"
+              onclick={async () => {
+                await decidePendingDeleteV2(vaultPath, item.file_id, false);
+                await refreshTree();
+              }}
+            >Keep</Button>
+          </div>
+        </div>
+      {/each}
+    {/if}
+    {#if collabStore.syncV2Versions.length > 0}
+      <button
+        type="button"
+        class="rn-note-path"
+        style="text-align: left; background: none; border: none; padding: 0; cursor: pointer; text-decoration: underline;"
+        onclick={() => { showV2Backups = !showV2Backups; }}
+      >
+        {showV2Backups ? "Hide" : "Show"} recent backups ({collabStore.syncV2Versions.length})
+      </button>
+      {#if showV2Backups}
+        {#each collabStore.syncV2Versions.slice(0, 5) as ver (ver.version_id)}
+          <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
+            <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title={ver.orig_path}>
+              {ver.orig_path}
+            </span>
+            <Button
+              size="sm"
+              class="rn-btn-neutral"
+              onclick={async () => {
+                await restoreVersionV2(vaultPath, ver.version_id);
+                await refreshTree();
+              }}
+            >Restore</Button>
+          </div>
+        {/each}
+      {/if}
+    {/if}
+    <Button
+      class="rn-btn-neutral"
+      data-rn-variant="neutral"
+      disabled={collabStore.syncing}
+      onclick={async () => {
+        try {
+          await syncNowV2(vaultPath);
+        } catch {
+          // Error toast & status already surfaced by syncNowV2.
+        }
+        await refreshTree();
+        await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
+      }}
+    >
+      <ArrowsClockwise size={13} class={collabStore.syncing ? "rn-spin" : ""} />
+      <span>
+        {effectiveState === "indexing"
+          ? "Indexing…"
+          : collabStore.syncing
+            ? "Syncing…"
+            : "Sync now"}
+      </span>
+    </Button>
   </PopoverContent>
 </Popover>
 

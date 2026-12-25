@@ -21,6 +21,7 @@ typst-assets = { version = "0.15.1", features = ["fonts"] }
 
 [dependencies]
 rn-core = { path = "../crates/rn-core" }
+rn-sync = { path = "../crates/rn-sync" }
 # Unified `riddlenote` binary: `serve`/`token`/`password` dispatch into the
 # daemon CLI and `mcp` into the stdio shim (also shipped standalone).
 rn-daemon = { path = "../crates/rn-daemon" }
@@ -48,7 +49,6 @@ futures-lite = "2.7.0"
 rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
 hayro = "0.10.0"
 lopdf = "0.48.0"
-iroh-docs = "0.101.0"
 sqlparser = "0.64.0"
 typst = "0.15.1"
 typst-layout = "0.15.1"

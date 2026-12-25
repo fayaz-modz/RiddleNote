@@ -17,6 +17,7 @@ use rn_core::SyncHooks;
 
 use crate::auth::AuthStore;
 use crate::logstore::LogStore;
+use crate::sync_ipc::SyncV2Registry;
 
 pub type EventBus = broadcast::Sender<(String, Value)>;
 
@@ -27,6 +28,7 @@ pub struct DaemonState {
     pub db_pool: DatabasePool,
     pub plugin_pool: Arc<PluginDbPool>,
     pub engine: CollabEngine,
+    pub sync_v2: SyncV2Registry,
     pub watcher: Arc<VaultWatcher>,
     pub sink: Arc<dyn VaultEventSink>,
     pub index_sink: Option<IndexEventSink>,

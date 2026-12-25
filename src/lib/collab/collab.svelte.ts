@@ -15,6 +15,18 @@ import {
   collabSetOpenFile,
   collabSyncNow,
 } from "$lib/api/collab";
+import {
+  syncV2ApproveDelete,
+  syncV2ListVersions,
+  syncV2RejectDelete,
+  syncV2RestoreVersion,
+  syncV2RunBgWindow,
+  syncV2Scan,
+  syncV2Status,
+  syncV2SyncPeer,
+  type SyncV2Status,
+  type SyncV2VersionRecord,
+} from "$lib/api/syncV2";
 import { resolveVaultRelPath } from "$lib/markdown/htmlUtils";
 import { pushPluginNotification } from "$lib/plugins/notifications.svelte";
 import type {
@@ -83,6 +95,9 @@ export const collabStore = $state<{
     peersContacted: number;
   } | null;
   status: string;
+  syncV2: SyncV2Status | null;
+  syncV2Versions: SyncV2VersionRecord[];
+  syncV2Errors: string[];
   dialogRequest: ShareDialogRequest | null;
 }>({
   localNodeId: "",
@@ -107,6 +122,9 @@ export const collabStore = $state<{
   },
   lastSyncResult: null,
   status: "",
+  syncV2: null,
+  syncV2Versions: [],
+  syncV2Errors: [],
   dialogRequest: null,
 });
 
@@ -240,6 +258,7 @@ export async function refreshCollabState(
   try {
     const res = await collabGetState(vaultPath, deviceName, avatarId);
     applyState(res);
+    void refreshSyncV2(vaultPath);
     return Boolean(res.localNodeId);
   } catch (err) {
     collabStore.status = `Collab init: ${String(err)}`;
@@ -417,10 +436,171 @@ export function parseInviteLink(
   }
 }
 
+export async function refreshSyncV2(vaultPath: string): Promise<SyncV2Status | null> {
+  if (!vaultPath) return null;
+  try {
+    const status = await syncV2Status(vaultPath);
+    collabStore.syncV2 = status;
+    return status;
+  } catch {
+    return null;
+  }
+}
+
+export async function scanSyncV2(vaultPath: string) {
+  if (!vaultPath) return null;
+  const counts = await syncV2Scan(vaultPath);
+  void refreshSyncV2(vaultPath);
+  return counts;
+}
+
+export async function syncPeerV2(
+  vaultPath: string,
+  peerId: string,
+  shareId?: string
+) {
+  const res = await syncV2SyncPeer(vaultPath, peerId, shareId);
+  void refreshSyncV2(vaultPath);
+  return res;
+}
+
+export async function runSyncV2Window() {
+  const res = await syncV2RunBgWindow();
+  if (res.vaultPath) {
+    void refreshSyncV2(res.vaultPath);
+  }
+  return res;
+}
+
+export async function refreshSyncV2Versions(
+  vaultPath: string,
+  limit = 20
+): Promise<SyncV2VersionRecord[]> {
+  if (!vaultPath) return [];
+  try {
+    const versions = await syncV2ListVersions(vaultPath, limit);
+    collabStore.syncV2Versions = versions;
+    return versions;
+  } catch {
+    return [];
+  }
+}
+
+export async function restoreVersionV2(
+  vaultPath: string,
+  versionId: string,
+  targetRelPath?: string
+) {
+  const res = await syncV2RestoreVersion(vaultPath, versionId, targetRelPath);
+  if (res.status === "error") {
+    pushPluginNotification("collab", res.message, {
+      title: "Restore failed",
+      kind: "error",
+      durationMs: 5000,
+    });
+  } else {
+    pushPluginNotification("collab", "Backup restored cleanly", {
+      title: "Version restored",
+      kind: "info",
+      durationMs: 3500,
+    });
+  }
+  await refreshSyncV2(vaultPath);
+  await refreshSyncV2Versions(vaultPath);
+  return res;
+}
+
+export async function decidePendingDeleteV2(
+  vaultPath: string,
+  fileId: string,
+  accept: boolean
+) {
+  const res = accept
+    ? await syncV2ApproveDelete(vaultPath, fileId)
+    : await syncV2RejectDelete(vaultPath, fileId);
+  await refreshSyncV2(vaultPath);
+  await refreshSyncV2Versions(vaultPath);
+  return res;
+}
+
+/** Reindex the active vault and sync all trusted/share peers via `rn-sync` v2. */
+export async function syncNowV2(vaultPath: string) {
+  collabStore.syncing = true;
+  collabStore.syncV2Errors = [];
+  try {
+    const win = await syncV2RunBgWindow();
+    const errors = win.errors ?? [];
+    collabStore.syncV2Errors = errors;
+    collabStore.lastSyncResult = {
+      at: Date.now(),
+      updatedFiles: [],
+      pushedFiles: [],
+      mergedFiles: [],
+      conflictFiles: [],
+      errors,
+      peersContacted: win.syncedPeers ?? 0,
+    };
+    if (errors.length > 0) {
+      collabStore.status =
+        (win.syncedPeers ?? 0) === 0
+          ? `Sync error: ${errors[0]}`
+          : `Sync warning (${errors.length}): ${errors[0]}`;
+      pushPluginNotification("collab", errors[0], {
+        title: `Sync error (${errors.length})`,
+        kind: "error",
+        durationMs: 6000,
+      });
+    } else {
+      const idx = win.totalIndexed ?? 0;
+      const peers = win.syncedPeers ?? 0;
+      collabStore.status = `Indexed ${idx} files · synced ${peers} peer${peers === 1 ? "" : "s"}`;
+    }
+    if (vaultPath) {
+      await refreshSyncV2(vaultPath);
+      await refreshSyncV2Versions(vaultPath);
+    }
+    return win;
+  } catch (err) {
+    const msg = String(err);
+    collabStore.syncV2Errors = [msg];
+    collabStore.status = `Sync failed: ${msg}`;
+    collabStore.syncStatus = {
+      state: "error",
+      bytesPerSec: 0,
+      completedFiles: 0,
+      totalFiles: 0,
+      message: msg,
+    };
+    pushPluginNotification("collab", msg, {
+      title: "Sync failed",
+      kind: "error",
+      durationMs: 6000,
+    });
+    throw err;
+  } finally {
+    collabStore.syncing = false;
+  }
+}
+
 export async function syncCollabShare(vaultPath: string, shareId: string) {
   collabStore.syncing = true;
   try {
-    const res = await collabSyncNow(vaultPath, shareId);
+    const win = await syncNowV2(vaultPath);
+    const res = await collabSyncNow(vaultPath, shareId).catch(() => ({
+      updatedFiles: [] as string[],
+      pushedFiles: [] as string[],
+      mergedFiles: [] as string[],
+      conflictFiles: [] as string[],
+      errors: [] as string[],
+      peersContacted: win.syncedPeers ?? 0,
+    }));
+    const v2Errors = win.errors ?? [];
+    if (v2Errors.length > 0 && (!res.errors || res.errors.length === 0)) {
+      res.errors = v2Errors;
+    }
+    if ((win.syncedPeers ?? 0) > (res.peersContacted ?? 0)) {
+      res.peersContacted = win.syncedPeers ?? 0;
+    }
     const updated = res.updatedFiles ?? [];
     const pushed = res.pushedFiles ?? [];
     const merged = res.mergedFiles ?? [];

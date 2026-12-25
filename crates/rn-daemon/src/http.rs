@@ -1253,6 +1253,108 @@ async fn sync_restore_rejected_delete(
     Ok(Json(serde_json::to_value(r).unwrap_or(JsonValue::Null)))
 }
 
+
+// ---- sync v2 (rn-sync: riddlenote/sync/2 + single-owner index.db + RealDbSyncBackend) ----
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncV2VaultQuery {
+    vault_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncV2VaultBody {
+    vault_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncV2IpcBody {
+    vault_path: String,
+    request: rn_sync::ipc::IpcRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncV2PeerBody {
+    vault_path: String,
+    peer_id: String,
+    share_id: Option<String>,
+}
+
+async fn sync_v2_status(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+    Query(q): Query<SyncV2VaultQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "read")?;
+    let v = state
+        .sync_v2
+        .status_json(
+            &state.paths.data_dir,
+            std::path::Path::new(&q.vault_path),
+            state.db_pool.clone(),
+        )
+        .await?;
+    Ok(Json(v))
+}
+
+async fn sync_v2_scan(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<SyncV2VaultBody>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "write")?;
+    let v = state
+        .sync_v2
+        .rescan(
+            &state.paths.data_dir,
+            std::path::Path::new(&body.vault_path),
+            state.db_pool.clone(),
+        )
+        .await?;
+    Ok(Json(v))
+}
+
+async fn sync_v2_ipc(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<SyncV2IpcBody>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "write")?;
+    let resp = state
+        .sync_v2
+        .dispatch_ipc(
+            &state.paths.data_dir,
+            std::path::Path::new(&body.vault_path),
+            state.db_pool.clone(),
+            body.request,
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(resp).unwrap_or(JsonValue::Null)))
+}
+
+async fn sync_v2_sync_peer(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<SyncV2PeerBody>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "write")?;
+    let share_id = body.share_id.as_deref().unwrap_or("default");
+    let v = state
+        .sync_v2
+        .sync_peer(
+            &state.paths.data_dir,
+            std::path::Path::new(&body.vault_path),
+            state.db_pool.clone(),
+            &body.peer_id,
+            share_id,
+        )
+        .await?;
+    Ok(Json(v))
+}
+
 // ---- dashboard / admin handlers ----
 
 #[derive(Deserialize)]
@@ -1461,6 +1563,10 @@ pub fn protected_routes() -> Router<DaemonState> {
         .route("/v1/sync/remove-trusted-device", post(sync_remove_trusted))
         .route("/v1/sync/respond-delete-notice", post(sync_respond_delete_notice))
         .route("/v1/sync/restore-rejected-delete", post(sync_restore_rejected_delete))
+        .route("/v2/sync/status", get(sync_v2_status))
+        .route("/v2/sync/scan", post(sync_v2_scan))
+        .route("/v2/sync/ipc", post(sync_v2_ipc))
+        .route("/v2/sync/peer/sync", post(sync_v2_sync_peer))
         .route("/v1/events", get(events_ws))
         .route("/v1/admin/status", get(admin_status))
         .route("/v1/admin/logs", get(admin_logs).delete(admin_clear_logs))

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::crdt::{apply_updates, doc_full_state, new_device_doc};
-use super::tombstones::path_matches_delete;
+use super::paths::path_matches_delete;
 
 pub type DocKey = (String, String, String);
 

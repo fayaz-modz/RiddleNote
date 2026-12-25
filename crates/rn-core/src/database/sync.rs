@@ -74,7 +74,7 @@ impl Database {
         Ok(rows)
     }
 
-    fn merge_frontier(&self, vec: &BTreeMap<String, i64>) -> DbResult<()> {
+    pub fn merge_frontier(&self, vec: &BTreeMap<String, i64>) -> DbResult<()> {
         for (origin, seq) in vec {
             self.conn.execute(
                 "INSERT INTO _rn_frontier(origin,seq) VALUES(?1,?2) \
@@ -276,7 +276,7 @@ impl Database {
         })
     }
 
-    fn import_schema(&mut self, manifest: &Manifest) -> DbResult<()> {
+    pub fn import_schema(&mut self, manifest: &Manifest) -> DbResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let res = (|| -> DbResult<()> {
             for t in &manifest.tables {
@@ -406,7 +406,7 @@ impl Database {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM _rn_changed", [], |r| r.get(0))?)
     }
 
-    fn changed_row_keys(&self, from_vec: &BTreeMap<String, i64>) -> DbResult<Vec<(String, String)>> {
+    pub fn changed_row_keys(&self, from_vec: &BTreeMap<String, i64>) -> DbResult<Vec<(String, String)>> {
         let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
         for (origin, fseq) in self.frontier()? {
             let want = from_vec.get(&origin).copied().unwrap_or(0);

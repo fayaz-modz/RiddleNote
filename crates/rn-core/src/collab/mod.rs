@@ -1,14 +1,10 @@
 pub mod crdt;
-pub mod db_sync;
 pub(crate) mod doc_registry;
 pub mod docs_sync;
 pub mod host;
-pub mod json_crdt;
 pub mod paths;
-pub mod reconcile;
 pub mod scheduler;
 pub mod store;
-pub(crate) mod tombstones;
 pub mod types;
 mod commands;
 mod commands_peers;
@@ -18,7 +14,6 @@ mod wire;
 
 pub use commands::*;
 pub use commands_peers::*;
-pub use db_sync::notify_db_ops;
 pub use paths::*;
 pub use store::*;
 pub use types::*;
@@ -31,7 +26,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
 use self::host::CollabHost;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -47,6 +41,35 @@ use tokio::sync::{Mutex, RwLock};
 
 const DOCS_DIR_NAME: &str = "iroh_docs";
 const BLOBS_DIR_NAME: &str = "iroh_blobs";
+
+pub const SYNC_V2_ALPN: &[u8] = b"riddlenote/sync/2";
+
+pub type SyncV2AcceptFn = Arc<
+    dyn Fn(Connection) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub(crate) struct SyncV2BridgeHandler {
+    pub slot: Arc<std::sync::RwLock<Option<SyncV2AcceptFn>>>,
+}
+
+impl std::fmt::Debug for SyncV2BridgeHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncV2BridgeHandler").finish()
+    }
+}
+
+impl iroh::protocol::ProtocolHandler for SyncV2BridgeHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+        let handler = self.slot.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = handler {
+            cb(connection).await;
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct IrohNode {
     pub endpoint: Endpoint,
@@ -68,6 +91,23 @@ impl std::fmt::Debug for CollabEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CollabEngine").finish()
     }
+}
+
+impl CollabEngine {
+    /// Ensure the shared `iroh_secret.key` endpoint is booted and return a clone of it
+    /// so `rn-sync` v2 can share the exact same QUIC endpoint and peer NodeId.
+    pub async fn shared_endpoint(&self, host: &Arc<dyn host::CollabHost>) -> Result<Endpoint, String> {
+        let node = self.ensure_node(host).await?;
+        Ok(node.endpoint.clone())
+    }
+
+    /// Register the `riddlenote/sync/2` QUIC accept callback on `CollabEngine`'s shared `Router`.
+    pub fn register_sync_v2_handler(&self, handler: SyncV2AcceptFn) {
+        if let Ok(mut guard) = self.inner.sync_v2_handler.write() {
+            *guard = Some(handler);
+        }
+    }
+
 }
 
 pub(crate) struct PreviewSlot {
@@ -118,6 +158,7 @@ pub(crate) struct CollabEngineInner {
     pub pending_sync: Mutex<HashSet<(String, String)>>,
     pub loop_started: AtomicBool,
     pub sync_now_depth: AtomicUsize,
+    pub sync_v2_handler: Arc<std::sync::RwLock<Option<SyncV2AcceptFn>>>,
 }
 
 impl Default for CollabEngineInner {
@@ -156,6 +197,7 @@ impl Default for CollabEngineInner {
             pending_sync: Mutex::new(HashSet::new()),
             loop_started: AtomicBool::new(false),
             sync_now_depth: AtomicUsize::new(0),
+            sync_v2_handler: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 }
@@ -273,15 +315,30 @@ pub(super) fn load_or_create_secret_key_in(dir: &std::path::Path) -> Result<Secr
         }
     }
     let mut seed = [0u8; 32];
-    let mut rng_hash = blake3::Hasher::new();
-    rng_hash.update(&now_unix_secs().to_le_bytes());
-    rng_hash.update(&std::process::id().to_le_bytes());
-    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        rng_hash.update(&d.subsec_nanos().to_le_bytes());
-    }
-    seed.copy_from_slice(rng_hash.finalize().as_bytes());
+    getrandom::getrandom(&mut seed)
+        .map_err(|e| format!("OS CSPRNG failed while generating device key: {e}"))?;
     let key = SecretKey::from_bytes(&seed);
-    fs::write(&key_path, key.to_bytes()).map_err(|e| e.to_string())?;
+    let tmp_path = dir.join(format!("iroh_secret.key.{}.tmp", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&key.to_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp_path, &key_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        e.to_string()
+    })?;
     Ok(key)
 }
 
@@ -586,182 +643,4 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reconcile_share_doc_with_host_works_without_tauri_app() {
-        use crate::collab::host::MemoryCollabHost;
-        let base = std::env::temp_dir().join(format!("rn-rec-test-{}", now_unix_secs()));
-        let _ = fs::remove_dir_all(&base);
-        let data_dir = base.join("app_data");
-        let vault_dir = base.join("vault");
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&vault_dir).unwrap();
-        fs::write(vault_dir.join("note.md"), "# Hello\nWorld\n").unwrap();
-
-        let host: Arc<dyn super::host::CollabHost> = Arc::new(MemoryCollabHost::new(data_dir));
-        let engine = CollabEngine::default();
-        let node = engine.ensure_node_with_host(&host).await.unwrap();
-        let vp = vault_dir.to_string_lossy().to_string();
-
-        let share = ShareEntry {
-            id: "share-1".to_string(),
-            name: "Vault".to_string(),
-            scope: ShareScope::Vault,
-            target_path: String::new(),
-            local_root: String::new(),
-            owner_node_id: node.node_id_str.clone(),
-            owner_name: "Test Device".to_string(),
-            owner_author_id: node.my_author.to_string(),
-            namespace_id: String::new(),
-            doc_ticket: String::new(),
-            peers: Vec::new(),
-            topic_id: "00".repeat(32),
-            share_media: false,
-            created_at: now_unix_secs(),
-        };
-        save_collab_file(
-            &vp,
-            &CollabFileState {
-                shares: vec![share],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let res = engine
-            .reconcile_share_doc_with_host(&host, &vp, "share-1")
-            .await
-            .expect("reconcile_share_doc_with_host");
-        assert!(res.pushed_files.iter().any(|p| p == "note.md"));
-        assert!(res.errors.is_empty());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_tombstone_prevents_respawn_until_entries_cleared() {
-        use crate::collab::docs_sync::{
-            add_local_delete_tombstone_acked, add_local_delete_tombstone_tracked,
-            apply_delete_ack_to_tombstones, DeleteAckOutcome, PREFIX_CRDT,
-        };
-        use crate::collab::host::MemoryCollabHost;
-
-        let base = std::env::temp_dir().join(format!("rn-del-respawn-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let data_dir = base.join("app_data");
-        let vault_dir = base.join("vault");
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&vault_dir).unwrap();
-        let note_path = vault_dir.join("note.md");
-        fs::write(&note_path, "# Secret\n").unwrap();
-
-        let host: Arc<dyn super::host::CollabHost> = Arc::new(MemoryCollabHost::new(data_dir));
-        let engine = CollabEngine::default();
-        let node = engine.ensure_node_with_host(&host).await.unwrap();
-        let vp = vault_dir.to_string_lossy().to_string();
-
-        let share = ShareEntry {
-            id: "share-del".to_string(),
-            name: "Vault".to_string(),
-            scope: ShareScope::Vault,
-            target_path: String::new(),
-            local_root: String::new(),
-            owner_node_id: node.node_id_str.clone(),
-            owner_name: "Device A".to_string(),
-            owner_author_id: node.my_author.to_string(),
-            namespace_id: String::new(),
-            doc_ticket: String::new(),
-            peers: vec![SharePeerPermission {
-                node_id: "peer-b".to_string(),
-                name: "Device B".to_string(),
-                role: "editor".to_string(),
-                allowed_paths: Vec::new(),
-            }],
-            topic_id: "11".repeat(32),
-            share_media: false,
-            created_at: now_unix_secs(),
-        };
-        save_collab_file(
-            &vp,
-            &CollabFileState {
-                shares: vec![share],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        // Push note.md to iroh-docs.
-        let res = engine
-            .reconcile_share_doc_with_host(&host, &vp, "share-del")
-            .await
-            .unwrap();
-        assert!(res.pushed_files.contains(&"note.md".to_string()));
-
-        // Simulate local delete while crdt/note.md is STILL in iroh-docs.
-        fs::remove_file(&note_path).unwrap();
-        let mut st = load_docs_sync_state(&vp);
-        add_local_delete_tombstone_tracked(
-            &mut st,
-            "del-1",
-            "share-del",
-            "note.md",
-            false,
-            now_unix_secs(),
-            vec!["peer-b".to_string()],
-        );
-        save_docs_sync_state(&vp, &st);
-        engine
-            .forget_local_deleted_paths(&vp, "share-del", "note.md", false)
-            .await;
-
-        // Reconcile while Pending: must NOT respawn.
-        engine
-            .reconcile_share_doc_with_host(&host, &vp, "share-del")
-            .await
-            .unwrap();
-        assert!(!note_path.exists(), "note.md respawned while tombstone Pending");
-
-        // Peer B accepts before doc.del replicates: tombstone becomes Acked, still must NOT respawn.
-        let mut st = load_docs_sync_state(&vp);
-        let ack = DocDeleteAck {
-            op_id: "del-1".to_string(),
-            share_id: "share-del".to_string(),
-            rel_path: "note.md".to_string(),
-            is_dir: false,
-            peer_node_id: "peer-b".to_string(),
-            peer_name: "Device B".to_string(),
-            peer_avatar_id: String::new(),
-            accepted: true,
-            created_at: now_unix_secs(),
-        };
-        assert_eq!(apply_delete_ack_to_tombstones(&mut st, &ack), DeleteAckOutcome::GcDeleted);
-        save_docs_sync_state(&vp, &st);
-
-        engine
-            .reconcile_share_doc_with_host(&host, &vp, "share-del")
-            .await
-            .unwrap();
-        assert!(!note_path.exists(), "note.md respawned while tombstone Acked with entry still present");
-        let st = load_docs_sync_state(&vp);
-        assert_eq!(st.local_delete_tombstones.len(), 1, "tombstone GC'd prematurely while crdt/note.md still in doc");
-
-        // Once crdt/note.md is deleted from iroh-docs, reconcile GCs the tombstone cleanly.
-        let (doc, _) = engine.ensure_share_doc_with_host(&host, &vp, "share-del").await.unwrap();
-        doc.del(node.my_author, format!("{PREFIX_CRDT}note.md").into_bytes())
-            .await
-            .unwrap();
-        engine
-            .reconcile_share_doc_with_host(&host, &vp, "share-del")
-            .await
-            .unwrap();
-        assert!(!note_path.exists(), "note.md respawned after entry deletion");
-        let st = load_docs_sync_state(&vp);
-        assert!(st.local_delete_tombstones.is_empty(), "Acked tombstone should be GC'd once doc is clean");
-
-        // Also test Device B's 2-peer accept tombstone helper.
-        let mut st_b = DocsSyncLocalState::default();
-        add_local_delete_tombstone_acked(&mut st_b, "del-2", "share-del", "other.md", false, now_unix_secs());
-        assert_eq!(st_b.local_delete_tombstones[0].status, DeleteTombstoneStatus::Acked);
-
-        let _ = fs::remove_dir_all(&base);
-    }
 }

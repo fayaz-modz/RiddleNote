@@ -63,6 +63,7 @@ pub fn run() {
         })
         .manage(std::sync::Arc::new(rn_core::vault::VaultWatcher::default()))
         .manage(rn_core::collab::CollabEngine::default())
+        .manage(rn_daemon::SyncV2Registry::default())
         .manage(rn_core::database::DatabasePool::default())
         .manage(std::sync::Arc::new(rn_core::plugin_db::PluginDbPool::default()))
         .manage(commands::EmbeddedDaemon::default())
@@ -143,6 +144,11 @@ pub fn run() {
             commands::collab_respond_delete_notice,
             commands::collab_restore_rejected_delete,
             commands::collab_dismiss_rejected_delete,
+            commands::sync_v2_status,
+            commands::sync_v2_scan,
+            commands::sync_v2_ipc,
+            commands::sync_v2_sync_peer,
+            commands::sync_v2_run_bg_window,
             commands::db_create,
             commands::db_open,
             commands::db_add_table,

@@ -424,7 +424,7 @@ export function buildSandboxedHtmlSrcdoc(
   rawHtml: string,
   allowJs: boolean,
   frameId?: string,
-  opts?: { relPath?: string; notebookId?: string; jsPreamble?: string }
+  opts?: { relPath?: string; notebookId?: string; jsPreamble?: string; autoHeight?: boolean }
 ): { srcdoc: string; hadBlockedJs: boolean } {
   const { html: cleanHtml, hadBlockedJs } = allowJs
     ? { html: rawHtml, hadBlockedJs: false }
@@ -457,7 +457,7 @@ export function buildSandboxedHtmlSrcdoc(
       : "";
 
   const resizeScript =
-    allowJs && frameId
+    allowJs && frameId && opts?.autoHeight !== false
       ? `<script>(function(){var id=${JSON.stringify(frameId)};function send(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);parent.postMessage({type:"rn-iframe-height",id:id,height:h},"*");}if(window.ResizeObserver){new ResizeObserver(send).observe(document.documentElement);}window.addEventListener("load",send);setTimeout(send,30);send();})();<\/script>`
       : "";
 

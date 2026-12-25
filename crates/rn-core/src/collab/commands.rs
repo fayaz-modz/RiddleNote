@@ -11,7 +11,7 @@ use iroh::EndpointId;
 use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, StateVector, Transact};
 
-use super::json_crdt::is_json_rel_path;
+use super::paths::is_json_rel_path;
 use super::paths::*;
 use super::crdt;
 use super::store::*;
@@ -193,15 +193,6 @@ pub async fn collab_save_share(
             }
         }
     }
-
-    let eng_c = engine.inner.clone();
-    let app_c = host.clone();
-    let vp_c = vault_path.clone();
-    let sid_c = share.id.clone();
-    crate::spawn(async move {
-        let eng = CollabEngine { inner: eng_c };
-        let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
-    });
 
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
@@ -495,14 +486,6 @@ pub async fn collab_respond_join(
             }
         }
 
-        let eng_c = engine.inner.clone();
-        let app_c = host.clone();
-        let vp_c = vault_path.clone();
-        let sid_c = req_item.share_id.clone();
-        crate::spawn(async move {
-            let eng = CollabEngine { inner: eng_c };
-            let _ = eng.reconcile_share_doc(&app_c, &vp_c, &sid_c).await;
-        });
     } else {
         save_collab_file(&vault_path, &state)?;
     }
@@ -1179,10 +1162,6 @@ pub async fn collab_sync_now(
         }
     }
     local_res.peers_contacted = local_res.peers_contacted.max(acked_peers);
-
-    if local_res.errors.is_empty() {
-        engine.gc_share_databases(&host, &vault_path, &share_id).await;
-    }
 
     let total_done = local_res.updated_files.len()
         + local_res.pushed_files.len()

@@ -17,12 +17,12 @@ struct PooledDb {
     stamp: Option<FileStamp>,
 }
 
-/// Caches open `Database` handles by `(canonical_path, node_id)` and
+/// Caches open `Database` handles by `canonical_path` and
 /// automatically reopens a handle if the underlying file's size or mtime
 /// changed externally (e.g. after P2P sync).
 #[derive(Default)]
 struct DatabasePoolInner {
-    entries: Mutex<HashMap<(PathBuf, String), PooledDb>>,
+    entries: Mutex<HashMap<PathBuf, PooledDb>>,
 }
 
 /// Cloneable handle; clones share the same underlying cache.
@@ -48,8 +48,8 @@ impl DatabasePool {
         node_id: &str,
         f: impl FnOnce(&mut Database) -> DbResult<T>,
     ) -> Result<T, String> {
-        let key = (canonical_key(path), node_id.to_string());
-        let current_stamp = file_stamp(&key.0);
+        let key = canonical_key(path);
+        let current_stamp = file_stamp(&key);
         let mut guard = self.inner.entries.lock().map_err(|_| "DatabasePool poisoned".to_string())?;
 
         let stale = guard
@@ -89,18 +89,14 @@ impl DatabasePool {
             }
             Ok(out)
         })?;
-        if !ops_to_sync.is_empty() {
-            if let Some(hooks) = hooks {
-                crate::collab::notify_db_ops(&hooks.engine, &hooks.host, path, ops_to_sync);
-            }
-        }
+        let _ = (hooks, ops_to_sync); // .rdb sync is handled by rn-sync v2
         Ok(res)
     }
 
     pub fn evict(&self, path: &str) {
         let target = canonical_key(path);
         if let Ok(mut guard) = self.inner.entries.lock() {
-            guard.retain(|(p, _), _| p != &target);
+            guard.remove(&target);
         }
     }
 }
