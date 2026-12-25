@@ -1601,12 +1601,13 @@ impl CollabEngine {
         }
         save_docs_sync_state(vault_path, &local_sync_state);
 
-        let has_pending_deletes = local_sync_state.local_delete_tombstones.iter().any(|t| {
-            t.share_id == share.id
-                && t.status == crate::collab::types::DeleteTombstoneStatus::Pending
-                && !t.pending_peers.is_empty()
-        });
-        if !pushed_files.is_empty() || !applied_renames.is_empty() || has_pending_deletes {
+        // NOTE: do not start_sync merely because a delete tombstone is
+        // still Pending — that self-sustains: start_sync -> peer sync
+        // session -> subscription event -> reconcile -> start_sync...
+        // (~1s spin with zero changes). Delete ops already start_sync
+        // at publish time (`publish_delete_op`), and pushed files /
+        // renames from this round are the only real triggers here.
+        if !pushed_files.is_empty() || !applied_renames.is_empty() {
             let addrs = all_member_addrs(&share, &local_id);
             if !addrs.is_empty() {
                 if tokio::time::timeout(Duration::from_secs(5), doc.start_sync(addrs))
