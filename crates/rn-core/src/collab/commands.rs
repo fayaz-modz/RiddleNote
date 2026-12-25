@@ -138,11 +138,18 @@ pub async fn collab_save_share(
             share.owner_author_id = prev.owner_author_id.clone();
         }
         if share.owner_node_id == node.node_id_str {
+            let now = now_unix_secs();
             for old_p in &prev.peers {
                 if old_p.node_id != node.node_id_str
                     && !share.peers.iter().any(|np| np.node_id == old_p.node_id)
                 {
                     removed_peers.push(old_p.node_id.clone());
+                    share.removed_peers.retain(|t| t.node_id != old_p.node_id);
+                    share.removed_peers.push(RemovedPeerTombstone {
+                        node_id: old_p.node_id.clone(),
+                        removed_by: node.node_id_str.clone(),
+                        removed_at: now,
+                    });
                 }
             }
         } else {
@@ -161,12 +168,6 @@ pub async fn collab_save_share(
     save_collab_file(&vault_path, &state)?;
 
     if share.owner_node_id == node.node_id_str {
-        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &share.id).await {
-            let _ = engine
-                .publish_members_manifest(&doc, node.my_author, &updated_share)
-                .await;
-            let _ = engine.ensure_topic_sender(&host, &updated_share).await;
-        }
         for peer_id in removed_peers {
             if let Ok(peer_ep) = peer_id.parse::<EndpointId>() {
                 let node_c = node.clone();
@@ -180,18 +181,15 @@ pub async fn collab_save_share(
                 });
             }
         }
-    } else if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &share.id).await {
-        for peer in &added_peers {
-            let _ = engine
-                .publish_member_add(&doc, node.my_author, &updated_share.id, peer, &node.node_id_str)
-                .await;
-        }
-        if !added_peers.is_empty() {
-            let addrs = super::docs_sync::all_member_addrs(&updated_share, &node.node_id_str);
-            if !addrs.is_empty() {
-                let _ = doc.start_sync(addrs).await;
-            }
-        }
+    }
+    if share.owner_node_id == node.node_id_str || !added_peers.is_empty() {
+        let eng_g = engine.clone();
+        let host_g = host.clone();
+        let vp_g = vault_path.clone();
+        let sid_g = share.id.clone();
+        crate::spawn(async move {
+            let _ = eng_g.gossip_share_membership(&host_g, &vp_g, &sid_g).await;
+        });
     }
 
     let resp = engine
@@ -239,18 +237,7 @@ pub async fn collab_delete_share(
     state.incoming_offers.retain(|o| o.share_id != share_id);
     save_collab_file(&vault_path, &state)?;
 
-    engine
-        .inner
-        .iroh_docs
-        .lock()
-        .await
-        .remove(&(vault_path.clone(), share_id.clone()));
-    engine
-        .inner
-        .subscribed_docs
-        .lock()
-        .await
-        .remove(&(vault_path.clone(), share_id));
+
 
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
@@ -362,6 +349,7 @@ pub async fn collab_request_join(
     }
 
     save_collab_file(&vault_path, &state)?;
+    engine.wake_background_loop();
     let resp = engine
         .state_response_full(&vault_path, &node.node_id_str)
         .await?;
@@ -407,12 +395,23 @@ pub async fn collab_respond_join(
             &req_item.requester_name,
             "",
         );
+        let mut updated_share_opt: Option<ShareEntry> = None;
         if let Some(share) = state.shares.iter_mut().find(|s| s.id == req_item.share_id) {
-            if !share
+            share
+                .removed_peers
+                .retain(|t| t.node_id != req_item.requester_node_id);
+            let now = now_unix_secs();
+            if let Some(existing) = share
                 .peers
-                .iter()
-                .any(|p| p.node_id == req_item.requester_node_id)
+                .iter_mut()
+                .find(|p| p.node_id == req_item.requester_node_id)
             {
+                if !req_item.requester_name.is_empty() {
+                    existing.name = req_item.requester_name.clone();
+                }
+                existing.added_by = node.node_id_str.clone();
+                existing.updated_at = now;
+            } else {
                 share.peers.push(SharePeerPermission {
                     node_id: req_item.requester_node_id.clone(),
                     name: if req_item.requester_name.is_empty() {
@@ -422,61 +421,47 @@ pub async fn collab_respond_join(
                     },
                     role: "editor".to_string(),
                     allowed_paths: Vec::new(),
+                    added_by: node.node_id_str.clone(),
+                    updated_at: now,
                 });
             }
+            updated_share_opt = Some(share.clone());
         }
         save_collab_file(&vault_path, &state)?;
 
-        if let Ok((doc, updated_share)) = engine
-            .ensure_share_doc(&host, &vault_path, &req_item.share_id)
-            .await
-        {
-            let is_owner = updated_share.owner_node_id == node.node_id_str
-                || updated_share.owner_node_id.is_empty();
-            if is_owner {
-                let _ = engine
-                    .publish_members_manifest(&doc, node.my_author, &updated_share)
-                    .await;
-            } else if let Some(added_peer) = updated_share
-                .peers
-                .iter()
-                .find(|p| p.node_id == req_item.requester_node_id)
+        // Always send JoinNotify directly from collab.json without depending on legacy iroh-docs.
+        // This guarantees delegated joins (B approving C while owner A is offline) succeed cleanly.
+        if let Some(updated_share) = updated_share_opt {
+            let true_owner_id = if updated_share.owner_node_id.is_empty() {
+                node.node_id_str.clone()
+            } else {
+                updated_share.owner_node_id.clone()
+            };
+            let full_peers =
+                super::peers_including_owner(&true_owner_id, &updated_share.owner_name, &updated_share.peers);
             {
-                let _ = engine
-                    .publish_member_add(
-                        &doc,
-                        node.my_author,
-                        &updated_share.id,
-                        added_peer,
-                        &node.node_id_str,
-                    )
-                    .await;
-                let addrs = super::docs_sync::all_member_addrs(&updated_share, &node.node_id_str);
-                if !addrs.is_empty() {
-                    let _ = doc.start_sync(addrs).await;
-                }
+                let eng_t = engine.clone();
+                let host_t = host.clone();
+                let share_t = updated_share.clone();
+                crate::spawn(async move {
+                    let _ = eng_t.ensure_topic_sender(&host_t, &share_t).await;
+                });
             }
-            let _ = engine.ensure_topic_sender(&host, &updated_share).await;
 
             if let Ok(peer_ep) = req_item.requester_node_id.parse::<EndpointId>() {
-                let true_owner_id = if updated_share.owner_node_id.is_empty() {
-                    node.node_id_str.clone()
-                } else {
-                    updated_share.owner_node_id.clone()
-                };
                 let notify = SyncWireRequest::JoinNotify {
                     share_id: updated_share.id.clone(),
                     share_name: updated_share.name.clone(),
                     scope: updated_share.scope.clone(),
                     target_path: updated_share.target_path.clone(),
                     topic_id: updated_share.topic_id.clone(),
-                    owner_node_id: true_owner_id,
+                    owner_node_id: true_owner_id.clone(),
                     owner_name: updated_share.owner_name.clone(),
                     sender_node_id: node.node_id_str.clone(),
                     namespace_id: updated_share.namespace_id.clone(),
                     doc_ticket: updated_share.doc_ticket.clone(),
                     owner_author_id: updated_share.owner_author_id.clone(),
-                    peers: updated_share.peers.clone(),
+                    peers: full_peers,
                 };
                 let node_c = node.clone();
                 crate::spawn(async move {
@@ -484,6 +469,17 @@ pub async fn collab_respond_join(
                         .await;
                 });
             }
+
+            // Best-effort v2 membership gossip to any other currently online peers on this share.
+            let eng_gossip = engine.clone();
+            let host_gossip = host.clone();
+            let vp_gossip = vault_path.clone();
+            let sid_gossip = updated_share.id.clone();
+            crate::spawn(async move {
+                let _ = eng_gossip
+                    .gossip_share_membership(&host_gossip, &vp_gossip, &sid_gossip)
+                    .await;
+            });
         }
 
     } else {
@@ -655,25 +651,12 @@ pub async fn collab_open_doc(
     let file_state = load_collab_file(&vault_path)?;
     let share = file_state.shares.iter().find(|s| s.id == share_id).cloned();
 
-    let mut iroh_doc_updates: Vec<Vec<u8>> = Vec::new();
+    let iroh_doc_updates: Vec<Vec<u8>> = Vec::new();
     let mut peer_updates: Vec<Vec<u8>> = Vec::new();
     let mut peer_had_doc = false;
 
     if let Some(ref s) = share {
         let _ = engine.ensure_topic_sender(&host, s).await;
-        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &share_id).await
-        {
-            iroh_doc_updates = engine
-                .authorized_crdt_updates_for_path(
-                    &host,
-                    &doc,
-                    &updated_share,
-                    node.my_author,
-                    &node.node_id_str,
-                    &clean_p,
-                )
-                .await;
-        }
 
         let peers = CollabEngine::peer_ids_for_share(s, &node.node_id_str);
         let my_sv = {

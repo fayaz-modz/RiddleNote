@@ -139,12 +139,24 @@ impl RealFs {
                 .strip_prefix(root)
                 .map_err(|e| SyncError::Io(e.to_string()))?;
             let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            if rel_str == ".riddlenote" || rel_str.starts_with(".riddlenote/") {
-                continue;
-            }
             let meta = fs::symlink_metadata(&path)?;
             let st = Self::metadata_to_stat(&meta);
             let is_dir = st.is_dir && !st.is_symlink;
+            if rel_str == ".riddlenote" || rel_str.starts_with(".riddlenote/") {
+                if is_dir {
+                    let recurse_allowed = rel_str == ".riddlenote"
+                        || rel_str == ".riddlenote/themes"
+                        || rel_str.starts_with(".riddlenote/themes/")
+                        || rel_str == ".riddlenote/snippets"
+                        || rel_str.starts_with(".riddlenote/snippets/");
+                    if recurse_allowed {
+                        Self::walk_dir_rec(root, &path, out)?;
+                    }
+                } else if crate::paths::is_allowed_riddlenote_sync_path(&rel_str) {
+                    out.push((rel_str, st));
+                }
+                continue;
+            }
             out.push((rel_str, st));
             if is_dir {
                 Self::walk_dir_rec(root, &path, out)?;
@@ -488,7 +500,9 @@ impl Fs for SimFs {
         let map = self.nodes.lock().unwrap();
         let mut out = Vec::new();
         for (path, node) in map.iter() {
-            if path == ".riddlenote" || path.starts_with(".riddlenote/") {
+            if (path == ".riddlenote" || path.starts_with(".riddlenote/"))
+                && !crate::paths::is_allowed_riddlenote_sync_path(path)
+            {
                 continue;
             }
             out.push((

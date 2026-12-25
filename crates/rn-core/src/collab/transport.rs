@@ -25,9 +25,6 @@ use futures_lite::StreamExt;
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobsProtocol;
-use iroh_docs::protocol::Docs;
 use iroh_gossip::api::{Event as GossipEvent, GossipSender};
 use iroh_gossip::net::Gossip;
 use tokio::sync::Mutex;
@@ -39,7 +36,7 @@ use super::types::*;
 use super::host::CollabHost;
 use super::{
     load_or_create_secret_key_in,
-    parse_topic_id, CollabEngine, IrohNode, SyncProtocolHandler, BLOBS_DIR_NAME, DOCS_DIR_NAME,
+    parse_topic_id, CollabEngine, IrohNode, SyncProtocolHandler,
 };
 
 impl CollabEngine {
@@ -79,10 +76,7 @@ impl CollabEngine {
         let app_data = host
             .app_data_dir()
             .map_err(|e| format!("Missing host data dir: {e}"))?;
-        let blobs_dir = app_data.join(BLOBS_DIR_NAME);
-        let docs_dir = app_data.join(DOCS_DIR_NAME);
-        fs::create_dir_all(&blobs_dir).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&docs_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&app_data).map_err(|e| e.to_string())?;
 
         let secret_key = load_or_create_secret_key_in(&app_data)?;
         let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
@@ -93,20 +87,6 @@ impl CollabEngine {
         let node_id_str = endpoint.id().to_string();
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
-        let fs_store = FsStore::load(&blobs_dir)
-            .await
-            .map_err(|e| format!("Failed to load iroh blob store: {e}"))?;
-        let blob_store: iroh_blobs::api::Store = fs_store.into();
-        let blobs_proto = BlobsProtocol::new(&blob_store, None);
-
-        let docs = Docs::persistent(docs_dir)
-            .spawn(endpoint.clone(), blob_store.clone(), gossip.clone())
-            .await
-            .map_err(|e| format!("Failed to start iroh-docs engine: {e}"))?;
-        let my_author = docs
-            .author_default()
-            .await
-            .map_err(|e| format!("Failed to load iroh-docs default author: {e}"))?;
 
         let sync_handler = SyncProtocolHandler {
             host: Some(host.clone()),
@@ -118,8 +98,6 @@ impl CollabEngine {
         };
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
-            .accept(iroh_blobs::ALPN, blobs_proto)
-            .accept(iroh_docs::ALPN, docs.clone())
             .accept(SYNC_ALPN, sync_handler)
             .accept(super::SYNC_V2_ALPN, sync_v2_bridge)
             .spawn();
@@ -128,9 +106,6 @@ impl CollabEngine {
             endpoint,
             secret_key,
             gossip,
-            blob_store,
-            docs,
-            my_author,
             _router: router,
             node_id_str,
         });

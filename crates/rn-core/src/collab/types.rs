@@ -14,7 +14,7 @@ pub enum ShareScope {
     File,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePeerPermission {
     pub node_id: String,
@@ -22,6 +22,20 @@ pub struct SharePeerPermission {
     pub role: String,
     #[serde(default)]
     pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub added_by: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedPeerTombstone {
+    pub node_id: String,
+    #[serde(default)]
+    pub removed_by: String,
+    #[serde(default)]
+    pub removed_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +64,8 @@ pub struct ShareEntry {
     pub doc_ticket: String,
     #[serde(default)]
     pub owner_author_id: String,
+    #[serde(default)]
+    pub removed_peers: Vec<RemovedPeerTombstone>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +397,17 @@ pub(crate) enum SyncWireRequest {
     SyncTrigger {
         share_id: String,
     },
+    SyncMembership {
+        share_id: String,
+        sender_node_id: String,
+        owner_node_id: String,
+        #[serde(default)]
+        owner_name: String,
+        #[serde(default)]
+        peers: Vec<SharePeerPermission>,
+        #[serde(default)]
+        removed_peers: Vec<RemovedPeerTombstone>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +453,16 @@ pub(crate) enum SyncWireResponse {
         ok: bool,
         #[serde(default)]
         errors: Vec<String>,
+    },
+    MembershipState {
+        share_id: String,
+        owner_node_id: String,
+        #[serde(default)]
+        owner_name: String,
+        #[serde(default)]
+        peers: Vec<SharePeerPermission>,
+        #[serde(default)]
+        removed_peers: Vec<RemovedPeerTombstone>,
     },
     Error {
         message: String,

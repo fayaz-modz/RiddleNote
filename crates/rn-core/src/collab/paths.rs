@@ -147,6 +147,7 @@ mod tests {
             topic_id: String::new(),
             share_media: false,
             created_at: 0,
+            removed_peers: Vec::new(),
         }
     }
 

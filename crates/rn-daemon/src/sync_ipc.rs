@@ -13,8 +13,8 @@ use rn_sync::ipc::{IpcDispatcher, IpcRequest, IpcResponse};
 use rn_sync::lock::VaultLock;
 use rn_sync::migrate::{migrate_from_legacy_docs_state, MigrationReport};
 use rn_sync::net::{
-    load_or_create_sync_secret_key, Endpoint, EndpointAddr, EndpointId, IrohSyncNode, PeerAccess,
-    SyncRoundStats,
+    load_or_create_sync_secret_key, route_incoming_connection, Endpoint, EndpointAddr, EndpointId,
+    IrohSyncNode, PeerAccess, SyncRoundStats, SyncV2AcceptFn,
 };
 use rn_sync::proto::PeerRole;
 use rn_sync::scanner::ScanSummary;
@@ -278,7 +278,9 @@ impl LiveVaultHost {
             return;
         }
         let mut map: HashMap<String, PeerAccess> = HashMap::new();
+        let mut full_vault_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
         for share in &collab.shares {
+            let is_vault_scope = matches!(share.scope, rn_core::collab::ShareScope::Vault);
             let scope_prefix = match share.scope {
                 rn_core::collab::ShareScope::Vault => String::new(),
                 rn_core::collab::ShareScope::Folder | rn_core::collab::ShareScope::File => {
@@ -298,7 +300,13 @@ impl LiveVaultHost {
                         allowed_prefixes: Vec::new(),
                     });
                 entry.role = PeerRole::Owner;
-                if !scope_prefix.is_empty() && !entry.allowed_prefixes.contains(&scope_prefix) {
+                if is_vault_scope {
+                    full_vault_peers.insert(share.owner_node_id.clone());
+                    entry.allowed_prefixes.clear();
+                } else if !full_vault_peers.contains(&share.owner_node_id)
+                    && !scope_prefix.is_empty()
+                    && !entry.allowed_prefixes.contains(&scope_prefix)
+                {
                     entry.allowed_prefixes.push(scope_prefix.clone());
                 }
             }
@@ -323,17 +331,22 @@ impl LiveVaultHost {
                 if matches!(role, PeerRole::Editor) && matches!(entry.role, PeerRole::ReadOnly) {
                     entry.role = PeerRole::Editor;
                 }
-                if !peer.allowed_paths.is_empty() {
-                    for ap in &peer.allowed_paths {
-                        let clean = ap.trim().trim_matches('/').to_string();
-                        if !clean.is_empty() && !entry.allowed_prefixes.contains(&clean) {
-                            entry.allowed_prefixes.push(clean);
+                if is_vault_scope && peer.allowed_paths.is_empty() {
+                    full_vault_peers.insert(peer.node_id.clone());
+                    entry.allowed_prefixes.clear();
+                } else if !full_vault_peers.contains(&peer.node_id) {
+                    if !peer.allowed_paths.is_empty() {
+                        for ap in &peer.allowed_paths {
+                            let clean = ap.trim().trim_matches('/').to_string();
+                            if !clean.is_empty() && !entry.allowed_prefixes.contains(&clean) {
+                                entry.allowed_prefixes.push(clean);
+                            }
                         }
+                    } else if !scope_prefix.is_empty()
+                        && !entry.allowed_prefixes.contains(&scope_prefix)
+                    {
+                        entry.allowed_prefixes.push(scope_prefix.clone());
                     }
-                } else if !scope_prefix.is_empty()
-                    && !entry.allowed_prefixes.contains(&scope_prefix)
-                {
-                    entry.allowed_prefixes.push(scope_prefix.clone());
                 }
             }
         }
@@ -386,6 +399,16 @@ impl LiveVaultHost {
             .lock()
             .map_err(|_| "engine mutex poisoned".to_string())?;
         eng.rescan().map_err(|e| e.to_string())
+    }
+
+    /// Put this vault's `VaultEngine` into two-way Merge Vault (`join_mode`) before syncing
+    /// a newly mounted share onto an existing local vault folder.
+    pub fn enter_join_mode(&self) -> Result<usize, String> {
+        let mut eng = self
+            .engine
+            .lock()
+            .map_err(|_| "engine mutex poisoned".to_string())?;
+        eng.enter_join_mode().map_err(|e| e.to_string())
     }
 
     pub fn status_json(&self) -> Result<JsonValue, String> {
@@ -534,14 +557,23 @@ fn spawn_unix_ipc_server(
 }
 
 /// Process-wide registry of active `LiveVaultHost` instances (shared by `rn-daemon` and `src-tauri`).
+/// Supports multiple open vaults sharing a single `iroh::Endpoint` with per-connection
+/// `share_id` / `vault_id` routing over `riddlenote/sync/2`.
 #[derive(Clone, Default)]
 pub struct SyncV2Registry {
     hosts: Arc<tokio::sync::Mutex<HashMap<PathBuf, Arc<LiveVaultHost>>>>,
+    shared_endpoint: Arc<tokio::sync::Mutex<Option<Endpoint>>>,
 }
 
 impl SyncV2Registry {
     fn key(vault_root: &Path) -> PathBuf {
         std::fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf())
+    }
+
+    /// Configure the process-wide shared `iroh::Endpoint` so every vault opened through
+    /// `open_or_get` attaches to that single QUIC endpoint without binding duplicate sockets.
+    pub async fn set_shared_endpoint(&self, endpoint: Endpoint) {
+        *self.shared_endpoint.lock().await = Some(endpoint);
     }
 
     pub async fn open_or_get(
@@ -550,7 +582,8 @@ impl SyncV2Registry {
         vault_root: &Path,
         db_pool: DatabasePool,
     ) -> Result<Arc<LiveVaultHost>, String> {
-        self.open_or_get_with_endpoint(data_dir, vault_root, db_pool, None)
+        let ep = self.shared_endpoint.lock().await.clone();
+        self.open_or_get_with_endpoint(data_dir, vault_root, db_pool, ep)
             .await
     }
 
@@ -567,11 +600,87 @@ impl SyncV2Registry {
             existing.refresh_peer_access_from_collab();
             return Ok(existing.clone());
         }
+        let ep = match shared_endpoint {
+            Some(ep) => Some(ep),
+            None => self.shared_endpoint.lock().await.clone(),
+        };
         let host =
-            LiveVaultHost::open_with_endpoint(data_dir, vault_root, db_pool, shared_endpoint)
+            LiveVaultHost::open_with_endpoint(data_dir, vault_root, db_pool, ep)
                 .await?;
         guard.insert(key, host.clone());
         Ok(host)
+    }
+
+    pub async fn get_open(&self, vault_root: &Path) -> Option<Arc<LiveVaultHost>> {
+        let key = Self::key(vault_root);
+        self.hosts.lock().await.get(&key).cloned()
+    }
+
+    pub async fn list_open_vaults(&self) -> Vec<Arc<LiveVaultHost>> {
+        self.hosts.lock().await.values().cloned().collect()
+    }
+
+    /// Resolve which open `LiveVaultHost` owns an incoming `riddlenote/sync/2` `share_id`.
+    /// Matches by `vault_id` first, then by `share.id` in each open vault's `collab.json`.
+    /// Only falls back to a single open vault when exactly 1 vault is open and `share_id` is
+    /// absent or `"default"`. Never cross-routes between multiple open vaults.
+    pub async fn resolve_host_for_share(&self, share_id: Option<&str>) -> Option<Arc<LiveVaultHost>> {
+        let hosts: Vec<Arc<LiveVaultHost>> = self.hosts.lock().await.values().cloned().collect();
+        if let Some(sid) = share_id.map(str::trim).filter(|s| !s.is_empty()) {
+            for h in &hosts {
+                if h.vault_id == sid {
+                    h.refresh_peer_access_from_collab();
+                    return Some(h.clone());
+                }
+            }
+            for h in &hosts {
+                if let Ok(collab) =
+                    rn_core::collab::store::load_collab_file(&h.vault_root.to_string_lossy())
+                {
+                    if collab.shares.iter().any(|s| s.id == sid) {
+                        h.refresh_peer_access_from_collab();
+                        return Some(h.clone());
+                    }
+                }
+            }
+        }
+        if hosts.len() == 1 && matches!(share_id.map(str::trim), None | Some("") | Some("default")) {
+            let h = hosts[0].clone();
+            h.refresh_peer_access_from_collab();
+            return Some(h);
+        }
+        None
+    }
+
+    /// Multi-vault `riddlenote/sync/2` accept handler suitable for mounting ONCE on
+    /// `CollabEngine::register_sync_v2_handler`. Routes every incoming QUIC connection to the
+    /// matching open vault by inspecting the `Handshake.share_id`.
+    pub fn accept_connection_fn(&self) -> SyncV2AcceptFn {
+        let registry = self.clone();
+        Arc::new(move |connection| {
+            let reg = registry.clone();
+            Box::pin(async move {
+                route_incoming_connection(connection, move |share_id| async move {
+                    reg.resolve_host_for_share(share_id.as_deref())
+                        .await
+                        .map(|h| h.node.node_handle())
+                })
+                .await;
+            })
+        })
+    }
+
+    /// Trigger a watcher rescan on whichever open vault contains `file_path` (e.g. an `.rdb` path).
+    pub fn notify_db_file_change(&self, file_path: &Path) {
+        let target = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        if let Ok(guard) = self.hosts.try_lock() {
+            for (vault_key, host) in guard.iter() {
+                if target.starts_with(vault_key) {
+                    host.watcher.trigger_rescan();
+                    return;
+                }
+            }
+        }
     }
 
     /// If a `LiveVaultHost` is active for `vault_root`, route the write serially through

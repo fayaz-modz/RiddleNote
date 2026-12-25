@@ -9,7 +9,9 @@ use crate::convergence::{
 };
 use crate::crdt::{fresh_external_client_id, AdapterRegistry};
 use crate::index::IndexDb;
-use crate::paths::{casefold_key, validate_rel_path};
+use crate::paths::{
+    casefold_key, deterministic_conflict_file_id, deterministic_conflict_name, validate_rel_path,
+};
 use crate::proto::{
     validate_incoming_announcement, IndexAnnouncement, PeerRole, SyncMessage,
     SYNC_V2_PROTOCOL_VERSION,
@@ -115,6 +117,31 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
         self.reconcile_crdt_docs_from_disk()?;
         self.prune_stale_delete_approvals()?;
         Ok(summary)
+    }
+
+    /// Prepare an already-opened local vault for a two-way Merge Vault sync (e.g. after app
+    /// reinstall with a new node_id, opening the existing folder locally, and then scanning a
+    /// peer's QR code to merge).
+    ///
+    /// Rescans disk, bumps `index_epoch`, enters `join_mode = true`, resets peer cursors, and
+    /// clears `loc_vv` / `content_vv` on all live entries so the first peer `IndexDelta`:
+    /// - adopts identical files silently (zero rewrite, zero conflict copy),
+    /// - preserves unique files on both sides,
+    /// - 3-way merges files with a shared baseline (or creates deterministic `.sync-conflict-...`
+    ///   copies when real content conflicts exist without a common baseline),
+    /// - CRDT-merges `.rdb` databases without overwriting local rows.
+    pub fn enter_join_mode(&mut self) -> SyncResult<usize> {
+        let _ = self.rescan()?;
+        self.db.bump_epoch_enter_join_mode()?;
+        self.db.reset_all_peer_cursors()?;
+        let live = self.db.list_live_entries()?;
+        let count = live.len();
+        for mut e in live {
+            e.loc_vv = VersionVector::default();
+            e.content_vv = VersionVector::default();
+            self.db.upsert_entry(&e)?;
+        }
+        Ok(count)
     }
 
     fn reconcile_crdt_docs_from_disk(&mut self) -> SyncResult<()> {
@@ -308,7 +335,27 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
     }
 
     pub fn build_index_delta(&self, peer_id: &str) -> SyncResult<SyncMessage> {
+        self.build_index_delta_scoped(peer_id, &[])
+    }
+
+    /// Build an outbound `IndexDelta` filtered to `allowed_prefixes` (enforcing `ShareScope::Folder`
+    /// and `ShareScope::File` on outbound sync as well as inbound validation).
+    pub fn build_index_delta_scoped(
+        &self,
+        peer_id: &str,
+        allowed_prefixes: &[String],
+    ) -> SyncResult<SyncMessage> {
         let meta = self.db.get_meta()?;
+        if meta.join_mode {
+            // Do not push unadopted local entries before receiving the remote peer's IndexDelta;
+            // once join_mode exits after adoption, local-only and conflict-copy entries are promoted
+            // and pushed cleanly.
+            return Ok(SyncMessage::IndexDelta {
+                from_replica: meta.replica_id,
+                index_epoch: meta.index_epoch,
+                entries: Vec::new(),
+            });
+        }
         let last_sent = self
             .db
             .get_peer(peer_id)?
@@ -318,7 +365,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
         let all = self.db.list_entries()?;
         let mut anns = Vec::new();
         for e in all {
-            if e.local_seq > last_sent {
+            if e.local_seq > last_sent && crate::proto::is_path_in_scope(&e.rel_path, allowed_prefixes) {
                 let crdt_state = if e.kind.is_crdt() && !e.deleted {
                     self.db.get_crdt_doc(&e.file_id)?.map(|d| d.live_state)
                 } else {
@@ -376,7 +423,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                     cursor.last_sent_seq = last_recv_seq;
                 }
                 self.db.upsert_peer(&cursor)?;
-                replies.push(self.build_index_delta(&peer_rep)?);
+                replies.push(self.build_index_delta_scoped(&peer_rep, allowed_prefixes)?);
             }
             SyncMessage::IndexAck {
                 from_replica,
@@ -683,10 +730,40 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                     // Hashes differ on reinstall/re-join:
                     // - If `local_matches_baseline`: local disk is stale & untouched -> fall through
                     //   to `safe_write` to cleanly install remote without reverting remote edits.
-                    // - Otherwise for CRDT files (`.md`, `.typ`, `.excalidraw`, plugin JSON):
-                    //   perform a 3-way CRDT merge against the saved baseline in `.riddlenote/baselines/`
-                    //   so offline edits made while uninstalled merge cleanly instead of being overwritten.
-                    if !local_matches_baseline && ann.kind.is_crdt() {
+                    // - If `.rdb` database: adopt `ann.file_id` keeping local bytes intact on disk so
+                    //   the `DbFrontier`/`DbDeltaResponse` CRDT pass merges both sides' rows cleanly
+                    //   with zero conflict copies.
+                    // - If CRDT file WITH a saved baseline in `.riddlenote/baselines/`: 3-way merge
+                    //   non-overlapping offline edits cleanly in place.
+                    // - Otherwise (real content conflict without a common baseline, or binary file):
+                    //   preserve the local copy under a deterministic `.sync-conflict-...` name so
+                    //   both versions survive and sync back to peers, then install remote at `clean_path`.
+                    if !local_matches_baseline && ann.kind == FileKind::Database {
+                        let mut merged_vv = ann.content_vv.clone();
+                        merged_vv.increment(replica_id);
+                        let seq = self.db.alloc_local_seq()?;
+                        self.db.upsert_entry(&Entry {
+                            file_id: ann.file_id.clone(),
+                            parent_id: ann.parent_id.clone(),
+                            name: ann.name.clone(),
+                            rel_path: clean_path.to_string(),
+                            kind: FileKind::Database,
+                            hash: unadopted.hash.clone(),
+                            size: unadopted.size,
+                            mtime_ns: unadopted.mtime_ns,
+                            inode: unadopted.inode,
+                            loc_vv: ann.loc_vv.clone(),
+                            content_vv: merged_vv,
+                            deleted: false,
+                            local_seq: seq,
+                            generation: 1,
+                            last_writer: replica_id.to_string(),
+                        })?;
+                        return Ok(());
+                    }
+
+                    let has_baseline = baseline_opt.is_some();
+                    if !local_matches_baseline && ann.kind.is_crdt() && has_baseline {
                         if let (Ok(local_bytes), Some(adapter)) = (
                             self.fs.read(&unadopted.rel_path),
                             self.registry.adapter_for(ann.kind),
@@ -791,9 +868,61 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                             }
                         }
                     }
-                    // Otherwise (stale unchanged file or non-CRDT binary): fall through to
-                    // normal `safe_write`, which backs up local bytes into `.riddlenote/versions/`
-                    // and installs the authoritative remote version cleanly under `ann.file_id`.
+                    // Real content conflict with no common baseline (CRDT without baseline, or binary):
+                    // preserve local bytes as a deterministic `.sync-conflict-...` copy so both versions
+                    // survive and replicate to peers, then fall through to install remote at `clean_path`.
+                    if !local_matches_baseline && ann.kind != FileKind::Database {
+                        if let Ok(local_bytes) = self.fs.read(&unadopted.rel_path) {
+                            let mtime_secs = (unadopted.mtime_ns / 1_000_000_000).max(0);
+                            let conflict_name = deterministic_conflict_name(
+                                &unadopted.name,
+                                replica_id,
+                                mtime_secs,
+                            );
+                            let conflict_rel = match clean_path.rsplit_once('/') {
+                                Some((dir, _)) => format!("{dir}/{conflict_name}"),
+                                None => conflict_name,
+                            };
+                            let conflict_id = deterministic_conflict_file_id(
+                                &ann.file_id,
+                                replica_id,
+                                &unadopted.hash,
+                            );
+                            let mut cf_vv = VersionVector::default();
+                            cf_vv.increment(replica_id);
+                            let _ = safe_write(
+                                &self.fs,
+                                &self.db,
+                                &self.clock,
+                                SafeWriteRequest {
+                                    file_id: conflict_id.clone(),
+                                    target_rel_path: conflict_rel.clone(),
+                                    bytes: local_bytes.clone(),
+                                    expected_old_hash: None,
+                                    kind: unadopted.kind,
+                                    loc_vv: cf_vv.clone(),
+                                    content_vv: cf_vv,
+                                    last_writer: replica_id.to_string(),
+                                },
+                            );
+                            if unadopted.kind.is_crdt() {
+                                if let Some(adapter) = self.registry.adapter_for(unadopted.kind) {
+                                    if adapter.validate(&local_bytes).is_ok() {
+                                        if let Ok(state) = adapter.seed_empty(&conflict_id, &local_bytes) {
+                                            let _ = self.db.upsert_crdt_doc(&CrdtDocRecord {
+                                                file_id: conflict_id,
+                                                adapter_kind: adapter.kind().to_string(),
+                                                live_state: state.clone(),
+                                                last_written_state: state,
+                                                last_written_hash: unadopted.hash.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Fall through to `safe_write` to install the authoritative remote version at `clean_path`.
                 }
 
                 if ann.deleted {

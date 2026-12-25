@@ -155,6 +155,20 @@ pub enum SyncMessage {
     },
 }
 
+/// Returns true if `rel_path` falls within `allowed_prefixes` (empty list means full vault scope).
+/// Supports both folder prefixes (`"Shared"` -> `"Shared/a.md"`) and single shared file paths
+/// (`"Docs/public.md"` -> exact match `"Docs/public.md"`).
+pub fn is_path_in_scope(rel_path: &str, allowed_prefixes: &[String]) -> bool {
+    if allowed_prefixes.is_empty() {
+        return true;
+    }
+    let clean = rel_path.trim_matches('/');
+    allowed_prefixes.iter().any(|prefix| {
+        let p = prefix.trim_matches('/');
+        p.is_empty() || clean == p || clean.starts_with(&format!("{p}/"))
+    })
+}
+
 /// Validate permissions and cross-platform path safety on every incoming change.
 pub fn validate_incoming_announcement(
     ann: &IndexAnnouncement,
@@ -174,16 +188,10 @@ pub fn validate_incoming_announcement(
         )));
     }
     let clean = validate_rel_path(&ann.rel_path)?;
-    if !allowed_prefixes.is_empty() {
-        let permitted = allowed_prefixes.iter().any(|prefix| {
-            let p = prefix.trim_matches('/');
-            p.is_empty() || clean == p || clean.starts_with(&format!("{p}/"))
-        });
-        if !permitted {
-            return Err(SyncError::InvalidPath(format!(
-                "path outside peer allowed scope: {clean}"
-            )));
-        }
+    if !is_path_in_scope(&clean, allowed_prefixes) {
+        return Err(SyncError::InvalidPath(format!(
+            "path outside peer allowed scope: {clean}"
+        )));
     }
     Ok(clean)
 }

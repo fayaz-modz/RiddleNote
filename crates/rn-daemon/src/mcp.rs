@@ -32,6 +32,8 @@ fn tool(name: &str, description: &str, properties: JsonValue, required: &[&str],
 
 pub fn tools_list() -> Vec<JsonValue> {
     vec![
+        tool("vault_list_vaults", "List all active multi-vault sync v2 vaults hosted by this daemon.",
+            json!({}), &[], false),
         tool("vault_list_tree", "List files/folders in a vault (recursive tree).",
             json!({ "vaultPath": { "type": "string" } }), &["vaultPath"], false),
         tool("vault_read_file", "Read a text file from a vault.",
@@ -66,9 +68,9 @@ pub fn tools_list() -> Vec<JsonValue> {
         tool("sync_state", "Get local node id, shares, pending joins/offers/deletes and peer statuses for a vault.",
             json!({ "vaultPath": { "type": "string" }, "deviceName": { "type": "string" }, "avatarId": { "type": "string" } }),
             &["vaultPath"], false),
-        tool("sync_now", "Force a sync round for one share (push/pull/merge with peers).",
+        tool("sync_now", "Force a riddlenote/sync/2 sync round for a vault (all shares or a specific shareId).",
             json!({ "vaultPath": { "type": "string" }, "shareId": { "type": "string" } }),
-            &["vaultPath", "shareId"], true),
+            &["vaultPath"], true),
     ]
 }
 
@@ -99,6 +101,16 @@ async fn call_tool(state: &DaemonState, user: &AuthUser, name: &str, args: &Json
         ));
     }
     match name {
+        "vault_list_vaults" => {
+            let hosts = state.sync_v2.list_open_vaults().await;
+            let mut vaults = Vec::with_capacity(hosts.len());
+            for h in hosts {
+                if let Ok(st) = h.status_json() {
+                    vaults.push(st);
+                }
+            }
+            Ok(json!({ "protocol": "riddlenote/sync/2", "vaults": vaults }))
+        }
         "vault_list_tree" => {
             let vp = arg_str(args, "vaultPath")?;
             Ok(serde_json::to_value(rn_core::vault::list_vault_tree(vp)?).unwrap_or(JsonValue::Null))
@@ -112,7 +124,14 @@ async fn call_tool(state: &DaemonState, user: &AuthUser, name: &str, args: &Json
             let vp = arg_str(args, "vaultPath")?;
             let rel = arg_str(args, "relPath")?;
             let content = arg_str(args, "content")?;
-            rn_core::vault::write_vault_file(vp.clone(), rel, content)?;
+            match state
+                .sync_v2
+                .try_client_write(std::path::Path::new(&vp), &rel, content.as_bytes().to_vec())
+            {
+                Some(res) => res?,
+                None => rn_core::vault::write_vault_file(vp.clone(), rel, content)?,
+            }
+            state.sync_v2.notify_fs_change(std::path::Path::new(&vp));
             rn_core::collab::notify_fs_change(&state.hooks.engine, &state.hooks.host, &vp);
             Ok(json!({ "ok": true }))
         }
@@ -167,7 +186,8 @@ async fn call_tool(state: &DaemonState, user: &AuthUser, name: &str, args: &Json
             let node_id = arg_str(args, "nodeId")?;
             let sql = arg_str(args, "sql")?;
             let params: Option<Vec<JsonValue>> = args.get("params").and_then(|v| serde_json::from_value(v.clone()).ok());
-            let r = rn_core::database::db_exec(Some(&state.hooks), &state.db_pool, path, node_id, sql, params)?;
+            let r = rn_core::database::db_exec(Some(&state.hooks), &state.db_pool, path.clone(), node_id, sql, params)?;
+            state.sync_v2.notify_db_file_change(std::path::Path::new(&path));
             Ok(serde_json::to_value(r).unwrap_or(JsonValue::Null))
         }
         "sync_state" => {
@@ -184,9 +204,8 @@ async fn call_tool(state: &DaemonState, user: &AuthUser, name: &str, args: &Json
         }
         "sync_now" => {
             let vp = arg_str(args, "vaultPath")?;
-            let share_id = arg_str(args, "shareId")?;
-            let r = rn_core::collab::collab_sync_now(state.hooks.host.clone(), &state.engine, vp, share_id).await?;
-            Ok(serde_json::to_value(r).unwrap_or(JsonValue::Null))
+            let share_id = arg_opt_str(args, "shareId");
+            state.sync_vault_v2(&vp, share_id.as_deref()).await
         }
         _ => Err(format!("unknown tool: {name}")),
     }

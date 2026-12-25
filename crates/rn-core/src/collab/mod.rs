@@ -1,6 +1,5 @@
 pub mod crdt;
 pub(crate) mod doc_registry;
-pub mod docs_sync;
 pub mod host;
 pub mod paths;
 pub mod scheduler;
@@ -33,14 +32,11 @@ use futures_lite::StreamExt;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId, SecretKey};
-use iroh_docs::protocol::Docs;
 use iroh_gossip::api::GossipSender;
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
 use tokio::sync::{Mutex, RwLock};
 
-const DOCS_DIR_NAME: &str = "iroh_docs";
-const BLOBS_DIR_NAME: &str = "iroh_blobs";
 
 pub const SYNC_V2_ALPN: &[u8] = b"riddlenote/sync/2";
 
@@ -75,9 +71,6 @@ pub(crate) struct IrohNode {
     pub endpoint: Endpoint,
     pub secret_key: SecretKey,
     pub gossip: Gossip,
-    pub blob_store: iroh_blobs::api::Store,
-    pub docs: Docs,
-    pub my_author: iroh_docs::AuthorId,
     pub _router: Router,
     pub node_id_str: String,
 }
@@ -108,6 +101,269 @@ impl CollabEngine {
         }
     }
 
+    /// Enable or disable low-power background/daemon mode (zero periodic peer pings;
+    /// purely event-driven wakeups for joins/syncs).
+    pub fn set_background_mode(&self, background: bool) {
+        self.inner
+            .background_mode
+            .store(background, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake_loop.notify_waiters();
+    }
+
+    /// Wake the background loop immediately (e.g. when a new outgoing join is started).
+    pub fn wake_background_loop(&self) {
+        self.inner.wake_loop.notify_waiters();
+    }
+
+    /// Gracefully shut down the underlying iroh router & endpoint and clear cached connections.
+    pub async fn shutdown(&self) {
+        self.inner
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.schedule_changed.notify_waiters();
+        self.inner.wake_loop.notify_waiters();
+        *self.inner.active_vault.write().await = None;
+        self.inner.sync_conns.lock().await.clear();
+        self.inner.cursor_conns.lock().await.clear();
+        self.inner.topics.lock().await.clear();
+        let node_opt = self.inner.node.lock().await.take();
+        if let Some(arc_node) = node_opt {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                arc_node.endpoint.close(),
+            )
+            .await;
+            if let Ok(owned) = Arc::try_unwrap(arc_node) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    owned._router.shutdown(),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Exchange share membership (`peers` + `removed_peers`) with a single peer over `SYNC_ALPN`.
+    /// Returns `Ok(true)` if local `collab.json` was updated with new or updated peer info.
+    pub async fn sync_membership_with_peer(
+        &self,
+        host: &Arc<dyn host::CollabHost>,
+        vault_path: &str,
+        share_id: &str,
+        peer_node_id: &str,
+    ) -> Result<bool, String> {
+        let node = self.ensure_node(host).await?;
+        if peer_node_id.trim().is_empty() || peer_node_id == node.node_id_str {
+            return Ok(false);
+        }
+        let peer_ep = peer_node_id
+            .parse::<EndpointId>()
+            .map_err(|e| format!("Invalid peer node id: {e}"))?;
+        let state = load_collab_file(vault_path)?;
+        let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() else {
+            return Ok(false);
+        };
+        let true_owner = if share.owner_node_id.is_empty() {
+            node.node_id_str.clone()
+        } else {
+            share.owner_node_id.clone()
+        };
+        let req = SyncWireRequest::SyncMembership {
+            share_id: share.id.clone(),
+            sender_node_id: node.node_id_str.clone(),
+            owner_node_id: true_owner,
+            owner_name: share.owner_name.clone(),
+            peers: peers_including_owner(&share.owner_node_id, &share.owner_name, &share.peers),
+            removed_peers: share.removed_peers.clone(),
+        };
+        let resp = Self::send_request_with_timeout(&node, peer_ep, &req, 12_000).await?;
+        let (resp_share_id, owner_name, peers, removed_peers) = match resp {
+            SyncWireResponse::MembershipState {
+                share_id,
+                owner_node_id: _,
+                owner_name,
+                peers,
+                removed_peers,
+            } => (share_id, owner_name, peers, removed_peers),
+            SyncWireResponse::Error { message } => return Err(message),
+            other => return Err(format!("Unexpected membership response: {other:?}")),
+        };
+        if resp_share_id != share_id {
+            return Ok(false);
+        }
+        let mut fresh = load_collab_file(vault_path)?;
+        let changed = merge_share_membership(
+            &mut fresh,
+            share_id,
+            peer_node_id,
+            &node.node_id_str,
+            &owner_name,
+            &peers,
+            &removed_peers,
+        );
+        if changed {
+            save_collab_file(vault_path, &fresh)?;
+            self.emit_state(host, vault_path).await;
+        }
+        Ok(changed)
+    }
+
+    /// Gossip membership for a share with all other known peers (best-effort, skips offline peers).
+    /// Returns the count of peers whose response updated local `collab.json`.
+    pub async fn gossip_share_membership(
+        &self,
+        host: &Arc<dyn host::CollabHost>,
+        vault_path: &str,
+        share_id: &str,
+    ) -> Result<usize, String> {
+        let node = self.ensure_node(host).await?;
+        let state = load_collab_file(vault_path)?;
+        let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() else {
+            return Ok(0);
+        };
+        let targets = share_peer_set(&share, &node.node_id_str);
+        let mut updates = 0usize;
+        for peer_id in targets {
+            if let Ok(changed) = self
+                .sync_membership_with_peer(host, vault_path, share_id, &peer_id)
+                .await
+            {
+                if changed {
+                    updates += 1;
+                }
+            }
+        }
+        Ok(updates)
+    }
+}
+
+/// Deterministically merge incoming share membership (`peers` + owner-issued `removed_peers`)
+/// into local `CollabFileState` for `share_id`.
+/// Enables transitive A/B/C gossip: when A is offline while B approves C, and C later goes
+/// offline while A & B sync, A learns about C from B and adds C to `share.peers` and
+/// `trusted_devices`.
+pub fn merge_share_membership(
+    state: &mut CollabFileState,
+    share_id: &str,
+    remote_peer: &str,
+    local_node_id: &str,
+    remote_owner_name: &str,
+    remote_peers: &[SharePeerPermission],
+    remote_removed: &[RemovedPeerTombstone],
+) -> bool {
+    let Some(share_idx) = state.shares.iter().position(|s| s.id == share_id) else {
+        return false;
+    };
+    let owner_id = {
+        let s = &state.shares[share_idx];
+        if s.owner_node_id.is_empty() {
+            local_node_id.to_string()
+        } else {
+            s.owner_node_id.clone()
+        }
+    };
+    let sender_authorized = remote_peer == owner_id
+        || state.shares[share_idx]
+            .peers
+            .iter()
+            .any(|p| p.node_id == remote_peer);
+    if !sender_authorized {
+        return false;
+    }
+
+    let mut changed = false;
+    let from_owner = remote_peer == owner_id;
+
+    {
+        let share = &mut state.shares[share_idx];
+        if from_owner && !remote_owner_name.trim().is_empty() && share.owner_name != remote_owner_name {
+            share.owner_name = remote_owner_name.to_string();
+            changed = true;
+        }
+
+        // 1. Apply owner-issued removal tombstones.
+        for tomb in remote_removed {
+            if tomb.node_id.is_empty() || tomb.node_id == owner_id {
+                continue;
+            }
+            let valid_issuer = from_owner || tomb.removed_by == owner_id;
+            if !valid_issuer {
+                continue;
+            }
+            if let Some(existing_tomb) = share
+                .removed_peers
+                .iter_mut()
+                .find(|t| t.node_id == tomb.node_id)
+            {
+                if tomb.removed_at > existing_tomb.removed_at {
+                    existing_tomb.removed_at = tomb.removed_at;
+                    existing_tomb.removed_by = tomb.removed_by.clone();
+                    changed = true;
+                }
+            } else {
+                share.removed_peers.push(tomb.clone());
+                changed = true;
+            }
+            let before = share.peers.len();
+            share.peers.retain(|p| {
+                !(p.node_id == tomb.node_id && p.updated_at <= tomb.removed_at)
+            });
+            if share.peers.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Merge active peers (LWW by `updated_at`, honoring newer tombstones).
+    let mut newly_trusted: Vec<(String, String)> = Vec::new();
+    {
+        let share = &mut state.shares[share_idx];
+        for rp in remote_peers {
+            if rp.node_id.trim().is_empty() {
+                continue;
+            }
+            let tombstoned = share
+                .removed_peers
+                .iter()
+                .any(|t| t.node_id == rp.node_id && t.removed_at >= rp.updated_at);
+            if tombstoned {
+                continue;
+            }
+            if let Some(existing) = share.peers.iter_mut().find(|p| p.node_id == rp.node_id) {
+                let should_update = rp.updated_at > existing.updated_at
+                    || (from_owner && rp.updated_at >= existing.updated_at && (existing.role != rp.role || existing.allowed_paths != rp.allowed_paths));
+                if should_update {
+                    if !rp.name.trim().is_empty() {
+                        existing.name = rp.name.clone();
+                    }
+                    existing.role = rp.role.clone();
+                    existing.allowed_paths = rp.allowed_paths.clone();
+                    if !rp.added_by.is_empty() {
+                        existing.added_by = rp.added_by.clone();
+                    }
+                    existing.updated_at = rp.updated_at;
+                    changed = true;
+                } else if existing.name.trim().is_empty() && !rp.name.trim().is_empty() {
+                    existing.name = rp.name.clone();
+                    changed = true;
+                }
+            } else {
+                share.peers.push(rp.clone());
+                changed = true;
+            }
+            if rp.node_id != local_node_id {
+                newly_trusted.push((rp.node_id.clone(), rp.name.clone()));
+            }
+        }
+    }
+
+    for (nid, name) in newly_trusted {
+        if upsert_trusted_device(state, &nid, &name, "") {
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 pub(crate) struct PreviewSlot {
@@ -134,17 +390,10 @@ pub(crate) struct CollabEngineInner {
     pub cursor_conns: Mutex<HashMap<EndpointId, Connection>>,
     pub preview_slots: Mutex<HashMap<EndpointId, Arc<PreviewSlot>>>,
     pub hot_collab_cache: Mutex<Option<(String, u64, CollabFileState)>>,
-    pub iroh_docs: Mutex<HashMap<(String, String), iroh_docs::api::Doc>>,
-    pub subscribed_docs: Mutex<HashSet<(String, String)>>,
     pub doc_registry: Mutex<doc_registry::CrdtDocRegistry>,
     pub peer_statuses: Mutex<HashMap<String, PeerStatus>>,
     pub pending_outgoing_offers: Mutex<HashMap<(String, String, String), DirectShareOffer>>,
     pub share_sync_locks: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
-    /// Serializes `ensure_share_doc` (namespace create/import race).
-    pub doc_ensure_lock: Mutex<()>,
-    /// Serializes iroh-docs `set_bytes` publishing: flush, reconcile and
-    /// delete-op publishing must never write entries concurrently.
-    pub publish_lock: Mutex<()>,
     pub sync_status: Mutex<SyncStatusPayload>,
     pub active_vault: RwLock<Option<String>>,
     pub local_device_name: RwLock<String>,
@@ -152,11 +401,11 @@ pub(crate) struct CollabEngineInner {
     pub presence: Mutex<HashMap<String, String>>,
     pub sync_schedule: RwLock<scheduler::SyncSchedule>,
     pub schedule_changed: tokio::sync::Notify,
-    /// Shares with watcher-observed disk changes queued while outside a
-    /// sync window (scheduled modes). Drained at the next window start;
-    /// receiving via iroh-docs subscriptions is never deferred.
+    pub wake_loop: tokio::sync::Notify,
     pub pending_sync: Mutex<HashSet<(String, String)>>,
     pub loop_started: AtomicBool,
+    pub background_mode: AtomicBool,
+    pub shutting_down: AtomicBool,
     pub sync_now_depth: AtomicUsize,
     pub sync_v2_handler: Arc<std::sync::RwLock<Option<SyncV2AcceptFn>>>,
 }
@@ -173,14 +422,10 @@ impl Default for CollabEngineInner {
             cursor_conns: Mutex::new(HashMap::new()),
             preview_slots: Mutex::new(HashMap::new()),
             hot_collab_cache: Mutex::new(None),
-            iroh_docs: Mutex::new(HashMap::new()),
-            subscribed_docs: Mutex::new(HashSet::new()),
             doc_registry: Mutex::new(doc_registry::CrdtDocRegistry::default()),
             peer_statuses: Mutex::new(HashMap::new()),
             pending_outgoing_offers: Mutex::new(HashMap::new()),
             share_sync_locks: Mutex::new(HashMap::new()),
-            doc_ensure_lock: Mutex::new(()),
-            publish_lock: Mutex::new(()),
             sync_status: Mutex::new(SyncStatusPayload {
                 state: "idle".to_string(),
                 bytes_per_sec: 0,
@@ -194,8 +439,11 @@ impl Default for CollabEngineInner {
             presence: Mutex::new(HashMap::new()),
             sync_schedule: RwLock::new(scheduler::SyncSchedule::Always),
             schedule_changed: tokio::sync::Notify::new(),
+            wake_loop: tokio::sync::Notify::new(),
             pending_sync: Mutex::new(HashSet::new()),
             loop_started: AtomicBool::new(false),
+            background_mode: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             sync_now_depth: AtomicUsize::new(0),
             sync_v2_handler: Arc::new(std::sync::RwLock::new(None)),
         }
@@ -547,6 +795,8 @@ fn peers_including_owner(
             },
             role: "editor".to_string(),
             allowed_paths: Vec::new(),
+            added_by: owner_node_id.to_string(),
+            updated_at: 0,
         });
     }
     out
@@ -576,9 +826,6 @@ fn resolve_vault_rel_target(vault_path: &str, rel_path: &str) -> Option<PathBuf>
 
 
 #[cfg(test)]
-mod tests_integration;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -598,15 +845,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn smoke_iroh_docs_startup_and_state() {
-        use iroh_blobs::store::fs::FsStore;
-        use iroh_blobs::BlobsProtocol;
-        let base = std::env::temp_dir().join(format!("rn-smoke-{}", now_unix_secs()));
-        let blobs_dir = base.join("iroh_blobs");
-        let docs_dir = base.join("iroh_docs");
+    async fn smoke_collab_v2_startup_and_state() {
+        let base = std::env::temp_dir().join(format!("rn-smoke-v2-{}", now_unix_secs()));
         let vault_dir = base.join("vault");
-        fs::create_dir_all(&blobs_dir).unwrap();
-        fs::create_dir_all(&docs_dir).unwrap();
         fs::create_dir_all(&vault_dir).unwrap();
 
         let secret = SecretKey::from_bytes(&[7u8; 32]);
@@ -616,18 +857,8 @@ mod tests {
             .await
             .expect("bind endpoint");
         let gossip = Gossip::builder().spawn(endpoint.clone());
-        let fs_store = FsStore::load(&blobs_dir).await.expect("load fs_store");
-        let blob_store: iroh_blobs::api::Store = fs_store.into();
-        let blobs_proto = BlobsProtocol::new(&blob_store, None);
-        let docs = Docs::persistent(docs_dir)
-            .spawn(endpoint.clone(), blob_store.clone(), gossip.clone())
-            .await
-            .expect("spawn docs");
-        let author = docs.author_default().await.expect("default author");
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
-            .accept(iroh_blobs::ALPN, blobs_proto)
-            .accept(iroh_docs::ALPN, docs.clone())
             .spawn();
 
         let vp = vault_dir.to_string_lossy().to_string();
@@ -637,9 +868,8 @@ mod tests {
             .await
             .expect("state_response_full");
         assert_eq!(resp.local_node_id, endpoint.id().to_string());
-        assert!(!author.to_string().is_empty());
 
-        drop(router);
+        let _ = router.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
 

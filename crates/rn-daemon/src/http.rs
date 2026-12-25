@@ -391,6 +391,9 @@ struct ImportBytes {
 }
 
 fn notify_fs(state: &DaemonState, vault_path: &str) {
+    state
+        .sync_v2
+        .notify_fs_change(std::path::Path::new(vault_path));
     rn_core::collab::notify_fs_change(&state.hooks.engine, &state.hooks.host, vault_path);
 }
 
@@ -411,7 +414,9 @@ async fn open_vault(
     Json(body): Json<OpenVault>,
 ) -> ApiResult<Json<JsonValue>> {
     need(&user, "write")?;
+    let vp = body.path.clone();
     let cfg = rn_core::vault::open_vault(&state.paths, &state.watcher, &state.sink, body.path)?;
+    let _ = state.open_vault_v2(&vp).await;
     Ok(Json(serde_json::to_value(cfg).unwrap_or(JsonValue::Null)))
 }
 
@@ -437,7 +442,13 @@ async fn close_vault(
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<JsonValue>> {
     need(&user, "write")?;
+    let prev = rn_core::vault::load_config(&state.paths)
+        .ok()
+        .and_then(|c| c.active_vault_path);
     let cfg = rn_core::vault::close_vault(&state.paths, &state.watcher)?;
+    if let Some(vp) = prev {
+        state.sync_v2.close(std::path::Path::new(&vp)).await;
+    }
     Ok(Json(serde_json::to_value(cfg).unwrap_or(JsonValue::Null)))
 }
 
@@ -488,17 +499,27 @@ async fn write_file(
 ) -> ApiResult<Json<JsonValue>> {
     need(&user, "write")?;
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-    if let Some(content) = body.content {
-        rn_core::vault::write_vault_file(body.vault_path.clone(), body.rel_path.clone(), content)?;
+    let bytes = if let Some(content) = body.content {
+        content.into_bytes()
+    } else if let Some(data) = body.data {
+        data
+    } else if let Some(encoded) = body.data_base64 {
+        B64.decode(encoded.trim()).map_err(|e| ApiError::bad(format!("invalid base64: {e}")))?
     } else {
-        let bytes = if let Some(data) = body.data {
-            data
-        } else if let Some(encoded) = body.data_base64 {
-            B64.decode(encoded.trim()).map_err(|e| ApiError::bad(format!("invalid base64: {e}")))?
-        } else {
-            return Err(ApiError::bad("content, data, or dataBase64 required"));
-        };
-        rn_core::vault::write_vault_binary_file(body.vault_path.clone(), body.rel_path.clone(), bytes)?;
+        return Err(ApiError::bad("content, data, or dataBase64 required"));
+    };
+    match state
+        .sync_v2
+        .try_client_write(std::path::Path::new(&body.vault_path), &body.rel_path, bytes.clone())
+    {
+        Some(res) => res?,
+        None => {
+            rn_core::vault::write_vault_binary_file(
+                body.vault_path.clone(),
+                body.rel_path.clone(),
+                bytes,
+            )?;
+        }
     }
     notify_fs(&state, &body.vault_path);
     Ok(Json(json!({ "ok": true })))
@@ -760,7 +781,9 @@ async fn db_exec(
 ) -> ApiResult<Json<JsonValue>> {
     need(&user, "write")?;
     let sql = req_str(&body.sql, "sql")?;
+    let db_path = body.path.clone();
     let r = rn_core::database::db_exec(Some(&state.hooks), &state.db_pool, body.path, body.node_id, sql, body.params)?;
+    state.sync_v2.notify_db_file_change(std::path::Path::new(&db_path));
     Ok(Json(serde_json::to_value(r).unwrap_or(JsonValue::Null)))
 }
 
@@ -1182,9 +1205,10 @@ async fn sync_now(
     Json(body): Json<SyncBody>,
 ) -> ApiResult<Json<JsonValue>> {
     need(&user, "write")?;
-    let share_id = req_str(&body.share_id, "shareId")?;
-    let r = rn_core::collab::collab_sync_now(state.hooks.host.clone(), &state.engine, body.vault_path, share_id).await?;
-    Ok(Json(serde_json::to_value(r).unwrap_or(JsonValue::Null)))
+    let r = state
+        .sync_vault_v2(&body.vault_path, body.share_id.as_deref())
+        .await?;
+    Ok(Json(r))
 }
 
 async fn sync_debug_stats(
@@ -1353,6 +1377,25 @@ async fn sync_v2_sync_peer(
         )
         .await?;
     Ok(Json(v))
+}
+
+async fn sync_v2_vaults(
+    State(state): State<DaemonState>,
+    Extension(user): Extension<AuthUser>,
+) -> ApiResult<Json<JsonValue>> {
+    need(&user, "read")?;
+    let hosts = state.sync_v2.list_open_vaults().await;
+    let mut vaults = Vec::with_capacity(hosts.len());
+    for h in hosts {
+        if let Ok(st) = h.status_json() {
+            vaults.push(st);
+        }
+    }
+    Ok(Json(json!({
+        "protocol": "riddlenote/sync/2",
+        "count": vaults.len(),
+        "vaults": vaults,
+    })))
 }
 
 // ---- dashboard / admin handlers ----
@@ -1567,6 +1610,7 @@ pub fn protected_routes() -> Router<DaemonState> {
         .route("/v2/sync/scan", post(sync_v2_scan))
         .route("/v2/sync/ipc", post(sync_v2_ipc))
         .route("/v2/sync/peer/sync", post(sync_v2_sync_peer))
+        .route("/v2/sync/vaults", get(sync_v2_vaults))
         .route("/v1/events", get(events_ws))
         .route("/v1/admin/status", get(admin_status))
         .route("/v1/admin/logs", get(admin_logs).delete(admin_clear_logs))

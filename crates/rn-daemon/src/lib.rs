@@ -3,6 +3,7 @@ mod dashboard;
 mod http;
 mod logstore;
 mod mcp;
+pub mod service;
 mod state;
 pub mod sync_ipc;
 
@@ -34,12 +35,13 @@ use rn_core::SyncHooks;
 const HELP: &str = r#"riddlenote — headless RiddleNote sync engine + API + MCP
 
 USAGE:
-  riddlenote serve [--data-dir DIR] [--bind ADDR:PORT] [--vault PATH]
+  riddlenote serve [--data-dir DIR] [--bind ADDR:PORT] [--vault PATH ...]
                          [--tls-cert FILE --tls-key FILE]
   riddlenote token create --data-dir DIR [--name NAME] --scope read|write|admin|mcp|mcp-write[,…]
   riddlenote token list   --data-dir DIR
   riddlenote token revoke --data-dir DIR --id ID
   riddlenote password set --data-dir DIR     (password from RN_DAEMON_PASSWORD env)
+  riddlenote service install|uninstall|status|render [--data-dir DIR] [--bind ADDR:PORT] [--vault PATH ...]
 
 Defaults: data-dir $XDG_DATA_HOME/com.snauts.riddlenote (matches the Tauri app),
 bind 0.0.0.0:7432. Env overrides: RN_DAEMON_DATA_DIR, RN_DAEMON_BIND, RN_DAEMON_TOKEN.
@@ -78,6 +80,20 @@ fn parse_flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == name)
         .map(|w| w[1].clone())
+}
+
+fn parse_all_flags(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == name {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn flag_present(args: &[String], name: &str) -> bool {
@@ -152,7 +168,7 @@ async fn serve(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| "0.0.0.0:7432".to_string())
         .parse()
         .map_err(|e| format!("invalid --bind address: {e}"))?;
-    let vault_arg = parse_flag(args, "--vault");
+    let vault_args = parse_all_flags(args, "--vault");
     let tls_cert = parse_flag(args, "--tls-cert");
     let tls_key = parse_flag(args, "--tls-key");
     if tls_cert.is_some() != tls_key.is_some() {
@@ -214,42 +230,53 @@ async fn serve(args: &[String]) -> Result<(), String> {
         );
     }
 
-    // Open/select the active vault (starts the fs watcher).
-    let mut active_vault: Option<String> = None;
-    if let Some(vault) = &vault_arg {
-        let cfg = rn_core::vault::open_vault(&paths, &watcher, &sink, vault.clone())?;
-        active_vault = cfg.active_vault_path.clone();
-    } else {
-        let cfg = load_config(&paths)?;
-        active_vault = cfg.active_vault_path.clone();
-        if let Some(vp) = &active_vault {
-            let _ = rn_core::vault::watch_vault(&watcher, vp, sink.clone());
+    // Battery-optimized daemon mode: zero periodic keepalive pings; wake only on OS watcher events
+    // or incoming QUIC connections.
+    engine.set_background_mode(true);
+
+    // Bind ONE shared iroh::Endpoint across all open vaults and mount the multi-vault
+    // `riddlenote/sync/2` router on CollabEngine's Router.
+    match engine.shared_endpoint(&hooks.host).await {
+        Ok(ep) => {
+            sync_v2.set_shared_endpoint(ep).await;
+            engine.register_sync_v2_handler(sync_v2.accept_connection_fn());
+        }
+        Err(e) => {
+            eprintln!("riddlenote-daemon: shared iroh endpoint init failed (continuing): {e}");
+            logs.error("collab", format!("shared iroh endpoint init failed: {e}"));
         }
     }
 
-    // Start the rn-sync v2 engine (QUIC riddlenote/sync/2 + watcher + .rdb backend + IPC)
-    // when a vault is active.
-    if let Some(vp) = &active_vault {
-        match sync_v2
-            .open_or_get(&data_dir, std::path::Path::new(vp), db_pool.clone())
-            .await
-        {
-            Ok(live) => {
-                eprintln!(
-                    "riddlenote-daemon: sync v2 node {} active for vault {vp} (ipc: {})",
-                    live.node_id,
-                    live.ipc_socket_path.display()
-                );
-                let sink2 = index_sink.clone();
-                let vp2 = vp.clone();
-                tokio::spawn(async move {
-                    let _ = rn_core::tag_index::vault_index_rebuild(sink2, vp2).await;
-                });
+    // Collect all vaults to serve: every repeatable `--vault PATH` CLI flag + configured
+    // `active_vault_path` + existing `recent_vaults` (deduplicated by canonical path).
+    let mut vaults_to_open: Vec<String> = Vec::new();
+    let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut push_vault = |raw: &str| {
+        let p = PathBuf::from(raw);
+        if !p.exists() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if seen_canon.insert(canon.clone()) {
+            vaults_to_open.push(canon.to_string_lossy().to_string());
+        }
+    };
+
+    for v in &vault_args {
+        if let Ok(cfg) = rn_core::vault::open_vault(&paths, &watcher, &sink, v.clone()) {
+            if let Some(ap) = cfg.active_vault_path {
+                push_vault(&ap);
             }
-            Err(e) => {
-                eprintln!("riddlenote-daemon: sync v2 startup failed (continuing headless): {e}");
-                logs.error("collab", format!("sync v2 startup failed: {e}"));
-            }
+        } else {
+            push_vault(v);
+        }
+    }
+    if let Ok(cfg) = load_config(&paths) {
+        if let Some(ap) = &cfg.active_vault_path {
+            push_vault(ap);
+        }
+        for rv in &cfg.recent_vaults {
+            push_vault(&rv.path);
         }
     }
 
@@ -260,9 +287,9 @@ async fn serve(args: &[String]) -> Result<(), String> {
         plugin_pool: Arc::new(PluginDbPool::default()),
         engine,
         sync_v2,
-        watcher,
-        sink,
-        index_sink,
+        watcher: watcher.clone(),
+        sink: sink.clone(),
+        index_sink: index_sink.clone(),
         auth,
         events: events_tx,
         limiter: Arc::new(RateLimiter::default()),
@@ -272,12 +299,41 @@ async fn serve(args: &[String]) -> Result<(), String> {
         bind: bind.to_string(),
     };
 
+    // Open every vault on the single shared iroh endpoint with watcher-only v2 sync push.
+    for vp in &vaults_to_open {
+        let _ = rn_core::vault::watch_vault(&watcher, vp, sink.clone());
+        match app_state.open_vault_v2(vp).await {
+            Ok(live) => {
+                eprintln!(
+                    "riddlenote-daemon: sync v2 node {} active for vault {vp} (ipc: {})",
+                    live.node_id,
+                    live.ipc_socket_path.display()
+                );
+                logs.info("vault", format!("active vault: {vp}"));
+                let sink2 = index_sink.clone();
+                let vp2 = vp.clone();
+                tokio::spawn(async move {
+                    let _ = rn_core::tag_index::vault_index_rebuild(sink2, vp2).await;
+                });
+            }
+            Err(e) => {
+                eprintln!("riddlenote-daemon: sync v2 startup failed for {vp} (continuing): {e}");
+                logs.error("collab", format!("sync v2 startup failed for {vp}: {e}"));
+            }
+        }
+    }
+
     let app = build_router(app_state.clone());
 
-    logs.info("daemon", format!("riddlenote-daemon {} listening on {bind} (data-dir {})", http::VERSION, data_dir.display()));
-    if let Some(vp) = &active_vault {
-        logs.info("vault", format!("active vault: {vp}"));
-    }
+    logs.info(
+        "daemon",
+        format!(
+            "riddlenote-daemon {} listening on {bind} (data-dir {}, {} vault(s) active)",
+            http::VERSION,
+            data_dir.display(),
+            vaults_to_open.len()
+        ),
+    );
     eprintln!("riddlenote-daemon listening on {bind} (data-dir {})", data_dir.display());
 
     let shutdown = async {
@@ -478,6 +534,59 @@ fn password_subcommand(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn service_subcommand(args: &[String]) -> Result<(), String> {
+    let data_dir = parse_flag(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let bind = parse_flag(args, "--bind")
+        .or_else(|| std::env::var("RN_DAEMON_BIND").ok())
+        .unwrap_or_else(|| "0.0.0.0:7432".to_string());
+    let vaults: Vec<PathBuf> = parse_all_flags(args, "--vault")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("riddlenote"));
+    let cfg = service::ServiceConfig {
+        binary_path,
+        data_dir: data_dir.clone(),
+        bind,
+        vaults,
+    };
+    match args.get(2).map(|s| s.as_str()) {
+        Some("install") => {
+            let msg = service::install_service(&cfg)?;
+            println!("{msg}");
+            Ok(())
+        }
+        Some("uninstall") => {
+            let msg = service::uninstall_service(&data_dir)?;
+            println!("{msg}");
+            Ok(())
+        }
+        Some("status") => {
+            let msg = service::service_status()?;
+            println!("{msg}");
+            Ok(())
+        }
+        Some("render") => {
+            let platform = parse_flag(args, "--platform").unwrap_or_else(|| {
+                if cfg!(target_os = "windows") {
+                    "windows".to_string()
+                } else {
+                    "linux".to_string()
+                }
+            });
+            match platform.as_str() {
+                "linux" => println!("{}", service::render_systemd_unit(&cfg)),
+                "windows" => println!("{}", service::render_windows_task_xml(&cfg)),
+                other => return Err(format!("unsupported --platform '{other}' (use linux or windows)")),
+            }
+            Ok(())
+        }
+        _ => Err("usage: service install|uninstall|status|render [--data-dir DIR] [--bind ADDR:PORT] [--vault PATH ...]".to_string()),
+    }
+}
+
 /// Headless CLI entry point, dispatched from the unified `riddlenote`
 /// binary (`riddlenote serve|token|password …`).
 /// `args` includes argv[0]; the subcommand is read from args[1..].
@@ -494,6 +603,7 @@ pub async fn cli(args: Vec<String>) -> Result<(), String> {
         }
         "token" => token_subcommand(&args),
         "password" => password_subcommand(&args),
+        "service" => service_subcommand(&args),
         other => Err(format!("unknown subcommand '{other}'\n\n{HELP}")),
     };
     result

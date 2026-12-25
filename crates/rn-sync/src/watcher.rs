@@ -23,15 +23,16 @@ use crate::{SyncError, SyncResult};
 pub struct WatcherConfig {
     /// Quiet period after the last fs event before triggering `rescan()`.
     pub debounce: Duration,
-    /// Periodic full-scan interval even when no fs events arrive.
-    pub full_scan_interval: Duration,
+    /// Optional periodic full-scan fallback. `None` (default) = pure OS watcher with
+    /// zero periodic full-vault scans and zero idle CPU wakeups (battery-optimal).
+    pub full_scan_interval: Option<Duration>,
 }
 
 impl Default for WatcherConfig {
     fn default() -> Self {
         Self {
             debounce: Duration::from_millis(150),
-            full_scan_interval: Duration::from_secs(3600),
+            full_scan_interval: None,
         }
     }
 }
@@ -102,16 +103,22 @@ impl VaultFsWatcher {
                     if stop_worker.load(Ordering::Relaxed) {
                         break;
                     }
-                    let timeout = if let Some(since) = dirty_since {
-                        config.debounce.saturating_sub(since.elapsed())
+                    let recv_result = if let Some(since) = dirty_since {
+                        let timeout = config.debounce.saturating_sub(since.elapsed());
+                        rx.recv_timeout(timeout)
+                    } else if let Some(interval) = config.full_scan_interval {
+                        let timeout = interval.saturating_sub(last_full_scan.elapsed());
+                        rx.recv_timeout(timeout)
                     } else {
-                        config
-                            .full_scan_interval
-                            .saturating_sub(last_full_scan.elapsed())
-                            .min(Duration::from_millis(250))
+                        // Pure event-driven sleep: block in kernel with zero CPU wakeups until
+                        // notify reports a real file event or Drop sends WatcherSignal::Stop.
+                        match rx.recv() {
+                            Ok(sig) => Ok(sig),
+                            Err(_) => Err(mpsc::RecvTimeoutError::Disconnected),
+                        }
                     };
 
-                    match rx.recv_timeout(timeout) {
+                    match recv_result {
                         Ok(WatcherSignal::Dirty) => {
                             dirty_since = Some(Instant::now());
                             continue;
@@ -122,10 +129,14 @@ impl VaultFsWatcher {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
 
+                    let periodic_due = config
+                        .full_scan_interval
+                        .map(|interval| last_full_scan.elapsed() >= interval)
+                        .unwrap_or(false);
                     let should_scan = dirty_since
                         .map(|since| since.elapsed() >= config.debounce)
                         .unwrap_or(false)
-                        || last_full_scan.elapsed() >= config.full_scan_interval;
+                        || periodic_due;
 
                     if should_scan {
                         dirty_since = None;
@@ -204,7 +215,9 @@ fn is_relevant_event_path(vault_root: &Path, path: &Path) -> bool {
     if rel_str.is_empty() {
         return false;
     }
-    if rel_str == ".riddlenote" || rel_str.starts_with(".riddlenote/") {
+    if (rel_str == ".riddlenote" || rel_str.starts_with(".riddlenote/"))
+        && !crate::paths::is_allowed_riddlenote_sync_path(&rel_str)
+    {
         return false;
     }
     !is_ignored_temp_or_backup(&rel_str)
@@ -234,7 +247,7 @@ mod tests {
             shared.clone(),
             WatcherConfig {
                 debounce: Duration::from_millis(50),
-                full_scan_interval: Duration::from_secs(30),
+                full_scan_interval: None,
             },
             None,
         )

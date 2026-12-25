@@ -163,6 +163,8 @@ impl CollabEngine {
                 },
                 role: "editor".to_string(),
                 allowed_paths: Vec::new(),
+                added_by: owner_node_id.clone(),
+                updated_at: 0,
             });
         }
 
@@ -201,6 +203,7 @@ impl CollabEngine {
                 namespace_id,
                 doc_ticket,
                 owner_author_id,
+                removed_peers: Vec::new(),
             });
         }
 
@@ -214,6 +217,20 @@ impl CollabEngine {
             },
             "",
         );
+        let self_id = self
+            .inner
+            .node
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|n| n.node_id_str.clone()))
+            .unwrap_or_default();
+        if let Some(share) = state.shares.iter().find(|s| s.id == share_id).cloned() {
+            for p in &share.peers {
+                if !p.node_id.is_empty() && p.node_id != self_id {
+                    upsert_trusted_device(state, &p.node_id, &p.name, "");
+                }
+            }
+        }
 
         if let Some(existing) = state
             .outgoing_joins
@@ -503,7 +520,6 @@ impl CollabEngine {
                 continue;
             }
             let _ = self.ensure_topic_sender(host, share).await;
-            let _ = self.ensure_share_doc(host, vault_path, &share.id).await;
         }
     }
 
@@ -581,6 +597,11 @@ impl CollabEngine {
         }
     }
 
+    /// Event-driven, battery-optimized background loop:
+    /// - Zero 1s polling ticks and zero idle peer pings in background/daemon mode.
+    /// - Polls `outgoing_joins` only while at least one join request is actively waiting.
+    /// - In foreground interactive mode (`!background_mode`), sends lightweight presence
+    ///   pings at most every 30s (only when shares exist), and sleeps quietly otherwise.
     pub(super) fn start_background_loop(&self, host: &Arc<dyn CollabHost>) {
         if self.inner.loop_started.swap(true, Ordering::SeqCst) {
             return;
@@ -588,42 +609,92 @@ impl CollabEngine {
         let engine = self.clone();
         let app_c = host.clone();
         crate::spawn(async move {
-            let mut tick: u64 = 0;
             let mut was_due = false;
-            let mut last_poll = std::time::Instant::now();
-            let mut last_ping = std::time::Instant::now();
+            let mut last_ping = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(30))
+                .unwrap_or_else(std::time::Instant::now);
             let mut last_next_wake_at: Option<u64> = None;
+
             loop {
+                if engine.inner.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let bg_mode = engine.inner.background_mode.load(Ordering::SeqCst);
                 let sched = engine.inner.sync_schedule.read().await.clone();
+                let vp_opt = engine.inner.active_vault.read().await.clone();
 
-                if sched.is_always() {
-                    was_due = false;
-                    last_next_wake_at = None;
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
-                    tick = tick.wrapping_add(1);
-
-                    let Some(vp) = engine.inner.active_vault.read().await.clone() else {
-                        continue;
-                    };
-                    if tick % 3 == 0 {
-                        engine.flush_dirty_crdt_docs(&app_c).await;
-                        engine.poll_outgoing_joins(&app_c, &vp).await;
+                let Some(vp) = vp_opt else {
+                    tokio::select! {
+                        _ = engine.inner.wake_loop.notified() => {}
+                        _ = engine.inner.schedule_changed.notified() => {}
                     }
-                    if tick % 6 == 0 {
-                        engine.ping_all_peers(&app_c, &vp).await;
-                        engine.ensure_all_shares_ready(&app_c, &vp).await;
+                    continue;
+                };
+
+                let (has_pending_joins, has_shares) = load_collab_file(&vp)
+                    .map(|st| {
+                        let pj = st
+                            .outgoing_joins
+                            .iter()
+                            .any(|j| j.status == "waiting" || j.status == "pending");
+                        (pj, !st.shares.is_empty())
+                    })
+                    .unwrap_or((false, false));
+
+                // Background / daemon mode: zero periodic pings, purely event-driven.
+                if bg_mode {
+                    if has_pending_joins {
+                        engine.poll_outgoing_joins(&app_c, &vp).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            _ = engine.inner.wake_loop.notified() => {}
+                            _ = engine.inner.schedule_changed.notified() => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = engine.inner.wake_loop.notified() => {}
+                            _ = engine.inner.schedule_changed.notified() => {}
+                        }
                     }
                     continue;
                 }
 
-                // Scheduled / periodic mode (battery-sensitive): no
-                // periodic network work outside the window. Bursts at
-                // window start, then light 5s passes until it ends.
-                let now = now_unix_secs();
-                let Some(vp) = engine.inner.active_vault.read().await.clone() else {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                if sched.is_always() {
+                    was_due = false;
+                    last_next_wake_at = None;
+
+                    if has_pending_joins {
+                        engine.poll_outgoing_joins(&app_c, &vp).await;
+                    }
+                    if has_shares && last_ping.elapsed() >= Duration::from_secs(30) {
+                        engine.ping_all_peers(&app_c, &vp).await;
+                        last_ping = std::time::Instant::now();
+                    }
+
+                    if has_pending_joins {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                            _ = engine.inner.wake_loop.notified() => {}
+                            _ = engine.inner.schedule_changed.notified() => {}
+                        }
+                    } else if has_shares {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            _ = engine.inner.wake_loop.notified() => {}
+                            _ = engine.inner.schedule_changed.notified() => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = engine.inner.wake_loop.notified() => {}
+                            _ = engine.inner.schedule_changed.notified() => {}
+                        }
+                    }
                     continue;
-                };
+                }
+
+                // Scheduled / periodic mode: no network work outside the window.
+                let now = now_unix_secs();
                 if sched.is_due(now) {
                     last_next_wake_at = None;
                     if !was_due {
@@ -632,24 +703,24 @@ impl CollabEngine {
                             "bg-window-start",
                             serde_json::json!({ "at": now }),
                         );
-                        engine.flush_dirty_crdt_docs(&app_c).await;
-                        engine.poll_outgoing_joins(&app_c, &vp).await;
-                        last_poll = std::time::Instant::now();
-                        engine.ping_all_peers(&app_c, &vp).await;
-                        last_ping = std::time::Instant::now();
-                        engine.ensure_all_shares_ready(&app_c, &vp).await;
-                    } else {
-                        engine.flush_dirty_crdt_docs(&app_c).await;
-                        if last_poll.elapsed() >= Duration::from_secs(60) {
+                        if has_pending_joins {
                             engine.poll_outgoing_joins(&app_c, &vp).await;
-                            last_poll = std::time::Instant::now();
                         }
-                        if last_ping.elapsed() >= Duration::from_secs(300) {
+                        if has_shares {
                             engine.ping_all_peers(&app_c, &vp).await;
                             last_ping = std::time::Instant::now();
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let wait = if has_pending_joins {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = engine.inner.wake_loop.notified() => {}
+                        _ = engine.inner.schedule_changed.notified() => {}
+                    }
                 } else {
                     if was_due {
                         was_due = false;
@@ -670,6 +741,7 @@ impl CollabEngine {
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(until.max(1))) => {}
+                        _ = engine.inner.wake_loop.notified() => {}
                         _ = engine.inner.schedule_changed.notified() => {
                             last_next_wake_at = None;
                         }

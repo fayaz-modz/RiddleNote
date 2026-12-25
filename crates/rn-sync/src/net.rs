@@ -249,11 +249,15 @@ fn refresh_rdb_entry_stat<F: Fs + Send + 'static, C: Clock + Send + 'static>(
 fn lookup_local_blob<F: Fs + Send + 'static, C: Clock + Send + 'static>(
     state: &SyncV2State<F, C>,
     hash: &str,
+    allowed_prefixes: &[String],
 ) -> Option<Vec<u8>> {
     let eng = state.engine.lock().ok()?;
     if let Ok(entries) = eng.db.list_entries() {
         for e in entries {
-            if !e.deleted && e.hash == hash {
+            if !e.deleted
+                && e.hash == hash
+                && crate::proto::is_path_in_scope(&e.rel_path, allowed_prefixes)
+            {
                 if let Ok(bytes) = eng.fs.read(&e.rel_path) {
                     if blake3::hash(&bytes).to_hex().as_str() == hash {
                         return Some(bytes);
@@ -263,6 +267,23 @@ fn lookup_local_blob<F: Fs + Send + 'static, C: Clock + Send + 'static>(
         }
     }
     None
+}
+
+fn file_id_in_scope<F: Fs + Send + 'static, C: Clock + Send + 'static>(
+    state: &SyncV2State<F, C>,
+    file_id: &str,
+    allowed_prefixes: &[String],
+) -> bool {
+    if allowed_prefixes.is_empty() {
+        return true;
+    }
+    let Ok(eng) = state.engine.lock() else {
+        return false;
+    };
+    let Ok(Some(entry)) = eng.db.get_entry(file_id) else {
+        return false;
+    };
+    crate::proto::is_path_in_scope(&entry.rel_path, allowed_prefixes)
 }
 
 fn access_for_peer<F: Fs + Send + 'static, C: Clock + Send + 'static>(
@@ -300,7 +321,7 @@ async fn prefetch_needed_blobs<F: Fs + Send + 'static, C: Clock + Send + 'static
         if ann.crdt_state.is_some() {
             continue;
         }
-        if let Some(local_bytes) = lookup_local_blob(state, &ann.hash) {
+        if let Some(local_bytes) = lookup_local_blob(state, &ann.hash, &[]) {
             fetched.insert(ann.hash.clone(), local_bytes);
         } else {
             needed.insert(ann.hash.clone());
@@ -329,7 +350,8 @@ async fn handle_inbound_message<F: Fs + Send + 'static, C: Clock + Send + 'stati
     notify_peer_activity(state, from_peer);
     match msg {
         SyncMessage::BlobRequest { hash } => {
-            if let Some(bytes) = lookup_local_blob(state, &hash) {
+            let access = access_for_peer(state, from_peer);
+            if let Some(bytes) = lookup_local_blob(state, &hash, &access.allowed_prefixes) {
                 vec![SyncMessage::BlobResponse { hash, bytes }]
             } else {
                 Vec::new()
@@ -340,6 +362,10 @@ async fn handle_inbound_message<F: Fs + Send + 'static, C: Clock + Send + 'stati
             db_id: _,
             frontier,
         } => {
+            let access = access_for_peer(state, from_peer);
+            if !file_id_in_scope(state, &file_id, &access.allowed_prefixes) {
+                return Vec::new();
+            }
             crate::debug_log::log(
                 "net",
                 format!("inbound DbFrontier from={} file_id={} frontier={:?}", &from_peer[..from_peer.len().min(8)], file_id, frontier),
@@ -386,6 +412,12 @@ async fn handle_inbound_message<F: Fs + Send + 'static, C: Clock + Send + 'stati
             db_id: _,
             payload,
         } => {
+            let access = access_for_peer(state, from_peer);
+            if access.role == PeerRole::ReadOnly
+                || !file_id_in_scope(state, &file_id, &access.allowed_prefixes)
+            {
+                return Vec::new();
+            }
             let Some(backend_arc) = state.db_backend.as_ref() else {
                 return Vec::new();
             };
@@ -473,6 +505,60 @@ async fn handle_inbound_message<F: Fs + Send + 'static, C: Clock + Send + 'stati
     }
 }
 
+/// Opaque cloneable handle to an [`IrohSyncNode`]'s internal state for multi-vault routing.
+pub struct SyncV2NodeHandle<F: Fs + Send + 'static, C: Clock + Send + 'static>(
+    Arc<SyncV2State<F, C>>,
+);
+
+impl<F: Fs + Send + 'static, C: Clock + Send + 'static> Clone for SyncV2NodeHandle<F, C> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// Route an incoming `riddlenote/sync/2` QUIC connection to the owning vault by inspecting the
+/// `share_id` in the first `SyncMessage::Handshake` frame, replying to that stream, and then
+/// handing all subsequent streams on the connection to the matched vault's node.
+pub async fn route_incoming_connection<F, C, R, Fut>(
+    connection: Connection,
+    resolve: R,
+) where
+    F: Fs + Send + 'static,
+    C: Clock + Send + 'static,
+    R: FnOnce(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<SyncV2NodeHandle<F, C>>>,
+{
+    let remote_id = connection.remote_id();
+    let remote_str = remote_id.to_string();
+    let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+        return;
+    };
+    let Ok(req_bytes) = recv.read_to_end(MAX_FRAME_BYTES).await else {
+        return;
+    };
+    let Ok(msg) = serde_json::from_slice::<SyncMessage>(&req_bytes) else {
+        return;
+    };
+    let share_id = match &msg {
+        SyncMessage::Handshake { share_id, .. } => Some(share_id.clone()),
+        _ => None,
+    };
+    let Some(handle) = resolve(share_id).await else {
+        return;
+    };
+    {
+        let mut map = handle.0.conns.lock().await;
+        map.insert(remote_id, connection.clone());
+    }
+    let replies = handle_inbound_message(&handle.0, &connection, &remote_str, msg).await;
+    if let Ok(resp_bytes) = serde_json::to_vec(&replies) {
+        if send.write_all(&resp_bytes).await.is_ok() {
+            let _ = send.finish();
+        }
+    }
+    serve_connection_streams(handle.0, connection).await;
+}
+
 /// Live `iroh` QUIC node serving `riddlenote/sync/2` for a single `VaultEngine`.
 pub struct IrohSyncNode<F: Fs + Send + 'static, C: Clock + Send + 'static> {
     endpoint: Endpoint,
@@ -542,6 +628,12 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
             _router: None,
             state,
         }
+    }
+
+    /// Returns an opaque handle suitable for multi-vault connection routing via
+    /// [`route_incoming_connection`].
+    pub fn node_handle(&self) -> SyncV2NodeHandle<F, C> {
+        SyncV2NodeHandle(self.state.clone())
     }
 
     /// Returns a handler callback suitable for mounting `SYNC_V2_ALPN` on a shared `iroh::protocol::Router`.
@@ -721,14 +813,15 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
             let _ = rpc_send_message(&conn, &msg).await?;
         }
 
-        // 2. Push our IndexDelta to peer.
+        // 2. Push our IndexDelta to peer (filtered by peer's allowed_prefixes scope).
+        let peer_access = access_for_peer(&self.state, &peer_str);
         let our_delta = {
             let eng = self
                 .state
                 .engine
                 .lock()
                 .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
-            eng.build_index_delta(&peer_str)?
+            eng.build_index_delta_scoped(&peer_str, &peer_access.allowed_prefixes)?
         };
         if let SyncMessage::IndexDelta { ref entries, .. } = our_delta {
             if !entries.is_empty() {
@@ -769,7 +862,11 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                 eng.db
                     .list_entries()?
                     .into_iter()
-                    .filter(|e| !e.deleted && e.kind == FileKind::Database)
+                    .filter(|e| {
+                        !e.deleted
+                            && e.kind == FileKind::Database
+                            && crate::proto::is_path_in_scope(&e.rel_path, &peer_access.allowed_prefixes)
+                    })
                     .map(|e| e.file_id)
                     .collect()
             };

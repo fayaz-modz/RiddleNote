@@ -38,7 +38,6 @@ notify = "8"
 yrs = "0.28.2"
 iroh = "1.3.0"
 iroh-gossip = "0.101.0"
-iroh-blobs = "0.103.1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 uuid = { version = "1", features = ["v7"] }
 tokio = { version = "1.54.2", features = ["full"] }

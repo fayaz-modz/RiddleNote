@@ -531,7 +531,13 @@ pub async fn collab_mount_share(
     supersede_share_ids: Option<Vec<String>>,
     target_vault_path: Option<String>,
 ) -> Result<CollabStateResponse, String> {
-    rn_core::collab::collab_mount_share(
+    let dest_vault = target_vault_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&vault_path)
+        .to_string();
+    let resp = rn_core::collab::collab_mount_share(
         collab_host(&app),
         &engine,
         vault_path,
@@ -540,7 +546,16 @@ pub async fn collab_mount_share(
         supersede_share_ids,
         target_vault_path,
     )
-    .await
+    .await?;
+    // Put the mounted vault into join_mode so identical local files adopt remote file_ids
+    // silently without conflict copies, unique files on both sides are preserved, and real
+    // content conflicts create deterministic `.sync-conflict-...` copies (`.rdb` CRDT-merges).
+    if let Ok(host) = open_sync_v2_host(&app, &dest_vault).await {
+        let _ = host.enter_join_mode();
+        host.refresh_peer_access_from_collab();
+        schedule_v2_sync_after(&app, 50, false, "collab_mount_merge");
+    }
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -1284,19 +1299,51 @@ pub(crate) async fn maybe_autostart(app: &AppHandle) {
             &cfg.developer,
         ))
         .await;
-    if let Some(vault_path) = cfg.active_vault_path.clone().filter(|p| !p.trim().is_empty()) {
-        let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = open_sync_v2_host(&app2, &vault_path).await {
-                eprintln!("riddlenote: sync v2 autostart failed for {vault_path}: {e}");
-            }
-        });
+    if cfg.developer.bg_service_enabled {
+        // Battery-optimized foreground service mode: zero periodic peer pings; wake only on OS
+        // watcher events or incoming QUIC connections, serving all configured vaults on one endpoint.
+        engine_of(app).set_background_mode(true);
+        let _ = crate::android_bg::start(app, &bg_summary_text(&cfg.developer)).await;
+    }
+
+    let mut vaults_to_open: Vec<String> = Vec::new();
+    let mut seen_vaults: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    let mut add_vault = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let pb = std::path::PathBuf::from(trimmed);
+        if !pb.exists() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&pb).unwrap_or(pb);
+        if seen_vaults.insert(canon.clone()) {
+            vaults_to_open.push(canon.to_string_lossy().to_string());
+        }
+    };
+    if let Some(vp) = &cfg.active_vault_path {
+        add_vault(vp);
     }
     if cfg.developer.bg_service_enabled {
-        let _ = crate::android_bg::start(app, &bg_summary_text(&cfg.developer)).await;
+        for rv in &cfg.recent_vaults {
+            add_vault(&rv.path);
+        }
+    }
+    if !vaults_to_open.is_empty() {
         let app2 = app.clone();
+        let bg_on = cfg.developer.bg_service_enabled;
         tauri::async_runtime::spawn(async move {
-            let _ = run_sync_v2_window(&app2).await;
+            for vp in vaults_to_open {
+                if let Err(e) = open_sync_v2_host(&app2, &vp).await {
+                    eprintln!("riddlenote: sync v2 autostart failed for {vp}: {e}");
+                }
+            }
+            if bg_on {
+                // Lightweight peer catch-up without triggering a redundant full-vault scan.
+                let _ = run_sync_v2_pass(&app2, false).await;
+            }
         });
     }
     if cfg.developer.api_enabled {
@@ -1482,12 +1529,27 @@ pub async fn developer_set_background_sync(
         ))
         .await;
 
+    engine_of(&app).set_background_mode(service_enabled);
     if service_enabled {
         // Explicit user action from Settings: asking for the notification
         // permission here is appropriate (the UI explains it first).
         // Autostart on app launch deliberately does NOT do this.
         let _ = crate::android_bg::android_bg_request_notification_permission(app.clone()).await;
         let _ = crate::android_bg::start(&app, &bg_summary_text(&cfg.developer)).await;
+        let app2 = app.clone();
+        let all_vaults: Vec<String> = cfg
+            .active_vault_path
+            .iter()
+            .cloned()
+            .chain(cfg.recent_vaults.iter().map(|rv| rv.path.clone()))
+            .collect();
+        tauri::async_runtime::spawn(async move {
+            for vp in all_vaults {
+                if std::path::Path::new(&vp).exists() {
+                    let _ = open_sync_v2_host(&app2, &vp).await;
+                }
+            }
+        });
     } else {
         let _ = crate::android_bg::stop(&app).await;
     }
@@ -1506,6 +1568,9 @@ async fn open_sync_v2_host(
     let collab_engine = engine_of(app);
     let shared_ep = collab_engine.shared_endpoint(&collab_host(app)).await.ok();
     let registry = app.state::<rn_daemon::SyncV2Registry>();
+    if let Some(ep) = shared_ep.clone() {
+        registry.set_shared_endpoint(ep).await;
+    }
     let host = registry
         .open_or_get_with_endpoint(
             &app_paths(app).data_dir,
@@ -1514,7 +1579,7 @@ async fn open_sync_v2_host(
             shared_ep,
         )
         .await?;
-    collab_engine.register_sync_v2_handler(host.node.accept_connection_fn());
+    collab_engine.register_sync_v2_handler(registry.accept_connection_fn());
     let app_for_db = app.clone();
     let vp_for_db = vault_path.to_string();
     host.node.set_on_db_applied(Arc::new(move |rel_path: &str| {
@@ -1714,6 +1779,28 @@ pub(crate) async fn run_sync_v2_pass(
             .unwrap_or(0);
         (total, 0, rn_sync::scanner::ScanSummary::default())
     };
+
+    // Exchange v2 membership gossip with reachable share peers first so transitive joins
+    // (e.g. A offline when B approved C, C offline when A & B sync) propagate into collab.json
+    // and PeerAccess before running the `riddlenote/sync/2` pass.
+    if let Ok(collab_pre) = rn_core::collab::store::load_collab_file(&vault_path) {
+        let collab_engine = engine_of(app);
+        let ch = collab_host(app);
+        let mut any_membership_update = false;
+        for share in &collab_pre.shares {
+            if let Ok(n) = collab_engine
+                .gossip_share_membership(&ch, &vault_path, &share.id)
+                .await
+            {
+                if n > 0 {
+                    any_membership_update = true;
+                }
+            }
+        }
+        if any_membership_update {
+            host.refresh_peer_access_from_collab();
+        }
+    }
 
     // Gather unique `(peer_node_id, share_id)` targets from collab.json.
     let mut targets: Vec<(String, String)> = Vec::new();

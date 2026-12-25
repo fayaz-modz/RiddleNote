@@ -49,22 +49,32 @@ pub async fn collab_push_share_to_peer(
         return Err("Share not found".to_string());
     };
     if !share.peers.iter().any(|p| p.node_id == clean_peer) {
+        share.removed_peers.retain(|t| t.node_id != clean_peer);
         share.peers.push(SharePeerPermission {
             node_id: clean_peer.clone(),
             name: peer_label,
             role: "editor".to_string(),
             allowed_paths: Vec::new(),
+            added_by: node.node_id_str.clone(),
+            updated_at: now_unix_secs(),
         });
     }
     save_collab_file(&vault_path, &state)?;
 
-    let (doc, updated_share) = engine.ensure_share_doc(&host, &vault_path, &share_id).await?;
-    if updated_share.owner_node_id == node.node_id_str || updated_share.owner_node_id.is_empty() {
-        let _ = engine
-            .publish_members_manifest(&doc, node.my_author, &updated_share)
-            .await;
+    let updated_share = state
+        .shares
+        .iter()
+        .find(|s| s.id == share_id)
+        .cloned()
+        .ok_or_else(|| "Share not found".to_string())?;
+    {
+        let eng_t = engine.clone();
+        let host_t = host.clone();
+        let share_t = updated_share.clone();
+        crate::spawn(async move {
+            let _ = eng_t.ensure_topic_sender(&host_t, &share_t).await;
+        });
     }
-    let _ = engine.ensure_topic_sender(&host, &updated_share).await;
 
     let offer = DirectShareOffer {
         id: next_op_id("offer"),
@@ -170,6 +180,8 @@ pub async fn collab_respond_share_offer(
                 },
                 role: "editor".to_string(),
                 allowed_paths: Vec::new(),
+                added_by: offer.owner_node_id.clone(),
+                updated_at: 0,
             });
         }
 
@@ -192,6 +204,7 @@ pub async fn collab_respond_share_offer(
             namespace_id: offer.namespace_id,
             doc_ticket: offer.doc_ticket,
             owner_author_id: offer.owner_author_id,
+            removed_peers: Vec::new(),
         };
         let mount_base = share_base_dir(&vault_path, &share, &node.node_id_str)?;
         fs::create_dir_all(&mount_base)
@@ -244,6 +257,12 @@ pub async fn collab_remove_trusted_device(
             let before = share.peers.len();
             share.peers.retain(|p| p.node_id != peer_node_id);
             if share.peers.len() != before {
+                share.removed_peers.retain(|t| t.node_id != peer_node_id);
+                share.removed_peers.push(RemovedPeerTombstone {
+                    node_id: peer_node_id.clone(),
+                    removed_by: node.node_id_str.clone(),
+                    removed_at: now_unix_secs(),
+                });
                 owned_updated_shares.push(share.id.clone());
             }
         }
@@ -251,10 +270,14 @@ pub async fn collab_remove_trusted_device(
     save_collab_file(&vault_path, &state)?;
 
     for sid in owned_updated_shares {
-        if let Ok((doc, updated_share)) = engine.ensure_share_doc(&host, &vault_path, &sid).await {
-            let _ = engine
-                .publish_members_manifest(&doc, node.my_author, &updated_share)
-                .await;
+        {
+            let eng_g = engine.clone();
+            let host_g = host.clone();
+            let vp_g = vault_path.clone();
+            let sid_g = sid.clone();
+            crate::spawn(async move {
+                let _ = eng_g.gossip_share_membership(&host_g, &vp_g, &sid_g).await;
+            });
         }
         if let Ok(peer_ep) = peer_node_id.parse::<EndpointId>() {
             let node_c = node.clone();

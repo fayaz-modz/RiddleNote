@@ -14,8 +14,8 @@ use super::paths::*;
 use super::store::*;
 use super::types::*;
 use super::{
-    apply_share_ticket_updates, share_ticket_sync_for_peer,
-    upsert_trusted_device, is_share_pending_mount, CollabEngine,
+    apply_share_ticket_updates, merge_share_membership, peers_including_owner,
+    share_ticket_sync_for_peer, upsert_trusted_device, is_share_pending_mount, CollabEngine,
 };
 
 impl CollabEngine {
@@ -126,11 +126,7 @@ impl CollabEngine {
                     share.owner_node_id.clone()
                 };
                 if share.peers.iter().any(|p| p.node_id == remote_peer) {
-                    drop(state);
-                    let share = match self.ensure_share_doc(host, &vp, &share_id).await {
-                        Ok((_, s)) => s,
-                        Err(_) => share,
-                    };
+                    let peers = peers_including_owner(&true_owner_id, &share.owner_name, &share.peers);
                     return SyncWireResponse::JoinAccepted {
                         share_id: share.id,
                         share_name: share.name,
@@ -142,7 +138,7 @@ impl CollabEngine {
                         namespace_id: share.namespace_id,
                         doc_ticket: share.doc_ticket,
                         owner_author_id: share.owner_author_id,
-                        peers: share.peers,
+                        peers,
                     };
                 }
                 let code = pairing_code(&share_id, &local_id, remote_peer);
@@ -208,26 +204,24 @@ impl CollabEngine {
                     return SyncWireResponse::JoinRejected;
                 };
                 if share.peers.iter().any(|p| p.node_id == remote_peer) {
-                    let share = match self.ensure_share_doc(host, &vp, &share_id).await {
-                        Ok((_, s)) => s,
-                        Err(_) => share,
+                    let true_owner_id = if share.owner_node_id.is_empty() {
+                        local_id
+                    } else {
+                        share.owner_node_id.clone()
                     };
+                    let peers = peers_including_owner(&true_owner_id, &share.owner_name, &share.peers);
                     return SyncWireResponse::JoinAccepted {
                         share_id: share.id,
                         share_name: share.name,
                         scope: share.scope,
                         target_path: share.target_path,
                         topic_id: share.topic_id,
-                        owner_node_id: if share.owner_node_id.is_empty() {
-                            local_id
-                        } else {
-                            share.owner_node_id
-                        },
+                        owner_node_id: true_owner_id,
                         owner_name: share.owner_name,
                         namespace_id: share.namespace_id,
                         doc_ticket: share.doc_ticket,
                         owner_author_id: share.owner_author_id,
-                        peers: share.peers,
+                        peers,
                     };
                 }
                 if let Some(pending) = state
@@ -409,16 +403,6 @@ impl CollabEngine {
                             .retain(|o| !(o.share_id == share_id && o.owner_node_id == remote_peer));
                         if state.shares.len() != before {
                             let _ = save_collab_file(&vp, &state);
-                            self.inner
-                                .iroh_docs
-                                .lock()
-                                .await
-                                .remove(&(vp.clone(), share_id.clone()));
-                            self.inner
-                                .subscribed_docs
-                                .lock()
-                                .await
-                                .remove(&(vp.clone(), share_id.clone()));
                             self.emit_state(host, &vp).await;
                         }
                     }
@@ -524,6 +508,60 @@ impl CollabEngine {
                     node_avatar_id,
                     scoped_open_files: scoped,
                     share_tickets: out_tickets,
+                }
+            }
+            SyncWireRequest::SyncMembership {
+                share_id,
+                sender_node_id,
+                owner_node_id: _,
+                owner_name,
+                peers,
+                removed_peers,
+            } => {
+                if sender_node_id != remote_peer {
+                    return SyncWireResponse::Error {
+                        message: "Mismatched membership sender".to_string(),
+                    };
+                }
+                let Some(vp) = vault_opt else {
+                    return SyncWireResponse::Error {
+                        message: "No active vault".to_string(),
+                    };
+                };
+                let Ok(mut state) = load_collab_file(&vp) else {
+                    return SyncWireResponse::Error {
+                        message: "Failed to load collab state".to_string(),
+                    };
+                };
+                let changed = merge_share_membership(
+                    &mut state,
+                    &share_id,
+                    remote_peer,
+                    &local_id,
+                    &owner_name,
+                    &peers,
+                    &removed_peers,
+                );
+                if changed {
+                    let _ = save_collab_file(&vp, &state);
+                    self.emit_state(host, &vp).await;
+                }
+                let Some(share) = state.shares.iter().find(|s| s.id == share_id) else {
+                    return SyncWireResponse::Error {
+                        message: "Share not found".to_string(),
+                    };
+                };
+                let true_owner = if share.owner_node_id.is_empty() {
+                    local_id
+                } else {
+                    share.owner_node_id.clone()
+                };
+                SyncWireResponse::MembershipState {
+                    share_id: share.id.clone(),
+                    owner_node_id: true_owner.clone(),
+                    owner_name: share.owner_name.clone(),
+                    peers: peers_including_owner(&true_owner, &share.owner_name, &share.peers),
+                    removed_peers: share.removed_peers.clone(),
                 }
             }
             SyncWireRequest::DeleteAck { .. } => SyncWireResponse::DeleteAckOk,

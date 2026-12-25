@@ -198,6 +198,13 @@ impl IndexDb {
         Ok(self.get_meta()?.index_epoch)
     }
 
+    /// Reset all peer sync cursors to 0 so the next handshake exchanges a full index delta
+    /// (used when entering join/merge mode on an existing local vault).
+    pub fn reset_all_peer_cursors(&self) -> SyncResult<()> {
+        self.conn.execute("DELETE FROM peers", [])?;
+        Ok(())
+    }
+
     pub fn alloc_local_seq(&self) -> SyncResult<u64> {
         let seq: i64 = self.conn.query_row(
             "SELECT next_local_seq FROM meta WHERE singleton = 1",
