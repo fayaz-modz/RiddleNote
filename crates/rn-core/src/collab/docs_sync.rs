@@ -126,6 +126,9 @@ impl CollabEngine {
         vault_path: &str,
         share_id: &str,
     ) -> Result<(IrohDoc, ShareEntry), String> {
+        // Serialize doc opening/creation engine-wide: concurrent first
+        // opens must not race to create duplicate namespaces.
+        let _ensure_guard = self.inner.doc_ensure_lock.lock().await;
         let node = self.ensure_node_with_host(host).await?;
         let local_id = node.node_id_str.clone();
         let my_author = node.my_author;
@@ -639,10 +642,12 @@ impl CollabEngine {
                 continue;
             }
             let doc_key = format!("{PREFIX_CRDT}{rel_path}");
-            match doc
-                .set_bytes(node.my_author, doc_key.into_bytes(), state_bytes)
-                .await
-            {
+            let publish_result = {
+                let _pg = self.inner.publish_lock.lock().await;
+                doc.set_bytes(node.my_author, doc_key.into_bytes(), state_bytes)
+                    .await
+            };
+            match publish_result {
                 Ok(_) => {
                     local_state.published_crdt_hashes.insert(key_str, hash_hex);
                     save_docs_sync_state(&vault_path, &local_state);
@@ -704,6 +709,9 @@ impl CollabEngine {
         if !is_authorized_for_path(share, &node.node_id_str, &op.rel_path, true) {
             return;
         }
+        // Serialize the erase+publish section against flush/reconcile
+        // publishes; release before start_sync/reconcile below.
+        let publish_guard = self.inner.publish_lock.lock().await;
         let _ = self
             .erase_own_path_entries_for_doc(&doc, node.my_author, op.rel_path.as_str(), op.is_dir)
             .await;
@@ -711,6 +719,7 @@ impl CollabEngine {
             let key = format!("{PREFIX_DELETE}{}", op.id);
             let _ = doc.set_bytes(node.my_author, key.into_bytes(), bytes).await;
         }
+        drop(publish_guard);
         let addrs = all_member_addrs(share, &node.node_id_str);
         if !addrs.is_empty() {
             let _ = doc.start_sync(addrs).await;

@@ -91,7 +91,15 @@ pub fn watch_vault(
     if guard.as_ref().map(|(path, _)| path.as_str()) == Some(vault_path) {
         return Ok(());
     }
-    *guard = None;
+    // Leak the replaced watcher instead of dropping it: notify's
+    // inotify thread is not joined on drop and can still be delivering
+    // events (locking its internal mutexes) after the watcher state is
+    // freed — on Android that surfaces as FORTIFY "pthread_mutex_lock
+    // called on a destroyed mutex" aborts. Watchers are only replaced
+    // on vault switch, so the leak is bounded by switches.
+    if let Some((_, old_watcher)) = guard.take() {
+        std::mem::forget(old_watcher);
+    }
 
     let watched_vp = vault_path.to_string();
     let mut notify_watcher = notify::recommended_watcher(
@@ -138,7 +146,10 @@ pub fn watch_vault(
 
 pub fn unwatch_vault(watcher: &VaultWatcher) {
     if let Ok(mut guard) = watcher.inner.lock() {
-        *guard = None;
+        // See watch_vault: leak rather than drop (notify thread race).
+        if let Some((_, old_watcher)) = guard.take() {
+            std::mem::forget(old_watcher);
+        }
     }
 }
 

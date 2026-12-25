@@ -1327,6 +1327,10 @@ pub async fn developer_set_background_sync(
         .await;
 
     if service_enabled {
+        // Explicit user action from Settings: asking for the notification
+        // permission here is appropriate (the UI explains it first).
+        // Autostart on app launch deliberately does NOT do this.
+        let _ = crate::android_bg::android_bg_request_notification_permission(app.clone()).await;
         let _ = crate::android_bg::start(&app, &bg_summary_text(&cfg.developer)).await;
     } else {
         let _ = crate::android_bg::stop(&app).await;

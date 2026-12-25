@@ -100,6 +100,11 @@ pub(crate) struct CollabEngineInner {
     pub peer_statuses: Mutex<HashMap<String, PeerStatus>>,
     pub pending_outgoing_offers: Mutex<HashMap<(String, String, String), DirectShareOffer>>,
     pub share_sync_locks: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+    /// Serializes `ensure_share_doc` (namespace create/import race).
+    pub doc_ensure_lock: Mutex<()>,
+    /// Serializes iroh-docs `set_bytes` publishing: flush, reconcile and
+    /// delete-op publishing must never write entries concurrently.
+    pub publish_lock: Mutex<()>,
     pub sync_status: Mutex<SyncStatusPayload>,
     pub active_vault: RwLock<Option<String>>,
     pub local_device_name: RwLock<String>,
@@ -133,6 +138,8 @@ impl Default for CollabEngineInner {
             peer_statuses: Mutex::new(HashMap::new()),
             pending_outgoing_offers: Mutex::new(HashMap::new()),
             share_sync_locks: Mutex::new(HashMap::new()),
+            doc_ensure_lock: Mutex::new(()),
+            publish_lock: Mutex::new(()),
             sync_status: Mutex::new(SyncStatusPayload {
                 state: "idle".to_string(),
                 bytes_per_sec: 0,

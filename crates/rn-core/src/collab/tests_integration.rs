@@ -27,7 +27,7 @@ use super::host::{CollabHost, MemoryCollabHost};
 use super::*;
 
 const SHARE_ID: &str = "share-integration-1";
-const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Heavy two-endpoint tests serialize against each other: creating many
 /// iroh endpoints at once makes relay discovery flaky (observed timeouts

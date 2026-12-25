@@ -62,7 +62,41 @@ impl CollabEngine {
         share_id: &str,
     ) -> Result<CollabSyncResult, String> {
         let lock = self.share_sync_lock(vault_path, share_id).await;
-        let _guard = lock.lock().await;
+        // Single-flight with coalescing: never run two reconciles for
+        // the same share concurrently (background loop, iroh-docs
+        // subscription, and manual sync_now all funnel through here).
+        // If a run is already in progress, wait for it; afterwards only
+        // re-run if new pending work was marked while it was running
+        // (the in-progress run clears the pending mark when it starts,
+        // so a mark present now means changes arrived after its scan).
+        let _guard = match lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let g = lock.lock().await;
+                let has_pending = self
+                    .inner
+                    .pending_sync
+                    .lock()
+                    .await
+                    .remove(&(vault_path.to_string(), share_id.to_string()));
+                if !has_pending {
+                    return Ok(CollabSyncResult {
+                        updated_files: Vec::new(),
+                        merged_files: Vec::new(),
+                        pushed_files: Vec::new(),
+                        conflict_files: Vec::new(),
+                        peers_contacted: 0,
+                        errors: Vec::new(),
+                    });
+                }
+                g
+            }
+        };
+        self.inner
+            .pending_sync
+            .lock()
+            .await
+            .remove(&(vault_path.to_string(), share_id.to_string()));
 
         let node = self.ensure_node_with_host(host).await?;
         let local_id = node.node_id_str.clone();
@@ -787,14 +821,17 @@ impl CollabEngine {
                 } else {
                     let mut newly_marked = false;
                     // While a tombstone is Pending, keep waiting quietly for the
-                    // peer's accept/reject ack. Only surface the Restore option on
-                    // manual sync (`in_sync_now`) or once it is no longer Pending.
+                    // peer's accept/reject ack. Surface the Restore option only
+                    // for still-Pending tombstones on manual sync (`in_sync_now`).
+                    // An Acked tombstone (every peer accepted the delete) must
+                    // stay Acked even while the entry erase is still
+                    // replicating — flipping it to Rejected would block GC
+                    // forever and offer a bogus restore for a confirmed delete.
                     for t in local_sync_state.local_delete_tombstones.iter_mut() {
                         let should_offer = t.share_id == share.id
                             && path_matches_delete(&rel, &t.rel_path, t.is_dir)
-                            && t.status != crate::collab::types::DeleteTombstoneStatus::Rejected
-                            && (in_sync_now
-                                || t.status != crate::collab::types::DeleteTombstoneStatus::Pending);
+                            && t.status == crate::collab::types::DeleteTombstoneStatus::Pending
+                            && in_sync_now;
                         if should_offer {
                             t.status = crate::collab::types::DeleteTombstoneStatus::Rejected;
                             if !t.rejected_peers.contains(sender_node) {
@@ -1166,12 +1203,15 @@ impl CollabEngine {
                     }
                 } else if local_sync_state.published_crdt_hashes.get(&pub_key) != Some(&state_hash) {
                     let doc_key = format!("{PREFIX_CRDT}{rel}");
-                    match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        doc.set_bytes(my_author, doc_key.into_bytes(), state_bytes),
-                    )
-                    .await
-                    {
+                    let publish_result = {
+                        let _pg = self.inner.publish_lock.lock().await;
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            doc.set_bytes(my_author, doc_key.into_bytes(), state_bytes),
+                        )
+                        .await
+                    };
+                    match publish_result {
                         Ok(Ok(_)) => {
                             local_sync_state
                                 .published_crdt_hashes
