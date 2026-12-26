@@ -90,6 +90,7 @@ pub struct LiveVaultHost {
     pub dispatcher: IpcDispatcher<RealFs, RealClock>,
     pub node: IrohSyncNode<RealFs, RealClock>,
     pub watcher: VaultFsWatcher,
+    db_backend: Arc<Mutex<dyn rn_sync::db_transport::DbSyncBackend>>,
     _vault_lock: VaultLock,
     on_local_scan_changed: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     ipc_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -225,13 +226,13 @@ impl LiveVaultHost {
             Some(ep) => IrohSyncNode::attach_to_endpoint(
                 ep,
                 engine_arc.clone(),
-                Some(db_backend),
+                Some(db_backend.clone()),
                 PeerAccess::default(),
             ),
             None => IrohSyncNode::bind(
                 standalone_key.expect("standalone key present"),
                 engine_arc.clone(),
-                Some(db_backend),
+                Some(db_backend.clone()),
                 PeerAccess::default(),
             )
             .await
@@ -253,6 +254,7 @@ impl LiveVaultHost {
             dispatcher,
             node,
             watcher,
+            db_backend,
             _vault_lock: vault_lock,
             on_local_scan_changed,
             ipc_task: Mutex::new(ipc_task),
@@ -393,12 +395,52 @@ impl LiveVaultHost {
         Ok(())
     }
 
-    pub fn rescan(&self) -> Result<ScanSummary, String> {
-        let mut eng = self
-            .engine
+    /// Reconcile `db_sync_state` in `index.db` against every live `.rdb` file on disk
+    /// (refreshing cached frontiers and rotating writer IDs if an older backup was restored).
+    /// Never holds `self.engine` while locking `self.db_backend`.
+    pub fn reconcile_databases(&self) -> Result<usize, String> {
+        let rdb_ids: Vec<String> = {
+            let eng = self
+                .engine
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            eng.db
+                .list_entries()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|e| !e.deleted && e.kind == FileKind::Database)
+                .map(|e| e.file_id)
+                .collect()
+        };
+        if rdb_ids.is_empty() {
+            return Ok(0);
+        }
+        let reconcile_db = IndexDb::open(&self.index_path).map_err(|e| e.to_string())?;
+        let mut backend = self
+            .db_backend
             .lock()
-            .map_err(|_| "engine mutex poisoned".to_string())?;
-        eng.rescan().map_err(|e| e.to_string())
+            .map_err(|_| "db_backend mutex poisoned".to_string())?;
+        let mut reconciled = 0usize;
+        for fid in rdb_ids {
+            if DbSyncCoordinator::reconcile_startup(&reconcile_db, &mut *backend, &fid, false)
+                .is_ok()
+            {
+                reconciled += 1;
+            }
+        }
+        Ok(reconciled)
+    }
+
+    pub fn rescan(&self) -> Result<ScanSummary, String> {
+        let summary = {
+            let mut eng = self
+                .engine
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            eng.rescan().map_err(|e| e.to_string())?
+        };
+        let _ = self.reconcile_databases();
+        Ok(summary)
     }
 
     /// Put this vault's `VaultEngine` into two-way Merge Vault (`join_mode`) before syncing

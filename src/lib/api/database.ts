@@ -90,7 +90,7 @@ export function subscribeDbChanges(fn: DbChangeListener): () => void {
 }
 
 let dbBridgeStarted = false;
-function ensureDbEventBridge() {
+export function ensureDbEventBridge() {
   if (dbBridgeStarted || typeof window === "undefined") return;
   dbBridgeStarted = true;
   void listen<{ path?: string }>("db-changed", (ev) => {

@@ -729,8 +729,15 @@ pub async fn collab_dismiss_rejected_delete(
 // ---- databases ----
 
 #[tauri::command]
-pub fn db_create(pool: State<'_, DatabasePool>, path: String, node_id: String) -> Result<String, String> {
-    rn_core::database::db_create(&pool, path, node_id)
+pub fn db_create(
+    app: AppHandle,
+    pool: State<'_, DatabasePool>,
+    path: String,
+    node_id: String,
+) -> Result<String, String> {
+    let id = rn_core::database::db_create(&pool, path, node_id)?;
+    schedule_v2_sync_after(&app, 150, true, "db_created");
+    Ok(id)
 }
 
 #[tauri::command]
@@ -750,7 +757,9 @@ pub fn db_add_table(
     dedup_mode: Option<String>,
 ) -> Result<String, String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_add_table(Some(&hooks), &pool, path, node_id, name, columns, dedup_mode)
+    let id = rn_core::database::db_add_table(Some(&hooks), &pool, path, node_id, name, columns, dedup_mode)?;
+    notify_db_v2_mutated(&app);
+    Ok(id)
 }
 
 #[tauri::command]
@@ -766,7 +775,9 @@ pub fn db_add_column(
     target_column: Option<String>,
 ) -> Result<String, String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_add_column(Some(&hooks), &pool, path, node_id, table, name, kind, target_table, target_column)
+    let id = rn_core::database::db_add_column(Some(&hooks), &pool, path, node_id, table, name, kind, target_table, target_column)?;
+    notify_db_v2_mutated(&app);
+    Ok(id)
 }
 
 #[tauri::command]
@@ -779,7 +790,9 @@ pub fn db_rename_table(
     new_name: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_rename_table(Some(&hooks), &pool, path, node_id, table, new_name)
+    rn_core::database::db_rename_table(Some(&hooks), &pool, path, node_id, table, new_name)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -791,7 +804,9 @@ pub fn db_drop_table(
     table: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_drop_table(Some(&hooks), &pool, path, node_id, table)
+    rn_core::database::db_drop_table(Some(&hooks), &pool, path, node_id, table)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -805,7 +820,9 @@ pub fn db_rename_column(
     new_name: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_rename_column(Some(&hooks), &pool, path, node_id, table, column, new_name)
+    rn_core::database::db_rename_column(Some(&hooks), &pool, path, node_id, table, column, new_name)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -818,7 +835,9 @@ pub fn db_drop_column(
     column: String,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_drop_column(Some(&hooks), &pool, path, node_id, table, column)
+    rn_core::database::db_drop_column(Some(&hooks), &pool, path, node_id, table, column)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -832,7 +851,9 @@ pub fn db_set_column_indexed(
     indexed: bool,
 ) -> Result<(), String> {
     let hooks = sync_hooks(&app);
-    rn_core::database::db_set_column_indexed(Some(&hooks), &pool, path, node_id, table, column, indexed)
+    rn_core::database::db_set_column_indexed(Some(&hooks), &pool, path, node_id, table, column, indexed)?;
+    notify_db_v2_mutated(&app);
+    Ok(())
 }
 
 fn notify_db_v2_mutated(app: &AppHandle) {

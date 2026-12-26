@@ -13,7 +13,6 @@ import {
   collabRespondShareOffer,
   collabSaveShare,
   collabSetOpenFile,
-  collabSyncNow,
 } from "$lib/api/collab";
 import {
   syncV2ApproveDelete,
@@ -582,43 +581,24 @@ export async function syncNowV2(vaultPath: string) {
   }
 }
 
-export async function syncCollabShare(vaultPath: string, shareId: string) {
+export async function syncCollabShare(vaultPath: string, _shareId: string) {
   collabStore.syncing = true;
   try {
     const win = await syncNowV2(vaultPath);
-    const res = await collabSyncNow(vaultPath, shareId).catch(() => ({
-      updatedFiles: [] as string[],
-      pushedFiles: [] as string[],
-      mergedFiles: [] as string[],
-      conflictFiles: [] as string[],
-      errors: [] as string[],
-      peersContacted: win.syncedPeers ?? 0,
-    }));
-    const v2Errors = win.errors ?? [];
-    if (v2Errors.length > 0 && (!res.errors || res.errors.length === 0)) {
-      res.errors = v2Errors;
-    }
-    if ((win.syncedPeers ?? 0) > (res.peersContacted ?? 0)) {
-      res.peersContacted = win.syncedPeers ?? 0;
-    }
-    const updated = res.updatedFiles ?? [];
-    const pushed = res.pushedFiles ?? [];
-    const merged = res.mergedFiles ?? [];
-    const conflicts = res.conflictFiles ?? [];
-    const errors = res.errors ?? [];
+    const errors = win.errors ?? [];
+    const peersContacted = win.syncedPeers ?? 0;
     collabStore.lastSyncResult = {
       at: Date.now(),
-      updatedFiles: updated,
-      pushedFiles: pushed,
-      mergedFiles: merged,
-      conflictFiles: conflicts,
+      updatedFiles: [],
+      pushedFiles: [],
+      mergedFiles: [],
+      conflictFiles: [],
       errors,
-      peersContacted: res.peersContacted,
+      peersContacted,
     };
-    const total = updated.length + merged.length + pushed.length + conflicts.length;
     if (errors.length > 0) {
       collabStore.status =
-        res.peersContacted === 0
+        peersContacted === 0
           ? `Sync offline: ${errors[0]}`
           : `Sync warning (${errors.length}): ${errors[0]}`;
       pushPluginNotification("collab", errors[0], {
@@ -626,22 +606,13 @@ export async function syncCollabShare(vaultPath: string, shareId: string) {
         kind: "error",
         durationMs: 6000,
       });
-    } else if (conflicts.length > 0) {
-      collabStore.status = `${conflicts.length} conflict(s) found`;
-      pushPluginNotification(
-        "collab",
-        `Conflicts in: ${conflicts.slice(0, 3).join(", ")}`,
-        {
-          title: "Sync conflicts detected",
-          kind: "warning",
-          durationMs: 6000,
-        }
-      );
     } else {
+      const blobs = win.fetchedBlobs ?? 0;
+      const dbOps = win.dbOpsApplied ?? 0;
       collabStore.status =
-        total > 0
-          ? `Synced ${updated.length} down, ${pushed.length} up, ${merged.length} merged`
-          : `Synced (${res.peersContacted} peer${res.peersContacted === 1 ? "" : "s"})`;
+        blobs > 0 || dbOps > 0
+          ? `Synced (${peersContacted} peer${peersContacted === 1 ? "" : "s"} · ${blobs} blobs, ${dbOps} db ops)`
+          : `Synced (${peersContacted} peer${peersContacted === 1 ? "" : "s"})`;
     }
     return res;
   } catch (err) {

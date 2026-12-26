@@ -29,6 +29,7 @@ import {
   dbUpdateCells,
   formatDbValue,
   plainDbCellValue,
+  ensureDbEventBridge,
   subscribeDbChanges,
   vaultQuery,
   type DbQueryResult,
@@ -1199,6 +1200,7 @@ function handleSubscriptionMessage(
       ctx.vaultEntries ?? []
     );
     if (spec) {
+      if (spec.kind === "db") ensureDbEventBridge();
       riddleEventBus.subscribeForWindow(source, data.subId, spec);
     }
     return true;
