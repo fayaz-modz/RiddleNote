@@ -587,14 +587,17 @@ export async function syncCollabShare(vaultPath: string, _shareId: string) {
     const win = await syncNowV2(vaultPath);
     const errors = win.errors ?? [];
     const peersContacted = win.syncedPeers ?? 0;
-    collabStore.lastSyncResult = {
-      at: Date.now(),
-      updatedFiles: [],
-      pushedFiles: [],
-      mergedFiles: [],
-      conflictFiles: [],
+    const res = {
+      updatedFiles: [] as string[],
+      pushedFiles: [] as string[],
+      mergedFiles: [] as string[],
+      conflictFiles: [] as string[],
       errors,
       peersContacted,
+    };
+    collabStore.lastSyncResult = {
+      at: Date.now(),
+      ...res,
     };
     if (errors.length > 0) {
       collabStore.status =

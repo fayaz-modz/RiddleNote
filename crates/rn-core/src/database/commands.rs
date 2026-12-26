@@ -38,7 +38,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 fn canonical_key(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+    let norm = super::normalize_db_path(Path::new(path));
+    std::fs::canonicalize(&norm).unwrap_or(norm)
 }
 
 impl DatabasePool {

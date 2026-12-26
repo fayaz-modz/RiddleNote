@@ -96,6 +96,18 @@ fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// Normalize mixed forward/back slashes in Windows verbatim paths (`\\?\...`).
+/// Win32 disables slash normalization for `\\?\` paths, so a path like
+/// `\\?\C:\vault/sub/file.rdb` fails `exists()` / SQLite `open()` unless `/` -> `\`.
+pub(crate) fn normalize_db_path(path: &Path) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if raw.starts_with(r"\\?\") && raw.contains('/') {
+            return PathBuf::from(raw.replace('/', r"\"));
+        }
+    }
+    path.to_path_buf()
+}
+
 
 #[allow(dead_code)]
 impl Database {
@@ -116,6 +128,8 @@ impl Database {
     }
 
     fn open_inner(path: &Path, node_id: &str, delta_cap: Option<usize>, synchronous: &str, create: bool) -> DbResult<Database> {
+        let norm_path = normalize_db_path(path);
+        let path = norm_path.as_path();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;

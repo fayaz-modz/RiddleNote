@@ -75,6 +75,13 @@ export function dbNodeId(): string {
 }
 
 export function dbAbsolutePath(vaultPath: string, relPath: string): string {
+  // Windows verbatim paths (\\?\...) disable Win32 slash normalization, so
+  // mixing forward slashes into a Windows path makes fs/SQLite report "does not exist".
+  if (/^\\\\\?\\/.test(vaultPath) || /^[A-Za-z]:\\/.test(vaultPath)) {
+    const base = vaultPath.replace(/[\\/]+$/, "");
+    const rel = relPath.replace(/^[\\/]+/, "").replace(/\//g, "\\");
+    return `${base}\\${rel}`;
+  }
   return `${vaultPath.replace(/\/$/, "")}/${relPath.replace(/^\//, "")}`;
 }
 
