@@ -477,7 +477,12 @@ export function buildNotebookSrcdoc(opts: BuildNotebookSrcdocOptions): string {
       box.className = "rn-sql-result";
       block.appendChild(box);
       try {
-        const res = await window.riddlenote.vault.query(sql);
+        const dbMatch = sql.match(/^db\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)\s*([\s\S]*)$/i);
+        const res = dbMatch
+          ? await window.riddlenote
+              .db(String(dbMatch[1] || dbMatch[2] || dbMatch[3] || "").trim())
+              .query(String(dbMatch[4] || "").trim())
+          : await window.riddlenote.vault.query(sql);
         box.replaceChildren(__buildTable(res.columns || [], res.rows || []));
       } catch (err) {
         __renderError(box, err);

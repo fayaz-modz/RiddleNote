@@ -928,39 +928,81 @@ export interface RiddleHostOptions {
   vaultEntries: VaultEntry[];
 }
 
+/**
+ * Parse an optional leading `db(filename)` directive from an inline or fenced `sql:` body.
+ * Examples:
+ *   `db(timelog.rdb) SELECT * FROM entries`
+ *   `db("folder/tasks.rdb")\nSELECT * FROM tasks`
+ */
+export function parseSqlTarget(raw: string): { db: string | null; sql: string } {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^db\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)\s*([\s\S]*)$/i);
+  if (!m) {
+    return { db: null, sql: trimmed };
+  }
+  const db = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  const sql = (m[4] ?? "").trim();
+  return { db: db || null, sql };
+}
+
+/** Resolve a `.rdb` database reference (relative path, filename, or stem) to an absolute path. */
+export function resolveVaultDbAbsolutePath(
+  vaultPath: string,
+  vaultEntries: VaultEntry[],
+  ref: unknown
+): string {
+  const wanted = String(ref ?? "").trim();
+  const extra = Array.from(createdDbPaths.get(vaultPath) ?? []).map((relPath) => ({
+    relPath,
+    isDir: false,
+  }));
+  const seen = new Set<string>();
+  const dbs = [...vaultEntries, ...extra].filter((e) => {
+    if (e.isDir || !e.relPath.toLowerCase().endsWith(".rdb")) return false;
+    const key = e.relPath.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const found =
+    dbs.find((e) => e.relPath === wanted) ??
+    dbs.find((e) => e.relPath.toLowerCase() === wanted.toLowerCase()) ??
+    dbs.find((e) => {
+      const base = e.relPath.split("/").pop() ?? "";
+      return (
+        base.toLowerCase() === wanted.toLowerCase() ||
+        base.replace(/\.rdb$/i, "").toLowerCase() === wanted.toLowerCase()
+      );
+    });
+  if (!found) {
+    const available = dbs.map((e) => e.relPath).join(", ") || "(none in vault)";
+    throw new Error(`database not found: ${wanted || "(empty)"} — available: ${available}`);
+  }
+  return dbAbsolutePath(vaultPath, found.relPath);
+}
+
+/** Execute a `sql:` block/inline query against either a targeted `.rdb` file or the vault index. */
+export async function executeSqlQuery(
+  vaultPath: string,
+  vaultEntries: VaultEntry[],
+  rawCode: string,
+  params: unknown[] = []
+): Promise<DbQueryResult> {
+  const { db, sql } = parseSqlTarget(rawCode);
+  if (!sql) {
+    throw new Error("SQL query is empty");
+  }
+  if (db) {
+    const absPath = resolveVaultDbAbsolutePath(vaultPath, vaultEntries, db);
+    return dbQuery(absPath, sql, params);
+  }
+  return vaultQuery(buildVaultTables(getActiveVaultIndex()), sql, params);
+}
+
 export function createRiddleHost(opts: RiddleHostOptions) {
   const index = () => getActiveVaultIndex();
-
-  function resolveDbPath(ref: unknown): string {
-    const wanted = String(ref ?? "").trim();
-    const extra = Array.from(createdDbPaths.get(opts.vaultPath) ?? []).map((relPath) => ({
-      relPath,
-      isDir: false,
-    }));
-    const seen = new Set<string>();
-    const dbs = [...opts.vaultEntries, ...extra].filter((e) => {
-      if (e.isDir || !e.relPath.toLowerCase().endsWith(".rdb")) return false;
-      const key = e.relPath.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-    const found =
-      dbs.find((e) => e.relPath === wanted) ??
-      dbs.find((e) => e.relPath.toLowerCase() === wanted.toLowerCase()) ??
-      dbs.find((e) => {
-        const base = e.relPath.split("/").pop() ?? "";
-        return (
-          base.toLowerCase() === wanted.toLowerCase() ||
-          base.replace(/\.rdb$/i, "").toLowerCase() === wanted.toLowerCase()
-        );
-      });
-    if (!found) {
-      const available = dbs.map((e) => e.relPath).join(", ") || "(none in vault)";
-      throw new Error(`database not found: ${wanted || "(empty)"} — available: ${available}`);
-    }
-    return dbAbsolutePath(opts.vaultPath, found.relPath);
-  }
+  const resolveDbPath = (ref: unknown) =>
+    resolveVaultDbAbsolutePath(opts.vaultPath, opts.vaultEntries, ref);
 
   async function handle(method: string, args: Record<string, unknown>): Promise<unknown> {
     const idx = index();
@@ -1254,7 +1296,7 @@ export function mountRiddleExec(
       target.textContent = "…";
       void (async () => {
         try {
-          const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), code);
+          const res = await executeSqlQuery(opts.vaultPath, opts.vaultEntries, code);
           if (cancelled) return;
           renderSqlQueryResult(target, res, true);
         } catch (e) {
@@ -1422,7 +1464,7 @@ export function hydrateRiddleBlocks(
     for (const { block, inline, src } of sqlTargets) {
       if (!block.isConnected) continue;
       try {
-        const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), src);
+        const res = await executeSqlQuery(opts.vaultPath, opts.vaultEntries, src);
         if (!block.isConnected) continue;
         renderSqlQueryResult(block, res, inline);
       } catch (e) {

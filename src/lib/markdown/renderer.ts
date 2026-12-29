@@ -551,13 +551,17 @@ export function renderMarkdownToHtml(
   }
   const notebookJsPreamble = jsPreambleParts.join("\n/*__RN_JS_BLOCK__*/\n");
 
-  // Executable sql: fenced blocks (hydrated by MarkdownPreview via vault_query)
+  // Executable sql: fenced blocks (supports optional `db(filename)` header)
   processed = processed.replace(
-    /```sql:\r?\n([\s\S]*?)```/g,
-    (_m, rawBody: string) =>
-      stash(
-        `<div class="rn-sql-block" data-rn-sql="true"><pre class="rn-sql-src">${escapeHtml(rawBody.trim())}</pre></div>`
-      )
+    /```sql:(?:[ \t]+([^\r\n]+))?\r?\n([\s\S]*?)```/g,
+    (_m, header: string | undefined, rawBody: string) => {
+      const hdr = (header ?? "").trim();
+      const body = rawBody.trim();
+      const full = hdr ? `${hdr}\n${body}` : body;
+      return stash(
+        `<div class="rn-sql-block" data-rn-sql="true"><pre class="rn-sql-src">${escapeHtml(full)}</pre></div>`
+      );
+    }
   );
 
   // Executable js: fenced blocks (sandboxed iframe + riddle bridge in preview)

@@ -75,7 +75,6 @@
     }
     return buildSandboxedHtmlSrcdoc(content, allowInlineJs, htmlFileFrameId, {
       relPath,
-      autoHeight: false,
     }).srcdoc;
   });
 

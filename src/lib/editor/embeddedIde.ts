@@ -216,7 +216,7 @@ const RIDDLENOTE_DB_INSTANCE_ITEMS: Completion[] = [
   { label: "onChange", type: "method", detail: "onChange(cb) → unsubscribe" },
   { label: "createTable", type: "method", detail: "createTable(name, [{ name, kind }])" },
   { label: "addTable", type: "method", detail: "Alias for createTable" },
-  { label: "addColumn", type: "method", detail: "addColumn(table, name, kind)" },
+  { label: "addColumn", type: "method", detail: "addColumn(table, name, kind, targetTable?, targetColumn?)" },
   { label: "renameTable", type: "method", detail: "renameTable(table, newName)" },
   { label: "dropTable", type: "method", detail: "dropTable(table)" },
   { label: "insertRow", type: "method", detail: "insertRow(table, values)" },
@@ -313,6 +313,20 @@ function sqlCompletions(
   ctx: CompletionContext,
   schemas: CachedDbSchema[]
 ): CompletionResult | null {
+  const beforeCursor = ctx.state.sliceDoc(Math.max(0, ctx.pos - 160), ctx.pos);
+  const dbDirective = beforeCursor.match(/db\([ \t]*["']?([^"')]*)$/i);
+  if (dbDirective) {
+    const partial = dbDirective[1];
+    return {
+      from: ctx.pos - partial.length,
+      options: schemas.map((s) => ({
+        label: s.baseName,
+        type: "constant",
+        detail: s.relPath,
+      })),
+      validFor: /^[^"')]*$/,
+    };
+  }
   const allTables: Array<CachedDbTable & { source: string }> = [
     ...VIRTUAL_VAULT_TABLES.map((t) => ({ ...t, source: "vault" })),
     ...schemas.flatMap((s) =>
