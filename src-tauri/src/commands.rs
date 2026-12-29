@@ -206,9 +206,13 @@ fn schedule_v2_sync_after(app: &AppHandle, delay_ms: u64, rescan: bool, reason: 
     static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     static DIRTY_AGAIN: AtomicBool = AtomicBool::new(false);
     static NEEDS_RESCAN: AtomicBool = AtomicBool::new(false);
+    static NEEDS_GOSSIP: AtomicBool = AtomicBool::new(false);
 
     if rescan {
         NEEDS_RESCAN.store(true, Ordering::SeqCst);
+    }
+    if rescan || reason == "peer_reconnected" || reason == "collab_mount_merge" {
+        NEEDS_GOSSIP.store(true, Ordering::SeqCst);
     }
     let already_in_flight = IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -229,7 +233,8 @@ fn schedule_v2_sync_after(app: &AppHandle, delay_ms: u64, rescan: bool, reason: 
         loop {
             DIRTY_AGAIN.store(false, Ordering::SeqCst);
             let do_rescan = NEEDS_RESCAN.swap(false, Ordering::SeqCst);
-            let _ = run_sync_v2_pass(&app2, do_rescan).await;
+            let do_gossip = NEEDS_GOSSIP.swap(false, Ordering::SeqCst);
+            let _ = run_sync_v2_pass(&app2, do_rescan, do_gossip).await;
             if !DIRTY_AGAIN.swap(false, Ordering::SeqCst) {
                 break;
             }
@@ -857,7 +862,7 @@ pub fn db_set_column_indexed(
 }
 
 fn notify_db_v2_mutated(app: &AppHandle) {
-    schedule_v2_sync_after(app, 150, false, "db_mutated");
+    schedule_v2_sync_after(app, 25, false, "db_mutated");
 }
 
 #[tauri::command]
@@ -1363,7 +1368,7 @@ pub(crate) async fn maybe_autostart(app: &AppHandle) {
             }
             if bg_on {
                 // Lightweight peer catch-up without triggering a redundant full-vault scan.
-                let _ = run_sync_v2_pass(&app2, false).await;
+                let _ = run_sync_v2_pass(&app2, false, true).await;
             }
         });
     }
@@ -1729,12 +1734,13 @@ fn emit_v2_sync_status(
 }
 
 pub(crate) async fn run_sync_v2_window(app: &AppHandle) -> Result<JsonValue, String> {
-    run_sync_v2_pass(app, true).await
+    run_sync_v2_pass(app, true, true).await
 }
 
 pub(crate) async fn run_sync_v2_pass(
     app: &AppHandle,
     do_rescan: bool,
+    do_gossip: bool,
 ) -> Result<JsonValue, String> {
     rn_sync::debug_log::log("sync", format!("run_sync_v2_pass start do_rescan={do_rescan}"));
     let paths = app_paths(app);
@@ -1801,25 +1807,26 @@ pub(crate) async fn run_sync_v2_pass(
         (total, 0, rn_sync::scanner::ScanSummary::default())
     };
 
-    // Exchange v2 membership gossip with reachable share peers first so transitive joins
-    // (e.g. A offline when B approved C, C offline when A & B sync) propagate into collab.json
-    // and PeerAccess before running the `riddlenote/sync/2` pass.
-    if let Ok(collab_pre) = rn_core::collab::store::load_collab_file(&vault_path) {
-        let collab_engine = engine_of(app);
-        let ch = collab_host(app);
-        let mut any_membership_update = false;
-        for share in &collab_pre.shares {
-            if let Ok(n) = collab_engine
-                .gossip_share_membership(&ch, &vault_path, &share.id)
-                .await
-            {
-                if n > 0 {
-                    any_membership_update = true;
+    // Exchange v2 membership gossip on rescan/startup/reconnect passes so hot delta pushes
+    // (e.g. live `.rdb` cell edits) don't stall behind sequential gossip timeouts.
+    if do_gossip {
+        if let Ok(collab_pre) = rn_core::collab::store::load_collab_file(&vault_path) {
+            let collab_engine = engine_of(app);
+            let ch = collab_host(app);
+            let mut any_membership_update = false;
+            for share in &collab_pre.shares {
+                if let Ok(n) = collab_engine
+                    .gossip_share_membership(&ch, &vault_path, &share.id)
+                    .await
+                {
+                    if n > 0 {
+                        any_membership_update = true;
+                    }
                 }
             }
-        }
-        if any_membership_update {
-            host.refresh_peer_access_from_collab();
+            if any_membership_update {
+                host.refresh_peer_access_from_collab();
+            }
         }
     }
 
@@ -1867,8 +1874,8 @@ pub(crate) async fn run_sync_v2_pass(
             app,
             "syncing",
             0,
-            total_peers,
-            format!("Syncing {total_peers} peer(s)… · {total_indexed} files indexed"),
+            0,
+            format!("Syncing {total_peers} peer(s)…"),
         );
     }
     let mut join_set = tokio::task::JoinSet::new();

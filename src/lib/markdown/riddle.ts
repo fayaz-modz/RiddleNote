@@ -684,7 +684,7 @@ export function riddleSrcdoc(
     "    } else if (Array.isArray(__r)) { __view('list', { items: __r }); }",
     "    else __view('text', { text: String(__r) });",
     "  }",
-    "} catch (e) { __view('error', { text: String((e && e.stack) || e) }); } })();",
+    "} catch (e) { const msg = e && typeof e === 'object' ? ((e.name ? e.name + ': ' : '') + (e.message || String(e))) : String(e); const st = e && e.stack ? String(e.stack) : ''; __view('error', { text: st && st.indexOf(e && e.message ? e.message : '__never__') === -1 ? msg + '\\n' + st : (st || msg) }); } })();",
   ].join("\n");
   void note;
   return `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;font:14px system-ui"><script>${shim}<\/script></body></html>`;
@@ -1200,7 +1200,7 @@ function handleSubscriptionMessage(
       ctx.vaultEntries ?? []
     );
     if (spec) {
-      if (spec.kind === "db") ensureDbEventBridge();
+      if (spec.kind === "db" || spec.kind === "table" || spec.kind === "column") ensureDbEventBridge();
       riddleEventBus.subscribeForWindow(source, data.subId, spec);
     }
     return true;

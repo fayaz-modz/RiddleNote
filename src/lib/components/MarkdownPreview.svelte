@@ -18,6 +18,12 @@
   import { getTaskStatus, isTaskMarker } from "$lib/markdown/taskStatus";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
   import { disposeNotebookRuntime, hydrateRiddleBlocks } from "$lib/markdown/riddle";
+  import {
+    buildNotebookSrcdoc,
+    collectNotebookStyles,
+    shouldUseNotebookFrame,
+  } from "$lib/markdown/notebookFrame";
+  import { readVaultFile } from "$lib/api/vault";
   import type { VaultEntry } from "$lib/types";
 
   interface Props {
@@ -73,13 +79,128 @@
     }).srcdoc;
   });
 
+  let useNotebookFrame = $derived(
+    !isHtmlFile &&
+      !isSvgFile &&
+      !isPdfFile &&
+      shouldUseNotebookFrame(content, allowInlineJs, parsed.frontmatter)
+  );
+  let notebookFrameEl = $state<HTMLIFrameElement | null>(null);
+  let notebookFrameId = $derived(`${instanceId}-nbframe-${relPath || "root"}`);
+  let notebookDoc = $derived.by(() => {
+    if (!useNotebookFrame) return "";
+    if (vaultPath) {
+      registerIframeContext(notebookFrameId, vaultPath, relPath, {
+        vaultEntries,
+        notebookId,
+      });
+    }
+    const noteCssClasses = extractNoteCssClasses(parsed.frontmatter)
+      .split(/\s+/)
+      .filter(Boolean);
+    return buildNotebookSrcdoc({
+      frameId: notebookFrameId,
+      notebookId,
+      relPath,
+      renderedHtml: parsed.html,
+      noteCssClasses,
+    });
+  });
+
+  $effect(() => {
+    if (!useNotebookFrame) return;
+    const frame = notebookFrameEl;
+    const fid = notebookFrameId;
+    const vp = vaultPath;
+    const jsEnabled = allowInlineJs;
+    if (!frame || !vp) return;
+    installIframeHeightListener();
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== frame.contentWindow) return;
+      const d = event.data as Record<string, unknown> | null;
+      if (!d || typeof d !== "object" || d.id !== fid) return;
+
+      if (d.type === "rn-nb-wikilink" && typeof d.target === "string") {
+        onOpenWikilink(d.target);
+        return;
+      }
+      if (d.type === "rn-nb-task" && typeof d.index === "number" && onChange) {
+        setTaskMarker(d.index, d.checked ? "x" : " ");
+        return;
+      }
+      if (d.type === "rn-nb-embed-html-req" && typeof d.reqId === "string" && typeof d.src === "string") {
+        const reqId = d.reqId;
+        const src = d.src;
+        void (async () => {
+          try {
+            const match = vaultEntries.find(
+              (e) =>
+                !e.isDir &&
+                (e.relPath.toLowerCase() === src.toLowerCase() ||
+                  e.name.toLowerCase() === src.toLowerCase())
+            );
+            const targetRel = match ? match.relPath : src;
+            const rawHtml = await readVaultFile(vp, targetRel);
+            const childFrameId = nextIframeId("rn-embed-frame");
+            registerIframeContext(childFrameId, vp, targetRel, {
+              vaultEntries,
+            });
+            const { srcdoc } = buildSandboxedHtmlSrcdoc(rawHtml, jsEnabled, childFrameId, {
+              relPath: targetRel,
+            });
+            const finalDoc = jsEnabled ? srcdoc : await resolveHtmlStringAssets(srcdoc, vp, targetRel);
+            frame.contentWindow?.postMessage(
+              {
+                type: "rn-nb-embed-html-res",
+                reqId,
+                ok: true,
+                frameId: childFrameId,
+                allowJs: jsEnabled,
+                srcdoc: finalDoc,
+              },
+              "*"
+            );
+          } catch (err) {
+            frame.contentWindow?.postMessage(
+              { type: "rn-nb-embed-html-res", reqId, ok: false, error: String(err) },
+              "*"
+            );
+          }
+        })();
+      }
+    };
+
+    window.addEventListener("message", onMessage);
+
+    // Hot-push updated theme / plugin CSS into the live notebook frame without reloading it.
+    const pushTheme = () => {
+      if (!frame.contentWindow) return;
+      const snap = collectNotebookStyles();
+      frame.contentWindow.postMessage(
+        { type: "rn-nb-theme", css: snap.css, colorScheme: snap.colorScheme, rootAttrs: snap.rootAttrs },
+        "*"
+      );
+    };
+    const mo = new MutationObserver(pushTheme);
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-color-scheme", "class", "style", "data-theme"],
+    });
+
+    return () => {
+      window.removeEventListener("message", onMessage);
+      mo.disconnect();
+    };
+  });
+
   $effect(() => {
     installIframeHeightListener();
     const el = containerEl;
     const _html = parsed.html;
     const vp = vaultPath;
     const jsEnabled = allowInlineJs;
-    if (!el || !vp || isHtmlFile || isSvgFile) return;
+    if (!el || !vp || isHtmlFile || isSvgFile || useNotebookFrame) return;
 
     postProcessRenderedHtml(el, { vaultPath: vp, relPath, onOpenWikilink });
 
@@ -381,7 +502,19 @@
         </header>
       {/if}
 
-      {@html parsed.html}
+      {#if useNotebookFrame}
+        <iframe
+          bind:this={notebookFrameEl}
+          class="rn-html-frame rn-notebook-frame"
+          sandbox="allow-scripts"
+          data-rn-iframe-id={notebookFrameId}
+          srcdoc={notebookDoc}
+          title={relPath || "Notebook Preview"}
+          style="width:100%;border:0;min-height:120px;"
+        ></iframe>
+      {:else}
+        {@html parsed.html}
+      {/if}
     </article>
   </div>
   {#if statusMenu}
