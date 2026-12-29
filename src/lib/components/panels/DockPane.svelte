@@ -1083,6 +1083,7 @@
           vaultPath={ctx.vaultPath}
           relPath={docPath}
           content={activeDocument.content}
+          isDirty={activeDocument.dirty}
           externalVersion={activeDocument.externalVersion ?? 0}
           viewMode={ctx.getViewMode(pane.id)}
           colorScheme={ctx.colorScheme}

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use super::crdt::{apply_updates, doc_full_state, new_device_doc};
+use super::crdt::{apply_text_diff, apply_updates, doc_full_state, doc_text, new_device_doc};
+use yrs::{ReadTxn, Transact};
 use super::paths::path_matches_delete;
 
 pub type DocKey = (String, String, String);
@@ -41,6 +42,17 @@ impl CrdtDocRegistry {
 
     pub fn has(&self, key: &DocKey) -> bool {
         self.entries.contains_key(key)
+    }
+
+    pub fn remove(&mut self, key: &DocKey) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    pub fn replace_doc(&mut self, key: &DocKey, local_node_id: &str, new_doc: yrs::Doc) {
+        let entry = self.entry_mut(key, local_node_id);
+        entry.doc = new_doc;
+        entry.dirty = false;
+        entry.remote_only = false;
     }
 
     pub fn is_dirty(&self, key: &DocKey) -> bool {
@@ -84,6 +96,48 @@ impl CrdtDocRegistry {
     ) -> (bool, Vec<u8>, String) {
         let is_new = !self.entries.contains_key(key);
         let entry = self.entry_mut(key, local_node_id);
+
+        // Guard against disjoint full-state seed collisions (e.g. a peer restarted,
+        // re-seeded from disk with a new content-hashed clientID, and broadcast its
+        // full Yjs state). Blindly applying disjoint Yrs origins concatenates both
+        // documents into duplicated text; instead merge at the logical-line level
+        // and emit a clean minimal delta on the canonical doc.
+        let before_sv = entry.doc.transact().state_vector();
+        if !before_sv.is_empty() && !updates.is_empty() {
+            let before_text = doc_text(&entry.doc);
+            if !before_text.is_empty() {
+                let probe = yrs::Doc::new();
+                apply_updates(&probe, updates);
+                let probe_sv = probe.transact().state_vector();
+                let shares_origin = probe_sv.iter().any(|(cid, _)| before_sv.get(cid) > 0);
+                if !shares_origin {
+                    let probe_text = doc_text(&probe);
+                    let looks_like_full_seed = !probe_text.is_empty()
+                        && (probe_text == before_text
+                            || probe_text.contains(&before_text)
+                            || before_text.contains(&probe_text)
+                            || (probe_text.len() >= 4
+                                && probe_text
+                                    .lines()
+                                    .any(|l| !l.trim().is_empty() && before_text.lines().any(|bl| bl == l))));
+                    if looks_like_full_seed {
+                        let merged =
+                            rn_sync::baseline::merge_text_without_baseline(&before_text, &probe_text);
+                        if merged == before_text {
+                            return (false, Vec::new(), before_text);
+                        }
+                        let changed = apply_text_diff(&entry.doc, &merged);
+                        let delta = if changed {
+                            entry.doc.transact().encode_state_as_update_v1(&before_sv)
+                        } else {
+                            Vec::new()
+                        };
+                        return (changed, delta, merged);
+                    }
+                }
+            }
+        }
+
         let res = apply_updates(&entry.doc, updates);
         if is_new && res.0 {
             entry.remote_only = true;
@@ -255,5 +309,40 @@ mod tests {
 
         reg.forget_paths("v", "s", "new.md", false);
         assert!(!reg.has(&new_key));
+    }
+
+    #[test]
+    fn disjoint_seed_resync_after_peer_restart_never_duplicates_lines() {
+        let mut reg_a = CrdtDocRegistry::default();
+        let key = ("v".to_string(), "s".to_string(), "note.md".to_string());
+
+        // Peer A starts with "line1", edits to add "from A", then gets B's "from B".
+        let doc_a = reg_a.open_or_create(&key, "peer-a");
+        assert!(seed_doc_if_empty(&doc_a, "s", "note.md", "line1"));
+        assert!(apply_text_diff(&doc_a, "line1\nfrom A\nfrom B"));
+        assert_eq!(doc_text(&doc_a), "line1\nfrom A\nfrom B");
+
+        // Simulate Peer B restarting 3 times: each restart loses in-memory Yrs history,
+        // re-seeds a fresh Doc from disk with a new content-hashed clientID, and broadcasts
+        // its full state to Peer A.
+        for restart_round in 0..3 {
+            let b_disk = if restart_round < 2 {
+                "line1\nfrom A\nfrom B"
+            } else {
+                "line1\nfrom A\nfrom B\nfrom B2"
+            };
+            let b_fresh = new_device_doc(&format!("peer-b-boot-{restart_round}"), "s", "note.md");
+            assert!(seed_doc_if_empty(&b_fresh, "s", "note.md", b_disk));
+            let (_, _, merged_text) =
+                reg_a.apply_remote_updates(&key, "peer-a", &[doc_full_state(&b_fresh)]);
+            assert_eq!(
+                merged_text.matches("from B").count(),
+                if restart_round < 2 { 1 } else { 2 }, // "from B" + "from B2"
+                "restart round {restart_round} must not duplicate B's line: {merged_text:?}"
+            );
+            assert_eq!(merged_text.matches("line1").count(), 1);
+            assert_eq!(merged_text.matches("from A").count(), 1);
+        }
+        assert_eq!(doc_text(&reg_a.get(&key).unwrap()), "line1\nfrom A\nfrom B\nfrom B2");
     }
 }

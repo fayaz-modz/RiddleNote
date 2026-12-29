@@ -45,6 +45,14 @@ pub enum IpcRequest {
     RejectDelete {
         file_id: String,
     },
+    ApproveDeleteFolder {
+        folder_prefix: String,
+    },
+    RejectDeleteFolder {
+        folder_prefix: String,
+    },
+    ApproveMassDelete,
+    RejectMassDelete,
     ListVersions {
         #[serde(default)]
         limit: Option<usize>,
@@ -257,6 +265,34 @@ impl<F: Fs, C: Clock> IpcDispatcher<F, C> {
             IpcRequest::RejectDelete { file_id } => {
                 let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
                 match eng.reject_delete(&file_id) {
+                    Ok(_) => IpcResponse::Ok,
+                    Err(e) => Self::err_resp(e),
+                }
+            }
+            IpcRequest::ApproveDeleteFolder { folder_prefix } => {
+                let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+                match eng.approve_delete_folder(&folder_prefix) {
+                    Ok(_) => IpcResponse::Ok,
+                    Err(e) => Self::err_resp(e),
+                }
+            }
+            IpcRequest::RejectDeleteFolder { folder_prefix } => {
+                let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+                match eng.reject_delete_folder(&folder_prefix) {
+                    Ok(_) => IpcResponse::Ok,
+                    Err(e) => Self::err_resp(e),
+                }
+            }
+            IpcRequest::ApproveMassDelete => {
+                let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+                match eng.approve_mass_delete() {
+                    Ok(_) => IpcResponse::Ok,
+                    Err(e) => Self::err_resp(e),
+                }
+            }
+            IpcRequest::RejectMassDelete => {
+                let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+                match eng.reject_mass_delete() {
                     Ok(_) => IpcResponse::Ok,
                     Err(e) => Self::err_resp(e),
                 }

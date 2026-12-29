@@ -68,6 +68,10 @@ export type SyncV2IpcRequest =
   | { op: "file_sync_state"; file_id: string; peer_id: string }
   | { op: "approve_delete"; file_id: string }
   | { op: "reject_delete"; file_id: string }
+  | { op: "approve_delete_folder"; folder_prefix: string }
+  | { op: "reject_delete_folder"; folder_prefix: string }
+  | { op: "approve_mass_delete" }
+  | { op: "reject_mass_delete" }
   | { op: "list_versions"; limit?: number }
   | { op: "restore_version"; version_id: string; target_rel_path?: string };
 
@@ -142,6 +146,32 @@ export async function syncV2RejectDelete(
   fileId: string
 ): Promise<SyncV2IpcResponse> {
   return syncV2Ipc(vaultPath, { op: "reject_delete", file_id: fileId });
+}
+
+export async function syncV2ApproveDeleteFolder(
+  vaultPath: string,
+  folderPrefix: string
+): Promise<SyncV2IpcResponse> {
+  return syncV2Ipc(vaultPath, { op: "approve_delete_folder", folder_prefix: folderPrefix });
+}
+
+export async function syncV2RejectDeleteFolder(
+  vaultPath: string,
+  folderPrefix: string
+): Promise<SyncV2IpcResponse> {
+  return syncV2Ipc(vaultPath, { op: "reject_delete_folder", folder_prefix: folderPrefix });
+}
+
+export async function syncV2ApproveMassDelete(
+  vaultPath: string
+): Promise<SyncV2IpcResponse> {
+  return syncV2Ipc(vaultPath, { op: "approve_mass_delete" });
+}
+
+export async function syncV2RejectMassDelete(
+  vaultPath: string
+): Promise<SyncV2IpcResponse> {
+  return syncV2Ipc(vaultPath, { op: "reject_mass_delete" });
 }
 
 export async function syncV2ListVersions(

@@ -133,7 +133,9 @@ pub fn open_vault(app: AppHandle, path: String) -> Result<AppConfig, String> {
     let cfg = rn_core::vault::open_vault(&app_paths(&app), &watcher, &vault_sink(&app), path.clone())?;
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = open_sync_v2_host(&app2, &path).await;
+        if open_sync_v2_host(&app2, &path).await.is_ok() {
+            schedule_v2_sync_after(&app2, 150, true, "open_vault");
+        }
     });
     Ok(cfg)
 }
@@ -322,6 +324,9 @@ pub fn write_vault_file(
             return match res {
                 Ok(changed) => {
                     if changed {
+                        // Never call reconcile_synced_file on local editor saves: JS Y.Doc
+                        // coalesces outbound DocUpdates (60ms), so diffing disk back into
+                        // doc_registry under Rust's clientID duplicates characters at the caret.
                         schedule_debounced_v2_sync(&app);
                     }
                     Ok(())
@@ -332,7 +337,9 @@ pub fn write_vault_file(
     }
     let res = rn_core::vault::write_vault_file(vault_path, rel_path, content);
     if res.is_ok() && syncable {
-        schedule_debounced_v2_sync(&app);
+        // Fallback path wrote directly to disk without updating `index.db`,
+        // so the scheduled sync pass MUST rescan disk before pushing deltas.
+        schedule_v2_sync_after(&app, 300, true, "fallback_write");
     }
     res
 }
@@ -364,7 +371,7 @@ pub fn write_vault_binary_file(
     }
     let res = rn_core::vault::write_vault_binary_file(vault_path, rel_path, data);
     if res.is_ok() && syncable {
-        schedule_debounced_v2_sync(&app);
+        schedule_v2_sync_after(&app, 300, true, "fallback_binary_write");
     }
     res
 }
@@ -627,7 +634,11 @@ pub async fn collab_set_open_file(
     vault_path: String,
     rel_path: String,
 ) -> Result<(), String> {
-    rn_core::collab::collab_set_open_file(collab_host(&app), &engine, vault_path, rel_path).await
+    let res = rn_core::collab::collab_set_open_file(collab_host(&app), &engine, vault_path, rel_path).await;
+    if res.is_ok() {
+        schedule_v2_sync_after(&app, 50, false, "collab_file_switch");
+    }
+    res
 }
 
 #[tauri::command]
@@ -638,8 +649,18 @@ pub async fn collab_open_doc(
     share_id: String,
     share_rel_path: String,
     seed_content: String,
+    seed_is_dirty: Option<bool>,
 ) -> Result<CollabDocInit, String> {
-    rn_core::collab::collab_open_doc(collab_host(&app), &engine, vault_path, share_id, share_rel_path, seed_content).await
+    rn_core::collab::collab_open_doc_with_dirty(
+        collab_host(&app),
+        &engine,
+        vault_path,
+        share_id,
+        share_rel_path,
+        seed_content,
+        seed_is_dirty.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1410,9 +1431,9 @@ pub(crate) async fn maybe_autostart(app: &AppHandle) {
         ))
         .await;
     if cfg.developer.bg_service_enabled {
-        // Battery-optimized foreground service mode: zero periodic peer pings; wake only on OS
-        // watcher events or incoming QUIC connections, serving all configured vaults on one endpoint.
-        engine_of(app).set_background_mode(true);
+        // Register the Android foreground service preference so MainActivity.onStop starts
+        // it when the user actually backgrounds the app. Never force `background_mode = true`
+        // at launch while the UI is in the foreground.
         let _ = crate::android_bg::start(app, &bg_summary_text(&cfg.developer)).await;
     }
 
@@ -1443,17 +1464,14 @@ pub(crate) async fn maybe_autostart(app: &AppHandle) {
     }
     if !vaults_to_open.is_empty() {
         let app2 = app.clone();
-        let bg_on = cfg.developer.bg_service_enabled;
         tauri::async_runtime::spawn(async move {
             for vp in vaults_to_open {
                 if let Err(e) = open_sync_v2_host(&app2, &vp).await {
                     eprintln!("riddlenote: sync v2 autostart failed for {vp}: {e}");
                 }
             }
-            if bg_on {
-                // Lightweight peer catch-up without triggering a redundant full-vault scan.
-                let _ = run_sync_v2_pass(&app2, false, true).await;
-            }
+            // Lightweight peer catch-up on startup without triggering a redundant full-vault scan.
+            let _ = run_sync_v2_pass(&app2, false, true).await;
         });
     }
     if cfg.developer.api_enabled {
@@ -1527,13 +1545,27 @@ fn handle_bg_event(app: &AppHandle, event: &str, payload: &JsonValue) {
                     .map(|c| bg_window_secs(&c.developer))
                     .unwrap_or(60);
                 crate::android_bg::wake(&app2, secs + 30).await;
+                engine_of(&app2).handle_network_or_foreground_resume().await;
+                app2.state::<rn_daemon::SyncV2Registry>().evict_all_connections().await;
+                clear_all_offline_peer_backoffs();
                 let _ = run_sync_v2_window(&app2).await;
             });
         }
         "collab-peer-reconnected" => {
+            let mut cleared_any = false;
+            if let Some(arr) = payload.get("peers").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(pid) = item.as_str() {
+                        mark_peer_sync_reachable(pid);
+                        cleared_any = true;
+                    }
+                }
+            }
             if let Some(pid) = payload.get("peerId").and_then(|v| v.as_str()) {
                 mark_peer_sync_reachable(pid);
-            } else {
+                cleared_any = true;
+            }
+            if !cleared_any {
                 clear_all_offline_peer_backoffs();
             }
             schedule_v2_sync_after(app, 200, false, "peer_reconnected");
@@ -1644,7 +1676,7 @@ pub async fn developer_set_background_sync(
         ))
         .await;
 
-    engine_of(&app).set_background_mode(service_enabled);
+    // Background mode tracks actual foreground/background lifecycle, not this preference.
     if service_enabled {
         // Explicit user action from Settings: asking for the notification
         // permission here is appropriate (the UI explains it first).
@@ -1676,19 +1708,23 @@ pub async fn developer_set_background_sync(
 /// Open or retrieve the active `LiveVaultHost` attached to `CollabEngine`'s single shared
 /// `iroh_secret.key` Endpoint & Router, disable competing legacy `iroh-docs` file writes,
 /// and wire `.rdb` reload notifications to the frontend.
-async fn open_sync_v2_host(
-    app: &AppHandle,
-    vault_path: &str,
-) -> Result<Arc<rn_daemon::LiveVaultHost>, String> {
+fn open_sync_v2_host<'a>(
+    app: &'a AppHandle,
+    vault_path: &'a str,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Arc<rn_daemon::LiveVaultHost>, String>> + Send + 'a>,
+> {
+    Box::pin(async move {
     let collab_engine = engine_of(app);
     let shared_ep = collab_engine.shared_endpoint(&collab_host(app)).await.ok();
     let registry = app.state::<rn_daemon::SyncV2Registry>();
     if let Some(ep) = shared_ep.clone() {
         registry.set_shared_endpoint(ep).await;
     }
+    let data_dir = app_paths(app).data_dir;
     let host = registry
         .open_or_get_with_endpoint(
-            &app_paths(app).data_dir,
+            &data_dir,
             std::path::Path::new(vault_path),
             db_pool_of(app),
             shared_ep,
@@ -1696,6 +1732,39 @@ async fn open_sync_v2_host(
         .await?;
     collab_engine.register_vault(vault_path).await;
     collab_engine.register_sync_v2_handler(registry.accept_connection_fn());
+    let app_for_trigger = app.clone();
+    collab_engine.register_sync_v2_trigger(Arc::new(move |vp: String, _share_id: String, do_rescan: bool| {
+        let app_c = app_for_trigger.clone();
+        Box::pin(async move {
+            if do_rescan {
+                let reg = app_c.state::<rn_daemon::SyncV2Registry>();
+                reg.evict_all_connections().await;
+                clear_all_offline_peer_backoffs();
+            }
+            let val = run_sync_v2_pass_for_vault(&app_c, vp, do_rescan, do_rescan, true).await?;
+            let peers_contacted = val
+                .get("syncedPeers")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let errors = val
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(rn_core::collab::CollabSyncResult {
+                updated_files: Vec::new(),
+                merged_files: Vec::new(),
+                pushed_files: Vec::new(),
+                conflict_files: Vec::new(),
+                peers_contacted,
+                errors,
+            })
+        })
+    }));
     let app_for_db = app.clone();
     let vp_for_db = vault_path.to_string();
     host.node.set_on_db_applied(Arc::new(move |rel_path: &str| {
@@ -1746,6 +1815,7 @@ async fn open_sync_v2_host(
         schedule_v2_sync_after(&app_for_scan, 150, false, "watcher_scan_changed");
     }));
     Ok(host)
+    })
 }
 
 #[tauri::command]
@@ -1781,6 +1851,38 @@ pub async fn sync_v2_ipc(
 ) -> Result<rn_sync::ipc::IpcResponse, String> {
     let host = open_sync_v2_host(&app, &vault_path).await?;
     Ok(host.dispatcher.handle(request))
+}
+
+/// Event-driven network recovery hook (called on Android `NetworkCallback.onAvailable`,
+/// desktop/mobile `online`, or app resume): evicts stale QUIC sockets, clears peer backoffs,
+/// and triggers a single rescan + delta catch-up pass across all open vaults (zero polling).
+#[tauri::command]
+pub async fn sync_v2_network_reconnected(app: AppHandle) -> Result<(), String> {
+    engine_of(&app).handle_network_or_foreground_resume().await;
+    let reg = app.state::<rn_daemon::SyncV2Registry>();
+    reg.evict_all_connections().await;
+    clear_all_offline_peer_backoffs();
+    schedule_v2_sync_after(&app, 100, true, "network_reconnected");
+    Ok(())
+}
+
+/// Update `CollabEngine` background mode based on actual app foreground/background lifecycle
+/// rather than conflating it with the background-service-enabled preference.
+#[tauri::command]
+pub async fn collab_set_app_foreground(
+    app: AppHandle,
+    foreground: bool,
+) -> Result<(), String> {
+    let eng = engine_of(&app);
+    eng.set_background_mode(!foreground);
+    if foreground {
+        eng.handle_network_or_foreground_resume().await;
+        let reg = app.state::<rn_daemon::SyncV2Registry>();
+        reg.evict_all_connections().await;
+        clear_all_offline_peer_backoffs();
+        schedule_v2_sync_after(&app, 150, true, "app_foreground");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1848,12 +1950,46 @@ pub(crate) async fn run_sync_v2_pass(
     rn_sync::debug_log::log("sync", format!("run_sync_v2_pass start do_rescan={do_rescan}"));
     let paths = app_paths(app);
     let cfg = load_config(&paths)?;
-    let Some(vault_path) = cfg.active_vault_path.filter(|p| !p.trim().is_empty()) else {
+    let mut vault_paths: Vec<String> = Vec::new();
+    let mut seen_vaults = std::collections::HashSet::<String>::new();
+    if let Some(active) = cfg.active_vault_path.filter(|p| !p.trim().is_empty()) {
+        if seen_vaults.insert(active.clone()) {
+            vault_paths.push(active);
+        }
+    }
+    // Include all other currently open vaults so watcher events & background wake windows
+    // sync secondary/recent vaults too, not only `active_vault_path`.
+    let open_hosts = app.state::<rn_daemon::SyncV2Registry>().list_open_vaults().await;
+    for h in open_hosts {
+        let p = h.vault_root.to_string_lossy().to_string();
+        if !p.trim().is_empty() && seen_vaults.insert(p.clone()) {
+            vault_paths.push(p);
+        }
+    }
+    if vault_paths.is_empty() {
         return Ok(serde_json::json!({
             "skipped": true,
             "reason": "no_active_vault",
         }));
-    };
+    }
+    let mut primary_result: Option<JsonValue> = None;
+    for (idx, vp) in vault_paths.into_iter().enumerate() {
+        let res = run_sync_v2_pass_for_vault(app, vp, do_rescan, do_gossip, idx == 0).await;
+        if idx == 0 {
+            primary_result = Some(res?);
+        }
+    }
+    Ok(primary_result.unwrap_or_else(|| serde_json::json!({ "skipped": true })))
+}
+
+async fn run_sync_v2_pass_for_vault(
+    app: &AppHandle,
+    vault_path: String,
+    do_rescan: bool,
+    do_gossip: bool,
+    emit_ui_status: bool,
+) -> Result<JsonValue, String> {
+    let _ = emit_ui_status;
 
     if do_rescan {
         emit_v2_sync_status(app, "indexing", 0, 0, "Indexing vault…".to_string());
@@ -1935,19 +2071,19 @@ pub(crate) async fn run_sync_v2_pass(
 
     // Gather unique `(peer_node_id, share_id)` targets from collab.json.
     let mut targets: Vec<(String, String)> = Vec::new();
-    let mut seen = std::collections::HashSet::<String>::new();
+    let mut seen = std::collections::HashSet::<(String, String)>::new();
     if let Ok(collab) = rn_core::collab::store::load_collab_file(&vault_path) {
         for share in &collab.shares {
             if !share.owner_node_id.is_empty()
                 && share.owner_node_id != host.node_id
-                && seen.insert(share.owner_node_id.clone())
+                && seen.insert((share.owner_node_id.clone(), share.id.clone()))
             {
                 targets.push((share.owner_node_id.clone(), share.id.clone()));
             }
             for peer in &share.peers {
                 if !peer.node_id.is_empty()
                     && peer.node_id != host.node_id
-                    && seen.insert(peer.node_id.clone())
+                    && seen.insert((peer.node_id.clone(), share.id.clone()))
                 {
                     targets.push((peer.node_id.clone(), share.id.clone()));
                 }
@@ -1957,7 +2093,7 @@ pub(crate) async fn run_sync_v2_pass(
             for dev in &collab.trusted_devices {
                 if !dev.node_id.is_empty()
                     && dev.node_id != host.node_id
-                    && seen.insert(dev.node_id.clone())
+                    && seen.insert((dev.node_id.clone(), "default".to_string()))
                 {
                     targets.push((dev.node_id.clone(), "default".to_string()));
                 }

@@ -3,7 +3,7 @@
   import { pushState } from "$app/navigation";
   import { MediaQuery } from "svelte/reactivity";
   import { exit, onBackButtonPress } from "@tauri-apps/api/app";
-  import { invoke } from "@tauri-apps/api/core";
+  import { addPluginListener, invoke, type PluginListener } from "@tauri-apps/api/core";
   import {
     vaultIndexRebuild,
     vaultIndexUpdateFile,
@@ -117,6 +117,7 @@
     pluginNotifications,
     dismissPluginNotification,
   } from "$lib/plugins";
+  import { groupPendingApprovals } from "$lib/collab/pendingApprovals";
   import {
     applyCollabState,
     beginCollabScan,
@@ -128,6 +129,8 @@
     getPeerDisplayName,
     onlinePeerCount,
     openShareDialog,
+    decideMassDeleteV2,
+    decidePendingDeleteFolderV2,
     decidePendingDeleteV2,
     refreshCollabState,
     refreshSyncV2,
@@ -1123,21 +1126,91 @@
   $effect(() => {
     // Flush the debounced layout save when the window goes away.
     const flush = () => saveLayoutToBrowser();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
+    const applyForegroundState = (foreground: boolean) => {
+      if (!foreground) {
         flush();
-      } else if (document.visibilityState === "visible" && vaultPath) {
-        scheduleTreeRefresh();
-        scheduleTabReload();
+        void invoke("collab_set_app_foreground", { foreground: false }).catch(() => {});
+      } else {
+        void invoke("collab_set_app_foreground", { foreground: true }).catch(() => {});
+        if (vaultPath) {
+          scheduleTreeRefresh();
+          scheduleTabReload();
+        }
       }
+    };
+    // Sync initial foreground state immediately on mount (visibilitychange does not fire on load).
+    void invoke("collab_set_app_foreground", {
+      foreground: document.visibilityState === "visible",
+    }).catch(() => {});
+
+    const onVisibilityChange = () => {
+      applyForegroundState(document.visibilityState === "visible");
+    };
+    const onOnline = () => {
+      void invoke("sync_v2_network_reconnected").catch(() => {});
     };
     window.addEventListener("beforeunload", flush);
     window.addEventListener("pagehide", flush);
+    window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisibilityChange);
+
+    // Subscribe to native Android BackgroundSyncPlugin events (network-available,
+    // app-lifecycle, alarm-wake) so Android Doze/network switches rebind Iroh sockets
+    // and trigger an event-driven catch-up pass. No-op on desktop.
+    let disposed = false;
+    const pluginListeners: PluginListener[] = [];
+    void (async () => {
+      try {
+        const netL = await addPluginListener<{ atMs?: number }>(
+          "android-background-sync",
+          "network-available",
+          () => {
+            void invoke("sync_v2_network_reconnected").catch(() => {});
+          }
+        );
+        if (disposed) {
+          void netL.unregister();
+        } else {
+          pluginListeners.push(netL);
+        }
+        const lifeL = await addPluginListener<{ foreground?: boolean }>(
+          "android-background-sync",
+          "app-lifecycle",
+          (ev) => {
+            applyForegroundState(Boolean(ev?.foreground));
+          }
+        );
+        if (disposed) {
+          void lifeL.unregister();
+        } else {
+          pluginListeners.push(lifeL);
+        }
+        const alarmL = await addPluginListener<{ atMs?: number }>(
+          "android-background-sync",
+          "alarm-wake",
+          () => {
+            void invoke("sync_v2_run_bg_window").catch(() => {});
+          }
+        );
+        if (disposed) {
+          void alarmL.unregister();
+        } else {
+          pluginListeners.push(alarmL);
+        }
+      } catch {
+        // Desktop or plugin unavailable
+      }
+    })();
+
     return () => {
+      disposed = true;
       window.removeEventListener("beforeunload", flush);
       window.removeEventListener("pagehide", flush);
+      window.removeEventListener("online", onOnline);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      for (const l of pluginListeners) {
+        void l.unregister().catch(() => {});
+      }
     };
   });
 
@@ -1952,12 +2025,13 @@
       for (const candidate of candidates) {
         const share = findShareForPath(candidate.relPath);
         if (share) {
-          if (activeDocument?.relPath === candidate.relPath) continue;
-          const shareRel = shareRelativePath(share, candidate.relPath);
-          const liveWithPeer = collabStore.peerStatuses.some(
-            (p) => p.online && p.openFiles?.[share.id] === shareRel
-          );
-          if (liveWithPeer) continue;
+          const activeInAnyPane =
+            activeDocument?.relPath === candidate.relPath ||
+            layout.panes().some((p) => {
+              const t = p.tabs.find((entry) => entry.id === p.activeTabId);
+              return t?.kind === "note" && t.relPath === candidate.relPath;
+            });
+          if (activeInAnyPane) continue;
         }
         try {
           const content = await readVaultFile(vaultPath, candidate.relPath);
@@ -2233,6 +2307,42 @@
         }
       }
     } else {
+      const existingTab = tabs.find((t) => t.relPath === relPath);
+      if (
+        existingTab &&
+        !isPdf &&
+        !isDb &&
+        !isMedia &&
+        !existingTab.dirty &&
+        !tabSave.isPending(relPath) &&
+        !tabSave.isInFlight(relPath)
+      ) {
+        try {
+          const freshContent = await readVaultFile(vaultPath, relPath);
+          const current = tabs.find((t) => t.relPath === relPath);
+          if (
+            current &&
+            !current.dirty &&
+            !tabSave.isPending(relPath) &&
+            !tabSave.isInFlight(relPath) &&
+            freshContent !== current.content
+          ) {
+            tabs = tabs.map((t) =>
+              t.relPath === relPath && !t.dirty && !tabSave.isPending(relPath)
+                ? {
+                    ...t,
+                    content: freshContent,
+                    savedContent: freshContent,
+                    externalVersion: (t.externalVersion ?? 0) + 1,
+                  }
+                : t
+            );
+            index.setContent(relPath, freshContent);
+          }
+        } catch {
+          // Keep existing content if disk read fails.
+        }
+      }
       const openInAnyPane = layout
         .panes()
         .some((p) => p.tabs.some((t) => t.kind === "note" && t.relPath === relPath));
@@ -5341,6 +5451,9 @@
       {:else if effectiveState === "pending"}
         <Clock size={15} class="rn-sync-icon-pending" />
         <span class="rn-sync-popover-label">pending</span>
+      {:else if collabStore.syncV2 && collabStore.syncV2.pendingItems.length > 0}
+        <Clock size={15} class="rn-sync-icon-pending" />
+        <span class="rn-sync-popover-label">approval needed</span>
       {:else}
         <Check size={15} class="rn-sync-icon-synced" />
         <span class="rn-sync-popover-label">synced</span>
@@ -5382,34 +5495,94 @@
       </div>
     {/if}
     {#if collabStore.syncV2 && collabStore.syncV2.pendingItems.length > 0}
-      <div class="rn-note-path" style="margin-top: 0.25rem; font-weight: 600;">
-        Pending approvals ({collabStore.syncV2.pendingItems.length})
-      </div>
-      {#each collabStore.syncV2.pendingItems.slice(0, 4) as item (item.id)}
-        <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
-          <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-            {(() => { try { return JSON.parse(item.payload_json)?.relPath || item.file_id.slice(0, 12); } catch { return item.file_id.slice(0, 12); } })()}
-          </span>
-          <div class="rn-row" style="gap: 0.25rem;">
+      {@const grouped = groupPendingApprovals(collabStore.syncV2.pendingItems)}
+      {#each grouped.massDeletes as md (md.id)}
+        <div
+          style="flex-shrink: 0; display: flex; flex-direction: column; gap: 0.35rem; margin-top: 0.35rem; padding: 0.6rem; border-radius: 6px; border: 1px solid var(--rn-red, #dc2626); background: rgba(220, 38, 38, 0.08); font-size: 0.78rem; line-height: 1.35; white-space: normal; overflow: visible;"
+        >
+          <div style="font-weight: 600; color: var(--rn-red, #dc2626);">
+            Mass delete paused ({md.deleted}/{md.total} files)
+          </div>
+          {#if md.folders.length > 0}
+            <div style="opacity: 0.9; word-break: break-word;">
+              {md.folders.slice(0, 3).map((f) => `${f.folder} (${f.count})`).join(", ")}{md.folders.length > 3 ? ` +${md.folders.length - 3} more` : ""}
+            </div>
+          {/if}
+          <div class="rn-row" style="gap: 0.35rem; flex-wrap: wrap; margin-top: 0.15rem;">
             <Button
               size="sm"
               class="rn-btn-neutral"
               onclick={async () => {
-                await decidePendingDeleteV2(vaultPath, item.file_id, true);
+                await decideMassDeleteV2(vaultPath, true);
                 await refreshTree();
               }}
-            >Delete</Button>
+            >Confirm Delete</Button>
             <Button
               size="sm"
               class="rn-btn-neutral"
               onclick={async () => {
-                await decidePendingDeleteV2(vaultPath, item.file_id, false);
+                await decideMassDeleteV2(vaultPath, false);
                 await refreshTree();
               }}
-            >Keep</Button>
+            >Restore from Peers</Button>
           </div>
         </div>
       {/each}
+      {#if grouped.folderDeletes.length > 0 || grouped.fileDeletes.length > 0}
+        <div class="rn-note-path" style="margin-top: 0.25rem; font-weight: 600;">
+          Pending delete approvals ({grouped.folderDeletes.reduce((s, g) => s + g.count, 0) + grouped.fileDeletes.length})
+        </div>
+        {#each grouped.folderDeletes.slice(0, 4) as grp (grp.folder)}
+          <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
+            <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title={grp.folder}>
+              {grp.folder === "(root)" ? "(root)" : `${grp.folder}/`} ({grp.count} files)
+            </span>
+            <div class="rn-row" style="gap: 0.25rem;">
+              <Button
+                size="sm"
+                class="rn-btn-neutral"
+                onclick={async () => {
+                  await decidePendingDeleteFolderV2(vaultPath, grp.folder, true);
+                  await refreshTree();
+                }}
+              >Delete Folder</Button>
+              <Button
+                size="sm"
+                class="rn-btn-neutral"
+                onclick={async () => {
+                  await decidePendingDeleteFolderV2(vaultPath, grp.folder, false);
+                  await refreshTree();
+                }}
+              >Keep</Button>
+            </div>
+          </div>
+        {/each}
+        {#each grouped.fileDeletes.slice(0, 4) as item (item.id)}
+          <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
+            <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title={item.relPath}>
+              {item.relPath}
+            </span>
+            <div class="rn-row" style="gap: 0.25rem;">
+              <Button
+                size="sm"
+                class="rn-btn-neutral"
+                onclick={async () => {
+                  await decidePendingDeleteV2(vaultPath, item.fileId, true);
+                  await refreshTree();
+                }}
+              >Delete</Button>
+              <Button
+                size="sm"
+                class="rn-btn-neutral"
+                onclick={async () => {
+                  await decidePendingDeleteV2(vaultPath, item.fileId, false);
+                  await refreshTree();
+                }}
+              >Keep</Button>
+            </div>
+          </div>
+        {/each}
+      {/if}
     {/if}
     {#if collabStore.syncV2Versions.length > 0}
       <button

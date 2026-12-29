@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 class SyncAlarmReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent?) {
     BackgroundSyncService.acquireWake(context, 90_000L)
+    BackgroundSyncPlugin.notifyAlarmWake()
     if (BackgroundSyncService.isAppInForeground || !BackgroundSyncService.isEnabled(context)) {
       return
     }

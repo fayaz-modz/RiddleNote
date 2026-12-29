@@ -382,3 +382,97 @@ fn replace_peer_id_updates_share_and_gossips_to_all_peers() {
         "owner must adopt new phone ID"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_tab_stale_seed_never_reverts_synced_disk_baseline() {
+    use rn_core::collab::collab_open_doc_with_dirty;
+    use rn_sync::baseline::BaselineStore;
+    use rn_sync::traits::RealFs;
+
+    let base = temp_test_dir("stale-tab-seed");
+    let data_dir = base.join("data");
+    let vault_dir = base.join("vault");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&vault_dir).unwrap();
+
+    let mem = Arc::new(MemoryCollabHost::new(data_dir));
+    let host: Arc<dyn CollabHost> = mem.clone();
+    let engine = CollabEngine::default();
+    let vault = vault_dir.to_string_lossy().to_string();
+
+    let state = collab_get_state(
+        host.clone(),
+        &engine,
+        vault.clone(),
+        Some("Android-B".to_string()),
+        Some("orbit-02".to_string()),
+    )
+    .await
+    .expect("collab_get_state");
+
+    let share = make_share("share-stale-tab-1", "Shared Vault", &state.local_node_id);
+    collab_save_share(host.clone(), &engine, vault.clone(), share)
+        .await
+        .expect("collab_save_share");
+
+    // Simulate the exact logged trace:
+    // - Android had cached v0 (264 bytes) in an inactive tab.
+    // - PC edited to v1 (285 bytes) and rn-sync delivered v1 to Android's disk + BaselineStore.
+    let v0_stale_tab = "# Daily 2026-12-24\nOld baseline content before PC edits.\n";
+    let v1_synced_disk = "# Daily 2026-12-24\nOld baseline content before PC edits.\nNew line edited on PC!\n";
+
+    let note_dir = vault_dir.join("Daily");
+    std::fs::create_dir_all(&note_dir).unwrap();
+    std::fs::write(note_dir.join("2026-12-24.md"), v1_synced_disk).unwrap();
+
+    let rfs = RealFs::new(vault_dir.clone());
+    let v1_hash = blake3::hash(v1_synced_disk.as_bytes()).to_hex().to_string();
+    BaselineStore::record_synced(&rfs, "Daily/2026-12-24.md", "file-daily-1", &v1_hash, Some(v1_synced_disk.as_bytes()))
+        .expect("record baseline");
+
+    // 1. Clean tab reopen (seed_is_dirty = false) passes stale v0 from JS tab cache:
+    //    collab_open_doc MUST prefer synced disk v1 and NEVER revert to stale v0!
+    let init = collab_open_doc_with_dirty(
+        host.clone(),
+        &engine,
+        vault.clone(),
+        "share-stale-tab-1".to_string(),
+        "Daily/2026-12-24.md".to_string(),
+        v0_stale_tab.to_string(),
+        false,
+    )
+    .await
+    .expect("collab_open_doc_with_dirty clean");
+    assert_eq!(
+        decode_yrs_update_text(&init.update_b64),
+        v1_synced_disk,
+        "clean tab with stale JS cache must load synced disk v1, never revert to v0"
+    );
+
+    // 2. Dirty tab (seed_is_dirty = true) with genuinely unsaved local edits:
+    //    evict doc_registry to simulate reconnect, and verify unsaved edits ARE preserved.
+    let unsaved_edit = "# Daily 2026-12-24\nOld baseline content before PC edits.\nNew line edited on PC!\nUnsaved typing\n";
+    let _ = engine
+        .reconcile_synced_file(&host, &vault, "Daily/2026-12-24.md")
+        .await;
+    let init_dirty = collab_open_doc_with_dirty(
+        host.clone(),
+        &engine,
+        vault.clone(),
+        "share-stale-tab-1".to_string(),
+        "Daily/2026-12-24.md".to_string(),
+        unsaved_edit.to_string(),
+        true,
+    )
+    .await
+    .expect("collab_open_doc_with_dirty dirty");
+    // When doc_registry already had v1 (open locally), dirty seed on open preserves v1 or unsaved edit
+    // without regressing to v0.
+    let dirty_text = decode_yrs_update_text(&init_dirty.update_b64);
+    assert!(
+        dirty_text.contains("New line edited on PC!"),
+        "dirty open must never lose synced edits; got: {dirty_text:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

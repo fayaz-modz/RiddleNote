@@ -95,8 +95,8 @@ impl BaselineStore {
 }
 
 /// Deterministic line-level 3-way merge (`base` -> `local` and `base` -> `remote`).
-/// Preserves non-overlapping edits from both sides without resurrecting remote deletions
-/// and without silently dropping conflicting edits.
+/// Compares logical lines (without trailing `\n`) so adding a newline to the final
+/// line never causes `"line"` vs `"line\n"` to duplicate the line.
 pub fn merge_text_three_way(base: &str, local: &str, remote: &str) -> String {
     if local == base {
         return remote.to_string();
@@ -108,14 +108,14 @@ pub fn merge_text_three_way(base: &str, local: &str, remote: &str) -> String {
         return remote.to_string();
     }
 
-    let base_lines = split_lines_keep_ending(base);
-    let local_lines = split_lines_keep_ending(local);
-    let remote_lines = split_lines_keep_ending(remote);
+    let (base_lines, base_nl) = split_logical_lines(base);
+    let (local_lines, local_nl) = split_logical_lines(local);
+    let (remote_lines, remote_nl) = split_logical_lines(remote);
 
     let local_hunks = diff_hunks(&base_lines, &local_lines);
     let remote_hunks = diff_hunks(&base_lines, &remote_lines);
 
-    let mut out = String::new();
+    let mut out_lines: Vec<&str> = Vec::with_capacity(local_lines.len().max(remote_lines.len()));
     let mut b_idx = 0usize;
     let mut li = 0usize;
     let mut ri = 0usize;
@@ -126,102 +126,78 @@ pub fn merge_text_three_way(base: &str, local: &str, remote: &str) -> String {
 
         match (next_l, next_r) {
             (Some(lh), Some(rh)) => {
-                // Check if the two hunks overlap in base coordinates.
                 let overlap = lh.base_start <= rh.base_end && rh.base_start <= lh.base_end;
                 if overlap {
                     let start = lh.base_start.min(rh.base_start);
                     let end = lh.base_end.max(rh.base_end);
                     while b_idx < start {
-                        out.push_str(base_lines[b_idx]);
+                        out_lines.push(base_lines[b_idx]);
                         b_idx += 1;
                     }
-                    // If one overlapping hunk is a prefix/superset of the other (common when
-                    // two devices in live collab autosave slightly staggered snapshots), keep
-                    // the superset cleanly instead of duplicating shared lines.
-                    let rh_contains_lh = lh.replacement.len() <= rh.replacement.len()
-                        && rh.replacement.starts_with(&lh.replacement);
-                    let lh_contains_rh = rh.replacement.len() <= lh.replacement.len()
-                        && lh.replacement.starts_with(&rh.replacement);
-                    if rh_contains_lh {
-                        for line in &rh.replacement {
-                            out.push_str(line);
-                        }
-                    } else if lh_contains_rh {
-                        for line in &lh.replacement {
-                            out.push_str(line);
-                        }
-                    } else {
-                        for line in &rh.replacement {
-                            out.push_str(line);
-                        }
-                        if lh.replacement != rh.replacement {
-                            for line in &lh.replacement {
-                                out.push_str(line);
-                            }
-                        }
-                    }
+                    let merged_hunk = merge_logical_line_slices(&rh.replacement, &lh.replacement);
+                    out_lines.extend_from_slice(&merged_hunk);
                     b_idx = end;
                     li += 1;
                     ri += 1;
                 } else if lh.base_start < rh.base_start {
                     while b_idx < lh.base_start {
-                        out.push_str(base_lines[b_idx]);
+                        out_lines.push(base_lines[b_idx]);
                         b_idx += 1;
                     }
-                    for line in &lh.replacement {
-                        out.push_str(line);
-                    }
+                    out_lines.extend_from_slice(&lh.replacement);
                     b_idx = lh.base_end;
                     li += 1;
                 } else {
                     while b_idx < rh.base_start {
-                        out.push_str(base_lines[b_idx]);
+                        out_lines.push(base_lines[b_idx]);
                         b_idx += 1;
                     }
-                    for line in &rh.replacement {
-                        out.push_str(line);
-                    }
+                    out_lines.extend_from_slice(&rh.replacement);
                     b_idx = rh.base_end;
                     ri += 1;
                 }
             }
             (Some(lh), None) => {
                 while b_idx < lh.base_start {
-                    out.push_str(base_lines[b_idx]);
+                    out_lines.push(base_lines[b_idx]);
                     b_idx += 1;
                 }
-                for line in &lh.replacement {
-                    out.push_str(line);
-                }
+                out_lines.extend_from_slice(&lh.replacement);
                 b_idx = lh.base_end;
                 li += 1;
             }
             (None, Some(rh)) => {
                 while b_idx < rh.base_start {
-                    out.push_str(base_lines[b_idx]);
+                    out_lines.push(base_lines[b_idx]);
                     b_idx += 1;
                 }
-                for line in &rh.replacement {
-                    out.push_str(line);
-                }
+                out_lines.extend_from_slice(&rh.replacement);
                 b_idx = rh.base_end;
                 ri += 1;
             }
             (None, None) => {
                 while b_idx < base_lines.len() {
-                    out.push_str(base_lines[b_idx]);
+                    out_lines.push(base_lines[b_idx]);
                     b_idx += 1;
                 }
             }
         }
     }
 
-    out
+    let out_nl = if local_nl != base_nl && remote_nl == base_nl {
+        local_nl
+    } else if remote_nl != base_nl && local_nl == base_nl {
+        remote_nl
+    } else {
+        local_nl || remote_nl
+    };
+    join_logical_lines(&out_lines, out_nl)
 }
 
 /// Deterministic line-level merge when no common baseline is available.
-/// Uses the line-level LCS so identical/shared lines appear once instead of
-/// concatenating both full documents (`T + T`).
+/// Uses logical-line LCS and prefix-extension detection so staggered autosaves
+/// (e.g. `"line1\nline2"` vs `"line1\nline2\nline3"`, or `"hello"` vs `"hello world"`)
+/// never duplicate lines or text.
 pub fn merge_text_without_baseline(first: &str, second: &str) -> String {
     if first == second {
         return first.to_string();
@@ -232,9 +208,14 @@ pub fn merge_text_without_baseline(first: &str, second: &str) -> String {
     if second.is_empty() {
         return first.to_string();
     }
-    let a = split_lines_keep_ending(first);
-    let b = split_lines_keep_ending(second);
-    // Guard against huge O(N*M) DP tables: strip common prefix/suffix first.
+    if second.starts_with(first) {
+        return second.to_string();
+    }
+    if first.starts_with(second) {
+        return first.to_string();
+    }
+    let (a, a_nl) = split_logical_lines(first);
+    let (b, b_nl) = split_logical_lines(second);
     let mut prefix = 0usize;
     while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
         prefix += 1;
@@ -247,29 +228,44 @@ pub fn merge_text_without_baseline(first: &str, second: &str) -> String {
         suffix += 1;
     }
 
-    let mut out = String::with_capacity(first.len().max(second.len()));
-    for line in &a[..prefix] {
-        out.push_str(line);
-    }
+    let mut out_lines: Vec<&str> = Vec::with_capacity(a.len().max(b.len()));
+    out_lines.extend_from_slice(&a[..prefix]);
 
     let mid_a = &a[prefix..a.len() - suffix];
     let mid_b = &b[prefix..b.len() - suffix];
 
-    if mid_a.is_empty() {
-        for line in mid_b {
-            out.push_str(line);
-        }
-    } else if mid_b.is_empty() {
-        for line in mid_a {
-            out.push_str(line);
-        }
-    } else if mid_a.len().saturating_mul(mid_b.len()) <= 400_000 {
-        let n = mid_a.len();
-        let m = mid_b.len();
+    let merged_mid = merge_logical_line_slices(mid_a, mid_b);
+    out_lines.extend_from_slice(&merged_mid);
+
+    out_lines.extend_from_slice(&a[a.len() - suffix..]);
+    join_logical_lines(&out_lines, a_nl || b_nl)
+}
+
+/// True when `sup` is a logical prefix-superset of `sub` (either `sup` starts with all lines
+/// of `sub`, or the final line of `sub` is a string prefix of the corresponding line in `sup`).
+/// Merge two logical-line slices using prefix/superset detection and LCS so shared
+/// lines inside overlapping hunks are NEVER duplicated.
+fn merge_logical_line_slices<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<&'a str> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    if a == b || lines_prefix_superset(a, b) {
+        return a.to_vec();
+    }
+    if lines_prefix_superset(b, a) {
+        return b.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    if a.len().saturating_mul(b.len()) <= 400_000 {
+        let n = a.len();
+        let m = b.len();
         let mut dp = vec![vec![0usize; m + 1]; n + 1];
         for i in (0..n).rev() {
             for j in (0..m).rev() {
-                if mid_a[i] == mid_b[j] {
+                if a[i] == b[j] {
                     dp[i][j] = dp[i + 1][j + 1] + 1;
                 } else {
                     dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
@@ -278,39 +274,42 @@ pub fn merge_text_without_baseline(first: &str, second: &str) -> String {
         }
         let (mut i, mut j) = (0, 0);
         while i < n && j < m {
-            if mid_a[i] == mid_b[j] {
-                out.push_str(mid_a[i]);
+            if a[i] == b[j] {
+                out.push(a[i]);
                 i += 1;
                 j += 1;
             } else if dp[i + 1][j] >= dp[i][j + 1] {
-                out.push_str(mid_a[i]);
+                out.push(a[i]);
                 i += 1;
             } else {
-                out.push_str(mid_b[j]);
+                out.push(b[j]);
                 j += 1;
             }
         }
         while i < n {
-            out.push_str(mid_a[i]);
+            out.push(a[i]);
             i += 1;
         }
         while j < m {
-            out.push_str(mid_b[j]);
+            out.push(b[j]);
             j += 1;
         }
     } else {
-        for line in mid_a {
-            out.push_str(line);
-        }
-        for line in mid_b {
-            out.push_str(line);
-        }
-    }
-
-    for line in &a[a.len() - suffix..] {
-        out.push_str(line);
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
     }
     out
+}
+
+fn lines_prefix_superset(sup: &[&str], sub: &[&str]) -> bool {
+    if sub.is_empty() {
+        return true;
+    }
+    if sup.len() < sub.len() {
+        return false;
+    }
+    let last = sub.len() - 1;
+    sup[..last] == sub[..last] && sup[last].starts_with(sub[last])
 }
 
 #[derive(Debug, Clone)]
@@ -320,11 +319,24 @@ struct LineHunk<'a> {
     replacement: Vec<&'a str>,
 }
 
-fn split_lines_keep_ending(s: &str) -> Vec<&str> {
+fn split_logical_lines(s: &str) -> (Vec<&str>, bool) {
     if s.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    s.split_inclusive('\n').collect()
+    let trailing_nl = s.ends_with('\n');
+    let body = if trailing_nl { &s[..s.len() - 1] } else { s };
+    (body.split('\n').collect(), trailing_nl)
+}
+
+fn join_logical_lines(lines: &[&str], trailing_nl: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
 }
 
 fn diff_hunks<'a>(base: &[&'a str], target: &[&'a str]) -> Vec<LineHunk<'a>> {
@@ -497,5 +509,61 @@ pub fn merge_json_three_way(
             JsonValue::Array(out)
         }
         _ => remote.clone(),
+    }
+}
+
+#[cfg(test)]
+mod baseline_merge_tests {
+    use super::*;
+
+    #[test]
+    fn adding_newline_after_final_line_never_duplicates_line() {
+        assert_eq!(
+            merge_text_without_baseline("line1\nline2", "line1\nline2\nline3"),
+            "line1\nline2\nline3"
+        );
+        assert_eq!(
+            merge_text_three_way("line1", "line1\nline2", "line1\nline2\nline3"),
+            "line1\nline2\nline3"
+        );
+        assert_eq!(
+            merge_text_three_way("line1", "line1\nline2", "line1\nline2 edited\nline3"),
+            "line1\nline2 edited\nline3"
+        );
+    }
+
+    #[test]
+    fn staggered_single_line_typing_never_duplicates_prefix() {
+        assert_eq!(
+            merge_text_without_baseline("hello", "hello world"),
+            "hello world"
+        );
+        assert_eq!(
+            merge_text_three_way("", "hello", "hello world"),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn disjoint_edits_still_merge_cleanly() {
+        let base = "top\nmiddle\nbottom\n";
+        let local = "TOP\nmiddle\nbottom\n";
+        let remote = "top\nmiddle\nBOTTOM\n";
+        assert_eq!(merge_text_three_way(base, local, remote), "TOP\nmiddle\nBOTTOM\n");
+    }
+
+    #[test]
+    fn three_way_merge_overlapping_hunks_never_duplicate_shared_lines() {
+        let base = "line1\n";
+        let local = "line1\nfrom A\nfrom B\n";
+        let remote = "line1\nfrom A\nfrom A2\n";
+        let merged = merge_text_three_way(base, local, remote);
+        assert_eq!(merged.matches("from A\n").count(), 1, "from A must not duplicate: {merged:?}");
+        assert_eq!(merged.matches("from B\n").count(), 1, "from B must not duplicate: {merged:?}");
+        assert_eq!(merged.matches("from A2\n").count(), 1, "from A2 must not duplicate: {merged:?}");
+
+        // Repeated re-merge with stale base must remain idempotent (never re-append B's line).
+        let merged_again = merge_text_three_way(base, local, &merged);
+        assert_eq!(merged_again, merged, "re-merging with stale base must be idempotent");
     }
 }

@@ -526,9 +526,13 @@ impl CollabEngine {
     pub(super) async fn sync_share_internal(
         &self,
         _host: &Arc<dyn CollabHost>,
-        _vault_path: &str,
-        _share_id: &str,
+        vault_path: &str,
+        share_id: &str,
     ) -> Result<CollabSyncResult, String> {
+        let trigger = self.inner.sync_v2_trigger.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = trigger {
+            return cb(vault_path.to_string(), share_id.to_string(), false).await;
+        }
         Ok(CollabSyncResult {
             updated_files: Vec::new(),
             merged_files: Vec::new(),
@@ -542,9 +546,13 @@ impl CollabEngine {
     pub(super) async fn rescan_and_sync_share(
         &self,
         _host: &Arc<dyn CollabHost>,
-        _vault_path: &str,
-        _share_id: &str,
+        vault_path: &str,
+        share_id: &str,
     ) -> Result<CollabSyncResult, String> {
+        let trigger = self.inner.sync_v2_trigger.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = trigger {
+            return cb(vault_path.to_string(), share_id.to_string(), true).await;
+        }
         Ok(CollabSyncResult {
             updated_files: Vec::new(),
             merged_files: Vec::new(),
@@ -642,27 +650,28 @@ impl CollabEngine {
                     })
                     .unwrap_or((false, false));
 
-                // Background / daemon mode: zero periodic pings, purely event-driven.
-                if bg_mode {
-                    if has_pending_joins {
-                        engine.poll_outgoing_joins(&app_c, &vp).await;
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                            _ = engine.inner.wake_loop.notified() => {}
-                            _ = engine.inner.schedule_changed.notified() => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            _ = engine.inner.wake_loop.notified() => {}
-                            _ = engine.inner.schedule_changed.notified() => {}
-                        }
-                    }
-                    continue;
-                }
-
                 if sched.is_always() {
                     was_due = false;
                     last_next_wake_at = None;
+
+                    // Background / daemon mode under "always" schedule: zero periodic pings,
+                    // purely event-driven (watcher + incoming QUIC + OS connectivity wakeups).
+                    if bg_mode {
+                        if has_pending_joins {
+                            engine.poll_outgoing_joins(&app_c, &vp).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                                _ = engine.inner.wake_loop.notified() => {}
+                                _ = engine.inner.schedule_changed.notified() => {}
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = engine.inner.wake_loop.notified() => {}
+                                _ = engine.inner.schedule_changed.notified() => {}
+                            }
+                        }
+                        continue;
+                    }
 
                     if has_pending_joins {
                         engine.poll_outgoing_joins(&app_c, &vp).await;
@@ -749,5 +758,55 @@ impl CollabEngine {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod sync_trigger_tests {
+    use super::*;
+    struct DummyHost;
+    impl CollabHost for DummyHost {
+        fn app_data_dir(&self) -> Result<std::path::PathBuf, String> { Ok(std::env::temp_dir()) }
+        fn local_sync_profile(&self) -> (String, String) { ("test".to_string(), "orbit-01".to_string()) }
+        fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+        fn is_recently_written_locally(&self, _path: &std::path::Path, _within: std::time::Duration) -> bool { false }
+        fn mark_recent_local_write(&self, _path: &std::path::Path) {}
+    }
+
+    #[tokio::test]
+    async fn rescan_and_sync_share_invokes_registered_trigger() {
+        let engine = CollabEngine::default();
+        let host: Arc<dyn CollabHost> = Arc::new(DummyHost);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String, bool)>::new()));
+        let calls_c = calls.clone();
+        engine.register_sync_v2_trigger(Arc::new(move |vp, sid, do_rescan| {
+            let calls_in = calls_c.clone();
+            Box::pin(async move {
+                calls_in.lock().unwrap().push((vp, sid, do_rescan));
+                Ok(CollabSyncResult {
+                    updated_files: Vec::new(),
+                    merged_files: Vec::new(),
+                    pushed_files: Vec::new(),
+                    conflict_files: Vec::new(),
+                    peers_contacted: 2,
+                    errors: Vec::new(),
+                })
+            })
+        }));
+
+        let r1 = engine.sync_share_internal(&host, "/vault/a", "share-1").await.unwrap();
+        assert_eq!(r1.peers_contacted, 2);
+
+        let r2 = engine.rescan_and_sync_share(&host, "/vault/a", "share-1").await.unwrap();
+        assert_eq!(r2.peers_contacted, 2);
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("/vault/a".to_string(), "share-1".to_string(), false),
+                ("/vault/a".to_string(), "share-1".to_string(), true),
+            ]
+        );
     }
 }

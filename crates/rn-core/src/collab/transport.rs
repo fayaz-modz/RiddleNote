@@ -835,17 +835,21 @@ impl CollabEngine {
                     }
                     self.mark_peer_online(host, Some(&vp), &sender_id, Some((&share_id, &clean_p)))
                         .await;
+                    let mut emit_update_b64 = update_b64.clone();
                     let did_change;
                     match BASE64.decode(&update_b64) {
                         Ok(bytes) => {
                             let key = (vp.clone(), share_id.clone(), clean_p.clone());
-                            did_change = self
+                            let (changed, delta, _) = self
                                 .inner
                                 .doc_registry
                                 .lock()
                                 .await
-                                .apply_remote_updates(&key, &local_id, &[bytes])
-                                .0;
+                                .apply_remote_updates(&key, &local_id, &[bytes]);
+                            did_change = changed;
+                            if changed && !delta.is_empty() {
+                                emit_update_b64 = BASE64.encode(&delta);
+                            }
                         }
                         Err(e) => {
                             eprintln!(
@@ -857,6 +861,13 @@ impl CollabEngine {
                     if !did_change {
                         return;
                     }
+                    let _ = host.emit_event("collab-doc-update", serde_json::to_value(serde_json::json!({
+                        "shareId": share_id,
+                        "relPath": clean_p,
+                        "senderId": sender_id,
+                        "updateB64": emit_update_b64,
+                    }),).unwrap_or(serde_json::Value::Null));
+                    return;
                 }
                 let _ = host.emit_event("collab-doc-update", serde_json::to_value(serde_json::json!({
                         "shareId": share_id,

@@ -45,6 +45,7 @@ impl CollabEngine {
                     };
                 };
                 let clean_p = clean_rel(&rel_path);
+                let mut disk_file_path: Option<std::path::PathBuf> = None;
                 if let Ok(state) = load_collab_file(&vp) {
                     if let Some(share) = state.shares.iter().find(|s| s.id == share_id) {
                         if !is_authorized_for_path(share, remote_peer, &clean_p, false) {
@@ -52,9 +53,61 @@ impl CollabEngine {
                                 message: "Not authorized".to_string(),
                             };
                         }
+                        if !is_json_rel_path(&clean_p) && !clean_p.ends_with(".rdb") {
+                            if let Ok(base_dir) = share_base_dir(&vp, share, &local_id) {
+                                let abs = if share.scope == ShareScope::File {
+                                    base_dir
+                                } else {
+                                    base_dir.join(&clean_p)
+                                };
+                                disk_file_path = Some(abs);
+                            }
+                        }
                     }
                 }
-                let key = (vp, share_id, clean_p);
+                let key = (vp, share_id.clone(), clean_p.clone());
+                // Ensure CollabDocSync never returns stale doc_registry state (or `has_doc: false`)
+                // when this device has newer committed content on disk (e.g. after closing a file
+                // or saving via `write_vault_file` / `rn-sync`).
+                if let Some(abs_path) = disk_file_path {
+                    let is_open_locally = self
+                        .inner
+                        .presence
+                        .lock()
+                        .await
+                        .get(&share_id)
+                        .map(|p| p == &clean_p)
+                        .unwrap_or(false);
+                    if let Ok(disk_text) = std::fs::read_to_string(&abs_path) {
+                        let disk_hash = blake3::hash(disk_text.as_bytes()).to_hex().to_string();
+                        let mut reg = self.inner.doc_registry.lock().await;
+                        let has_non_empty_live = reg
+                            .get(&key)
+                            .map(|d| !doc_is_empty_sv(&d))
+                            .unwrap_or(false);
+                        // If this device actively has the file open with a live yrs::Doc,
+                        // never clobber unsaved keystrokes with older disk content!
+                        // When the file is NOT open locally, disk is the committed truth:
+                        // reconcile whenever the cached yrs::Doc is empty or differs from disk
+                        // (even if `last_disk_hash` already matched disk_hash).
+                        if !(is_open_locally && has_non_empty_live) {
+                            let doc = reg.open_or_create(&key, &local_id);
+                            let mut changed = false;
+                            if doc_is_empty_sv(&doc) {
+                                if !disk_text.is_empty() {
+                                    super::crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &disk_text);
+                                    changed = true;
+                                }
+                            } else if super::crdt::doc_text(&doc) != disk_text {
+                                super::crdt::apply_text_diff(&doc, &disk_text);
+                                changed = true;
+                            }
+                            if changed || reg.last_disk_hash(&key).as_deref() != Some(disk_hash.as_str()) {
+                                reg.ack_disk_snapshot(&key, &local_id, &disk_text);
+                            }
+                        }
+                    }
+                }
                 if let Some(doc) = self.inner.doc_registry.lock().await.get(&key) {
                     if !doc_is_empty_sv(&doc) {
                         let remote_sv = BASE64

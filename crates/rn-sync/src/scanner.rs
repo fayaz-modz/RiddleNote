@@ -123,6 +123,17 @@ pub fn scan_vault(
     registry: &AdapterRegistry,
     cfg: &ScanConfig,
 ) -> SyncResult<ScanSummary> {
+    scan_vault_with_options(fs, db, clock, registry, cfg, false)
+}
+
+pub fn scan_vault_with_options(
+    fs: &dyn Fs,
+    db: &IndexDb,
+    clock: &dyn Clock,
+    registry: &AdapterRegistry,
+    cfg: &ScanConfig,
+    allow_mass_delete: bool,
+) -> SyncResult<ScanSummary> {
     // Guard: refuse to scan if `.riddlenote/vault.id` is missing (unmounted drive / wiped root).
     let vault_id_ok = fs
         .read(".riddlenote/vault.id")
@@ -353,13 +364,46 @@ pub fn scan_vault(
         } else {
             0.0
         };
-        if del_count >= cfg.mass_delete_min_count && ratio >= cfg.mass_delete_ratio {
+        if !allow_mass_delete && del_count >= cfg.mass_delete_min_count && ratio >= cfg.mass_delete_ratio {
+            let mut folder_counts: HashMap<String, usize> = HashMap::new();
+            let mut sample_paths: Vec<String> = Vec::new();
+            for &oi in &unmatched_old {
+                let rel = &live_entries[oi].rel_path;
+                if sample_paths.len() < 12 {
+                    sample_paths.push(rel.clone());
+                }
+                let folder = match rel.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => parent.to_string(),
+                    _ => "(root)".to_string(),
+                };
+                *folder_counts.entry(folder).or_insert(0) += 1;
+            }
+            let mut folders: Vec<(String, usize)> = folder_counts.into_iter().collect();
+            folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let folders_json: Vec<serde_json::Value> = folders
+                .into_iter()
+                .map(|(folder, count)| serde_json::json!({ "folder": folder, "count": count }))
+                .collect();
+            let payload_json = serde_json::json!({
+                "deleted": del_count,
+                "total": total_live,
+                "folders": folders_json,
+                "samplePaths": sample_paths,
+            })
+            .to_string();
+            if let Ok(existing) = db.list_pending() {
+                for item in existing {
+                    if item.kind == PendingKind::MassDelete {
+                        let _ = db.delete_pending(&item.id);
+                    }
+                }
+            }
             db.insert_pending(&PendingItem {
-                id: format!("mass-delete-{}", clock.now_ms()),
+                id: "mass-delete-__vault__".to_string(),
                 kind: PendingKind::MassDelete,
                 file_id: "__vault__".to_string(),
                 peer_id: None,
-                payload_json: format!(r#"{{"deleted":{del_count},"total":{total_live}}}"#),
+                payload_json,
                 created_at_ms: clock.now_ms(),
             })?;
             return Err(SyncError::MassDeleteBlocked {

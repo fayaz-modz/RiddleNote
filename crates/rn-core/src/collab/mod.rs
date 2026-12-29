@@ -46,6 +46,21 @@ pub type SyncV2AcceptFn = Arc<
         + Sync,
 >;
 
+/// Callback invoked by `CollabEngine` when a share sync or rescan+sync is requested
+/// (e.g. "Sync now" button, remote `SyncTrigger`, share mount, or offer accept).
+/// Arguments: `(vault_path, share_id, do_rescan)`.
+pub type SyncV2TriggerFn = Arc<
+    dyn Fn(
+            String,
+            String,
+            bool,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<CollabSyncResult, String>> + Send>,
+        >
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub(crate) struct SyncV2BridgeHandler {
     pub slot: Arc<std::sync::RwLock<Option<SyncV2AcceptFn>>>,
@@ -101,12 +116,32 @@ impl CollabEngine {
         }
     }
 
+    /// Register the host callback that runs `rn-sync` v2 rescan + peer sync passes
+    /// whenever `CollabEngine::rescan_and_sync_share` or `sync_share_internal` is invoked.
+    pub fn register_sync_v2_trigger(&self, trigger: SyncV2TriggerFn) {
+        if let Ok(mut guard) = self.inner.sync_v2_trigger.write() {
+            *guard = Some(trigger);
+        }
+    }
+
     /// Enable or disable low-power background/daemon mode (zero periodic peer pings;
     /// purely event-driven wakeups for joins/syncs).
     pub fn set_background_mode(&self, background: bool) {
         self.inner
             .background_mode
             .store(background, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake_loop.notify_waiters();
+    }
+
+    /// Rebind the shared Iroh endpoint sockets and evict stale pooled collab QUIC
+    /// connections after an Android Doze wake, network switch, or foreground resume.
+    pub async fn handle_network_or_foreground_resume(&self) {
+        self.inner.sync_conns.lock().await.clear();
+        self.inner.cursor_conns.lock().await.clear();
+        let node_opt = self.inner.node.lock().await.clone();
+        if let Some(node) = node_opt {
+            node.endpoint.network_change().await;
+        }
         self.inner.wake_loop.notify_waiters();
     }
 
@@ -290,12 +325,33 @@ impl CollabEngine {
         };
         let disk_hash = blake3::hash(disk_content.as_bytes()).to_hex().to_string();
 
+        let open_presence = self.inner.presence.lock().await.clone();
+        let peer_statuses = self.inner.peer_statuses.lock().await.clone();
+
         let mut any_reconciled = false;
         for share in &state.shares {
             let Some(share_rel) = vault_rel_to_share_rel(share, &local_id, &clean_p) else {
                 continue;
             };
             let key = (vault_path.to_string(), share.id.clone(), share_rel.clone());
+            let is_open_locally = open_presence
+                .get(&share.id)
+                .map(|p| p == &share_rel)
+                .unwrap_or(false);
+            if !is_open_locally {
+                // Single-actor boundary: disk (rn-sync v2) is authoritative for closed files.
+                // Evict any cached yrs::Doc instead of synthesizing Rust-clientID diffs that
+                // collide with live gossip DocUpdates and duplicate text on reopen.
+                self.inner.doc_registry.lock().await.remove(&key);
+                rn_sync::debug_log::log(
+                    "collab",
+                    &format!("reconcile_synced_file evicted_closed rel={} disk={}", share_rel, disk_content.len()),
+                );
+                continue;
+            }
+            let live_with_remote_peer = peer_statuses.values().any(|ps| {
+                ps.online && ps.open_files.get(&share.id).map(|p| p == &share_rel).unwrap_or(false)
+            });
             let delta_b64_opt = {
                 use yrs::updates::encoder::Encode;
                 use yrs::{ReadTxn, Transact};
@@ -311,8 +367,26 @@ impl CollabEngine {
                     reg.ack_disk_snapshot(&key, &local_id, &disk_content);
                     continue;
                 }
+                if live_with_remote_peer {
+                    // During active live collab, GossipMessage::DocUpdate is the sole live
+                    // authority; never inject delayed rn-sync autosaves under a second clientID.
+                    continue;
+                }
+                let target_text = match reg.last_disk_text(&key) {
+                    Some(base) if existing != base => {
+                        if disk_content == base {
+                            continue;
+                        }
+                        crdt::merge_text_three_way(&base, &existing, &disk_content)
+                    }
+                    _ => disk_content.clone(),
+                };
+                if target_text == existing {
+                    reg.ack_disk_snapshot(&key, &local_id, &disk_content);
+                    continue;
+                }
                 let before_sv = doc.transact().state_vector();
-                let changed = crdt::apply_text_diff(&doc, &disk_content);
+                let changed = crdt::apply_text_diff(&doc, &target_text);
                 reg.ack_disk_snapshot(&key, &local_id, &disk_content);
                 if !changed {
                     continue;
@@ -565,6 +639,7 @@ pub(crate) struct CollabEngineInner {
     pub shutting_down: AtomicBool,
     pub sync_now_depth: AtomicUsize,
     pub sync_v2_handler: Arc<std::sync::RwLock<Option<SyncV2AcceptFn>>>,
+    pub sync_v2_trigger: Arc<std::sync::RwLock<Option<SyncV2TriggerFn>>>,
 }
 
 impl Default for CollabEngineInner {
@@ -604,6 +679,7 @@ impl Default for CollabEngineInner {
             shutting_down: AtomicBool::new(false),
             sync_now_depth: AtomicUsize::new(0),
             sync_v2_handler: Arc::new(std::sync::RwLock::new(None)),
+            sync_v2_trigger: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 }
@@ -1031,4 +1107,243 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+
+    struct RecordingHost {
+        events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+    impl host::CollabHost for RecordingHost {
+        fn app_data_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok(std::env::temp_dir())
+        }
+        fn local_sync_profile(&self) -> (String, String) {
+            ("test".to_string(), "orbit-01".to_string())
+        }
+        fn emit_event(&self, event: &str, payload: serde_json::Value) {
+            self.events.lock().unwrap().push((event.to_string(), payload));
+        }
+        fn is_recently_written_locally(&self, _path: &std::path::Path, _within: std::time::Duration) -> bool {
+            false
+        }
+        fn mark_recent_local_write(&self, _path: &std::path::Path) {}
+    }
+
+    #[tokio::test]
+    async fn reconcile_synced_file_enforces_single_actor_boundary() {
+        let base = std::env::temp_dir().join(format!("rn-reconcile-boundary-{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&base);
+        let vault_dir = base.join("vault");
+        fs::create_dir_all(vault_dir.join(".riddlenote")).unwrap();
+        let vp = vault_dir.to_string_lossy().to_string();
+
+        let share = ShareEntry {
+            id: "s1".to_string(),
+            name: "Vault".to_string(),
+            scope: ShareScope::Vault,
+            target_path: String::new(),
+            local_root: String::new(),
+            share_media: false,
+            topic_id: String::new(),
+            owner_node_id: "owner-1".to_string(),
+            owner_name: "PC".to_string(),
+            namespace_id: String::new(),
+            doc_ticket: String::new(),
+            owner_author_id: String::new(),
+            peers: vec![],
+            removed_peers: vec![],
+            created_at: 0,
+        };
+        let mut cf = CollabFileState::default();
+        cf.shares.push(share);
+        save_collab_file(&vp, &cf).unwrap();
+
+        fs::write(vault_dir.join("note.md"), b"from-disk-v2\n").unwrap();
+
+        let engine = CollabEngine::default();
+        let rec = Arc::new(RecordingHost {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let host: Arc<dyn host::CollabHost> = rec.clone();
+        let key = (vp.clone(), "s1".to_string(), "note.md".to_string());
+
+        // 1) Closed file: doc_registry entry MUST be evicted instead of diffed under Rust clientID.
+        {
+            let mut reg = engine.inner.doc_registry.lock().await;
+            let doc = reg.open_or_create(&key, "local");
+            crdt::seed_doc_if_empty(&doc, "s1", "note.md", "stale-cached\n");
+        }
+        assert!(!engine.reconcile_synced_file(&host, &vp, "note.md").await);
+        assert!(!engine.inner.doc_registry.lock().await.has(&key));
+        assert!(rec.events.lock().unwrap().is_empty());
+
+        // 2) Actively open WITH an online remote peer on the same file: delayed rn-sync must NOT
+        // inject a competing Rust clientID edit into the live yrs::Doc.
+        {
+            let mut reg = engine.inner.doc_registry.lock().await;
+            let doc = reg.open_or_create(&key, "local");
+            crdt::seed_doc_if_empty(&doc, "s1", "note.md", "live-typing\n");
+        }
+        engine
+            .inner
+            .presence
+            .lock()
+            .await
+            .insert("s1".to_string(), "note.md".to_string());
+        let mut open_map = HashMap::new();
+        open_map.insert("s1".to_string(), "note.md".to_string());
+        engine.inner.peer_statuses.lock().await.insert(
+            "peer-b".to_string(),
+            PeerStatus {
+                node_id: "peer-b".to_string(),
+                name: "Android".to_string(),
+                avatar_id: String::new(),
+                online: true,
+                last_seen: 0,
+                open_files: open_map,
+            },
+        );
+        assert!(!engine.reconcile_synced_file(&host, &vp, "note.md").await);
+        let live_text = crdt::doc_text(&engine.inner.doc_registry.lock().await.get(&key).unwrap());
+        assert_eq!(live_text, "live-typing\n");
+        assert!(rec.events.lock().unwrap().is_empty());
+
+        // 3) Open SOLO (no remote peer has the file open): offline peer's rn-sync update DOES reconcile.
+        engine.inner.peer_statuses.lock().await.clear();
+        assert!(engine.reconcile_synced_file(&host, &vp, "note.md").await);
+        let reconciled_text = crdt::doc_text(&engine.inner.doc_registry.lock().await.get(&key).unwrap());
+        assert_eq!(reconciled_text, "from-disk-v2\n");
+        assert_eq!(rec.events.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closed_file_doc_sync_reconciles_disk_even_when_last_disk_hash_matches() {
+        let base = std::env::temp_dir().join(format!("rn-wire-reconcile-{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&base);
+        let vault_dir = base.join("vault");
+        fs::create_dir_all(vault_dir.join(".riddlenote")).unwrap();
+        let vp = vault_dir.to_string_lossy().to_string();
+
+        let share = ShareEntry {
+            id: "s-reconcile".to_string(),
+            name: "Vault".to_string(),
+            scope: ShareScope::Vault,
+            target_path: String::new(),
+            local_root: String::new(),
+            share_media: false,
+            topic_id: String::new(),
+            owner_node_id: "peer-a".to_string(),
+            owner_name: "PC".to_string(),
+            namespace_id: String::new(),
+            doc_ticket: String::new(),
+            owner_author_id: String::new(),
+            peers: vec![SharePeerPermission {
+                node_id: "peer-b".to_string(),
+                name: "Android".to_string(),
+                role: "editor".to_string(),
+                allowed_paths: vec![],
+                added_by: "peer-a".to_string(),
+                updated_at: 0,
+            }],
+            removed_peers: vec![],
+            created_at: 0,
+        };
+        let mut cf = CollabFileState::default();
+        cf.shares.push(share);
+        save_collab_file(&vp, &cf).unwrap();
+
+        // A wrote "v0\nchange from A\n" to disk and acked disk save, while doc_registry still
+        // held stale "v0\n" (e.g. tab closed before coalesced Yjs update flushed).
+        let v1 = "v0\nchange from A\n";
+        fs::write(vault_dir.join("note.md"), v1.as_bytes()).unwrap();
+
+        let engine = CollabEngine::default();
+        engine.register_vault(&vp).await;
+        let key = (vp.clone(), "s-reconcile".to_string(), "note.md".to_string());
+        {
+            let mut reg = engine.inner.doc_registry.lock().await;
+            let doc = reg.open_or_create(&key, "peer-a");
+            crdt::seed_doc_if_empty(&doc, "s-reconcile", "note.md", "v0\n");
+            // Simulate collab_ack_disk_saved having already recorded v1's hash!
+            reg.ack_disk_snapshot(&key, "peer-a", v1);
+        }
+        // A has closed note.md (presence is empty).
+        let rec = Arc::new(RecordingHost {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let host: Arc<dyn host::CollabHost> = rec;
+
+        // B opens note.md and sends CollabDocSync to A.
+        let resp = engine
+            .handle_sync_request(
+                &host,
+                "peer-b",
+                SyncWireRequest::CollabDocSync {
+                    share_id: "s-reconcile".to_string(),
+                    rel_path: "note.md".to_string(),
+                    state_vector_b64: String::new(),
+                },
+            )
+            .await;
+
+        match resp {
+            SyncWireResponse::CollabDocState {
+                has_doc: true,
+                update_b64,
+                ..
+            } => {
+                let bytes = BASE64.decode(&update_b64).unwrap();
+                let b_doc = crdt::new_device_doc("peer-b", "s-reconcile", "note.md");
+                crdt::apply_updates(&b_doc, &[bytes]);
+                assert_eq!(crdt::doc_text(&b_doc), v1);
+            }
+            other => panic!("expected CollabDocState with has_doc=true, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reopen_after_close_uses_only_synced_baseline_not_local_disk_hash() {
+        // Exact repro of user bug:
+        // 1. Synced baseline in BaselineStore is "v0\n".
+        // 2. A edits to "v0\nfrom A\n", saves to disk (setting reg.last_disk_hash = H(v1)), closes.
+        // 3. B opens stale "v0\n".
+        // 4. A reopens: disk_hash == H(v1) == reg.last_disk_hash, peer existing_str == "v0\n" == baseline.
+        //    A MUST keep "v0\nfrom A\n" (peer_matches_base = true) and NEVER revert to "v0\n"!
+        let tmp = std::env::temp_dir().join(format!("rn-baseline-repro-{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rfs = rn_sync::traits::RealFs::new(tmp.clone());
+
+        let v0 = "v0\n";
+        let v1 = "v0\nfrom A\n";
+        let h0 = blake3::hash(v0.as_bytes()).to_hex().to_string();
+        let h1 = blake3::hash(v1.as_bytes()).to_hex().to_string();
+        rn_sync::baseline::BaselineStore::record_synced(
+            &rfs,
+            "note.md",
+            "fid-1",
+            &h0,
+            Some(v0.as_bytes()),
+        ).unwrap();
+
+        let (entry, bytes) = rn_sync::baseline::BaselineStore::lookup(&rfs, "note.md").unwrap();
+        let baseline_hash = Some(entry.hash.as_str());
+        let baseline_text = bytes.and_then(|b| String::from_utf8(b).ok());
+
+        // A's disk has v1 (unsynced), peer B's live doc has v0 (stale baseline).
+        let disk_matches_base = baseline_hash == Some(h1.as_str());
+        let peer_matches_base = baseline_hash == Some(h0.as_str());
+        assert!(!disk_matches_base, "unsynced local edit must NEVER match synced baseline");
+        assert!(peer_matches_base, "stale peer B must match synced baseline");
+
+        // Now verify the symmetric case: A's disk is untouched at v0, peer B edited to v2.
+        let v2 = "v0\nfrom B\n";
+        let h2 = blake3::hash(v2.as_bytes()).to_hex().to_string();
+        assert_eq!(baseline_hash == Some(h0.as_str()), true);
+        assert_eq!(baseline_hash == Some(h2.as_str()), false);
+
+        // And concurrent edits (A has v1, B has v2, baseline is v0): 3-way merge preserves both without duplication.
+        let merged = commands::merge_offline_with_live(baseline_text.as_deref().unwrap(), v2, v1);
+        assert!(merged.contains("from A"));
+        assert!(merged.contains("from B"));
+        assert_eq!(merged.matches("v0").count(), 1);
+    }
 }

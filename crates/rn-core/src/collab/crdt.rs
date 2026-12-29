@@ -39,11 +39,22 @@ pub fn doc_is_empty_sv(doc: &Doc) -> bool {
 
 /// Seed an empty `doc` with initial common content using `seed_client_id` so peers starting from
 /// identical files share the same origin CRDT IDs without duplicating content.
+pub fn seed_client_id_for_content(share_id: &str, share_rel_path: &str, initial_text: &str) -> u64 {
+    let content_hash = blake3::hash(initial_text.as_bytes()).to_hex();
+    let hash = blake3::hash(
+        format!("riddlenote-seed|{share_id}|{share_rel_path}|{content_hash}").as_bytes(),
+    );
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&hash.as_bytes()[..8]);
+    let raw = u64::from_le_bytes(bytes) & ((1u64 << 53) - 1);
+    if raw == 0 { 1 } else { raw }
+}
+
 pub fn seed_doc_if_empty(doc: &Doc, share_id: &str, share_rel_path: &str, initial_text: &str) -> bool {
     if initial_text.is_empty() || !doc_is_empty_sv(doc) {
         return false;
     }
-    let seed_doc = Doc::with_client_id(seed_client_id(share_id, share_rel_path));
+    let seed_doc = Doc::with_client_id(seed_client_id_for_content(share_id, share_rel_path, initial_text));
     {
         let txt = seed_doc.get_or_insert_text("content");
         let mut txn = seed_doc.transact_mut();
@@ -398,5 +409,51 @@ mod tests {
 
         assert_eq!(doc_text(&doc_a), initial);
         assert_eq!(doc_text(&doc_b), initial);
+    }
+}
+
+#[cfg(test)]
+mod phase2_collab_tests {
+    use super::*;
+    use crate::collab::commands::merge_offline_with_live;
+
+    #[test]
+    fn seed_client_id_shares_id_for_identical_text_and_separates_divergent_text() {
+        let id_same_1 = seed_client_id_for_content("share-1", "note.md", "hello base");
+        let id_same_2 = seed_client_id_for_content("share-1", "note.md", "hello base");
+        assert_eq!(id_same_1, id_same_2);
+
+        let id_a = seed_client_id_for_content("share-1", "note.md", "hello from A");
+        let id_b = seed_client_id_for_content("share-1", "note.md", "hello base");
+        assert_ne!(
+            id_a, id_b,
+            "divergent initial texts must never collide on the same Yrs seed clientID"
+        );
+
+        // Identical seeds merge with zero duplication
+        let d1 = new_device_doc("dev-a", "share-1", "note.md");
+        let d2 = new_device_doc("dev-b", "share-1", "note.md");
+        assert!(seed_doc_if_empty(&d1, "share-1", "note.md", "shared base"));
+        assert!(seed_doc_if_empty(&d2, "share-1", "note.md", "shared base"));
+        apply_updates(&d1, &[doc_full_state(&d2)]);
+        assert_eq!(doc_text(&d1), "shared base");
+    }
+
+    #[test]
+    fn baseline_merge_handles_bug1_and_bug2_scenarios_without_reverting() {
+        let base = "line 1\nline 2\n";
+        let a_edit = "line 1 edited by A\nline 2\n";
+        let b_old = base;
+
+        // Scenario 1: B has untouched base on disk, A has live edit -> A's edit wins
+        assert_eq!(merge_offline_with_live(base, a_edit, b_old), a_edit);
+
+        // Scenario 2: B's live doc is still at old base, A reopens with newer local edit -> A's edit wins
+        assert_eq!(merge_offline_with_live(base, b_old, a_edit), a_edit);
+
+        // Concurrent edits on both A and B -> both preserved
+        let b_edit = "line 1\nline 2 edited by B\n";
+        let merged = merge_offline_with_live(base, b_edit, a_edit);
+        assert!(merged.contains("line 1 edited by A") && merged.contains("line 2 edited by B"));
     }
 }

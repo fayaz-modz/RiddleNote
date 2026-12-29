@@ -17,8 +17,12 @@ import {
 } from "$lib/api/collab";
 import {
   syncV2ApproveDelete,
+  syncV2ApproveDeleteFolder,
+  syncV2ApproveMassDelete,
   syncV2ListVersions,
   syncV2RejectDelete,
+  syncV2RejectDeleteFolder,
+  syncV2RejectMassDelete,
   syncV2RestoreVersion,
   syncV2RunBgWindow,
   syncV2Scan,
@@ -454,11 +458,54 @@ export function parseInviteLink(
   }
 }
 
+let lastNotifiedPendingKey = "";
+
 export async function refreshSyncV2(vaultPath: string): Promise<SyncV2Status | null> {
   if (!vaultPath) return null;
   try {
     const status = await syncV2Status(vaultPath);
     collabStore.syncV2 = status;
+    if (status.pendingItems.length === 0) {
+      lastNotifiedPendingKey = "";
+    } else {
+      const grouped = groupPendingApprovals(status.pendingItems);
+      const md = grouped.massDeletes[0];
+      const totalFolderDeletes = grouped.folderDeletes.reduce((acc, g) => acc + g.count, 0);
+      const totalDelApprovals = totalFolderDeletes + grouped.fileDeletes.length;
+      const key = md
+        ? `md:${md.deleted}/${md.total}`
+        : totalDelApprovals > 0
+          ? `del:${totalDelApprovals}`
+          : "";
+      if (key && key !== lastNotifiedPendingKey) {
+        lastNotifiedPendingKey = key;
+        if (md) {
+          const folderHint =
+            md.folders.length > 0
+              ? ` (${md.folders.slice(0, 2).map((f) => `${f.folder}: ${f.count}`).join(", ")})`
+              : "";
+          pushPluginNotification(
+            "collab",
+            `${md.deleted} of ${md.total} files removed${folderHint}. Open Sync to Confirm Delete or Restore from Peers.`,
+            {
+              title: "Mass delete paused",
+              kind: "warning",
+              durationMs: 10000,
+            }
+          );
+        } else if (totalDelApprovals > 0) {
+          pushPluginNotification(
+            "collab",
+            `${totalDelApprovals} incoming file deletion${totalDelApprovals === 1 ? "" : "s"} awaiting approval. Open Sync to review.`,
+            {
+              title: "Delete approval needed",
+              kind: "warning",
+              durationMs: 8000,
+            }
+          );
+        }
+      }
+    }
     return status;
   } catch {
     return null;
@@ -538,6 +585,33 @@ export async function decidePendingDeleteV2(
     : await syncV2RejectDelete(vaultPath, fileId);
   await refreshSyncV2(vaultPath);
   await refreshSyncV2Versions(vaultPath);
+  return res;
+}
+
+export async function decidePendingDeleteFolderV2(
+  vaultPath: string,
+  folderPrefix: string,
+  accept: boolean
+) {
+  const res = accept
+    ? await syncV2ApproveDeleteFolder(vaultPath, folderPrefix)
+    : await syncV2RejectDeleteFolder(vaultPath, folderPrefix);
+  await refreshSyncV2(vaultPath);
+  await refreshSyncV2Versions(vaultPath);
+  void syncNowV2(vaultPath);
+  return res;
+}
+
+export async function decideMassDeleteV2(
+  vaultPath: string,
+  approve: boolean
+) {
+  const res = approve
+    ? await syncV2ApproveMassDelete(vaultPath)
+    : await syncV2RejectMassDelete(vaultPath);
+  await refreshSyncV2(vaultPath);
+  await refreshSyncV2Versions(vaultPath);
+  void syncNowV2(vaultPath);
   return res;
 }
 

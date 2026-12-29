@@ -16,7 +16,7 @@ use crate::proto::{
     validate_incoming_announcement, IndexAnnouncement, PeerRole, SyncMessage,
     SYNC_V2_PROTOCOL_VERSION,
 };
-use crate::scanner::{scan_vault, ScanConfig, ScanSummary};
+use crate::scanner::{scan_vault, scan_vault_with_options, ScanConfig, ScanSummary};
 use crate::traits::{Clock, Fs};
 use crate::types::{
     CrdtDocRecord, Entry, FileKind, PeerCursor, PendingItem, PendingKind, VersionVector,
@@ -90,15 +90,35 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
     /// 2. Full tree scan & 5-step matcher
     /// 3. Reconcile CRDT docs against disk (external edits diffed against `last_written_state`)
     /// 4. Mark ready for networking & client commands
+    pub fn has_pending_mass_delete(&self) -> SyncResult<bool> {
+        Ok(self
+            .db
+            .list_pending()?
+            .iter()
+            .any(|p| p.kind == PendingKind::MassDelete))
+    }
+
     pub fn startup(&mut self) -> SyncResult<ScanSummary> {
         recover_journal(&self.fs, &self.db)?;
-        let summary = scan_vault(
+        let summary = match scan_vault(
             &self.fs,
             &self.db,
             &self.clock,
             &self.registry,
             &self.scan_cfg,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(SyncError::MassDeleteBlocked { deleted, total }) => {
+                crate::debug_log::log(
+                    "actor",
+                    format!(
+                        "startup: mass delete blocked ({deleted}/{total} files); awaiting user confirmation"
+                    ),
+                );
+                ScanSummary::default()
+            }
+            Err(e) => return Err(e),
+        };
         self.reconcile_crdt_docs_from_disk()?;
         self.prune_stale_delete_approvals()?;
         self.started = true;
@@ -107,13 +127,25 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
 
     /// Re-run scan (periodic or after watcher notification) and reconcile CRDTs.
     pub fn rescan(&mut self) -> SyncResult<ScanSummary> {
-        let summary = scan_vault(
+        let summary = match scan_vault(
             &self.fs,
             &self.db,
             &self.clock,
             &self.registry,
             &self.scan_cfg,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(SyncError::MassDeleteBlocked { deleted, total }) => {
+                crate::debug_log::log(
+                    "actor",
+                    format!(
+                        "rescan: mass delete blocked ({deleted}/{total} files); awaiting user confirmation"
+                    ),
+                );
+                ScanSummary::default()
+            }
+            Err(e) => return Err(e),
+        };
         self.reconcile_crdt_docs_from_disk()?;
         self.prune_stale_delete_approvals()?;
         Ok(summary)
@@ -288,32 +320,52 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
             },
         )?;
 
-        let entry = match outcome {
-            crate::writer::WriteOutcome::Committed { entry, .. }
-            | crate::writer::WriteOutcome::ConcurrentLocalEdit { entry, .. } => entry,
+        let mut entry = match outcome {
+            crate::writer::WriteOutcome::Committed { entry, .. } => entry,
+            crate::writer::WriteOutcome::ConcurrentLocalEdit {
+                entry,
+                unexpected_old_bytes,
+                ..
+            } => self.resolve_concurrent_local_edit(
+                &entry.last_writer.clone(),
+                entry,
+                unexpected_old_bytes,
+            )?,
         };
 
         if entry.kind.is_crdt() {
             if let Some(adapter) = self.registry.adapter_for(entry.kind) {
-                if adapter.validate(&cmd.bytes).is_ok() {
-                    let state = match self.db.get_crdt_doc(&entry.file_id)? {
-                        Some(doc) => adapter.apply_external_edit(
-                            &doc.live_state,
-                            &doc.last_written_state,
-                            fresh_external_client_id(),
-                            &cmd.bytes,
-                        )?,
-                        None => adapter.seed_empty(&entry.file_id, &cmd.bytes)?,
-                    };
-                    self.db.upsert_crdt_doc(&CrdtDocRecord {
-                        file_id: entry.file_id.clone(),
-                        adapter_kind: adapter.kind().to_string(),
-                        live_state: state.clone(),
-                        last_written_state: state,
-                        last_written_hash: entry.hash.clone(),
-                    })?;
+                let effective_bytes = self.fs.read(&entry.rel_path).unwrap_or_else(|_| cmd.bytes.clone());
+                if adapter.validate(&effective_bytes).is_ok() {
+                    let needs_update = self
+                        .db
+                        .get_crdt_doc(&entry.file_id)?
+                        .map(|d| d.last_written_hash != entry.hash)
+                        .unwrap_or(true);
+                    if needs_update {
+                        let state = match self.db.get_crdt_doc(&entry.file_id)? {
+                            Some(doc) => adapter.apply_external_edit(
+                                &doc.live_state,
+                                &doc.last_written_state,
+                                fresh_external_client_id(),
+                                &effective_bytes,
+                            )?,
+                            None => adapter.seed_empty(&entry.file_id, &effective_bytes)?,
+                        };
+                        self.db.upsert_crdt_doc(&CrdtDocRecord {
+                            file_id: entry.file_id.clone(),
+                            adapter_kind: adapter.kind().to_string(),
+                            live_state: state.clone(),
+                            last_written_state: state,
+                            last_written_hash: entry.hash.clone(),
+                        })?;
+                    }
                 }
             }
+        }
+        // Re-fetch in case concurrent edit resolution bumped generation/hash.
+        if let Some(latest) = self.db.get_entry(&entry.file_id)? {
+            entry = latest;
         }
 
         let ack = ClientWriteAck {
@@ -354,10 +406,8 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
         allowed_prefixes: &[String],
     ) -> SyncResult<SyncMessage> {
         let meta = self.db.get_meta()?;
-        if meta.join_mode {
-            // Do not push unadopted local entries before receiving the remote peer's IndexDelta;
-            // once join_mode exits after adoption, local-only and conflict-copy entries are promoted
-            // and pushed cleanly.
+        if meta.join_mode || self.has_pending_mass_delete()? {
+            // Do not push unadopted or unconfirmed mass-delete state until resolved.
             return Ok(SyncMessage::IndexDelta {
                 from_replica: meta.replica_id,
                 index_epoch: meta.index_epoch,
@@ -382,11 +432,33 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                 anns.push(IndexAnnouncement::from_entry(&e, crdt_state));
             }
         }
+        anns.sort_by_key(|a| a.seq);
         Ok(SyncMessage::IndexDelta {
             from_replica: meta.replica_id,
             index_epoch: meta.index_epoch,
             entries: anns,
         })
+    }
+
+    /// Returns true if we have at least one in-scope entry newer than `peer_id`'s `last_sent_seq`.
+    pub fn has_unsent_deltas(
+        &self,
+        peer_id: &str,
+        allowed_prefixes: &[String],
+    ) -> SyncResult<bool> {
+        let meta = self.db.get_meta()?;
+        if meta.join_mode || self.has_pending_mass_delete()? {
+            return Ok(false);
+        }
+        let last_sent = self
+            .db
+            .get_peer(peer_id)?
+            .map(|p| p.last_sent_seq)
+            .unwrap_or(0);
+        let all = self.db.list_entries()?;
+        Ok(all
+            .iter()
+            .any(|e| e.local_seq > last_sent && crate::proto::is_path_in_scope(&e.rel_path, allowed_prefixes)))
     }
 
     /// Process an incoming `riddlenote/sync/2` message. Safe to repeat, drop, or reorder.
@@ -431,11 +503,16 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                     cursor.last_sent_seq = last_recv_seq;
                 }
                 self.db.upsert_peer(&cursor)?;
+                // Refresh index.db from disk (mtime+size fast-path) before building the
+                // outbound IndexDelta so any local edit written outside `client_write` or
+                // missed by a debounced watcher is always delivered on the very first round.
+                let _ = self.rescan();
                 replies.push(self.build_index_delta_scoped(&peer_rep, allowed_prefixes)?);
             }
             SyncMessage::IndexAck {
                 from_replica,
                 acked_up_to_seq,
+                ..
             } => {
                 let mut cursor = self.db.get_peer(&from_replica)?.unwrap_or(PeerCursor {
                     peer_id: from_replica.clone(),
@@ -477,13 +554,15 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
             SyncMessage::IndexDelta {
                 from_replica,
                 index_epoch,
-                entries,
+                mut entries,
             } => {
-                let mut max_seq = self
+                entries.sort_by_key(|a| a.seq);
+                let mut acked_seq = self
                     .db
                     .get_peer(&from_replica)?
                     .map(|p| p.last_recv_seq)
                     .unwrap_or(0);
+                let mut hit_apply_error = false;
 
                 for ann in entries {
                     let clean_path = match validate_incoming_announcement(
@@ -492,27 +571,46 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                         allowed_prefixes,
                     ) {
                         Ok(p) => p,
-                        Err(_) => continue,
+                        Err(_) => {
+                            if !hit_apply_error && ann.seq > acked_seq {
+                                acked_seq = ann.seq;
+                            }
+                            continue;
+                        }
                     };
-                    if ann.seq > max_seq {
-                        max_seq = ann.seq;
-                    }
-                    let remote = ann.to_remote_entry(&from_replica);
-                    self.db.upsert_remote_entry(&remote)?;
-
-                    self.apply_remote_announcement(
+                    match self.apply_remote_announcement(
                         &replica_id,
                         &from_replica,
                         &clean_path,
                         &ann,
                         &fetch_blob,
-                    )?;
+                    ) {
+                        Ok(()) => {
+                            let remote = ann.to_remote_entry(&from_replica);
+                            self.db.upsert_remote_entry(&remote)?;
+                            if !hit_apply_error && ann.seq > acked_seq {
+                                acked_seq = ann.seq;
+                            }
+                        }
+                        Err(e) => {
+                            // Do not advance `acked_seq` past a failed entry (e.g. missing blob
+                            // over a flaky mobile link) so the sender retries from here next round.
+                            crate::debug_log::log(
+                                "actor",
+                                format!(
+                                    "apply_remote_announcement failed seq={} path={}: {e}",
+                                    ann.seq, clean_path
+                                ),
+                            );
+                            hit_apply_error = true;
+                        }
+                    }
                 }
 
-                // Exit join mode once we have merged at least one peer's index,
+                // Exit join mode once we have cleanly merged at least one peer's index,
                 // promoting any remaining unadopted local files (brand-new files created
                 // locally while offline/uninstalled) into normal synced entries.
-                if meta.join_mode {
+                if meta.join_mode && !hit_apply_error {
                     self.db.set_join_mode(false)?;
                     for mut e in self.db.list_live_entries()? {
                         if e.content_vv.is_empty() && e.loc_vv.is_empty() {
@@ -533,13 +631,18 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                     last_acked_seq: 0,
                 });
                 cursor.peer_epoch = index_epoch;
-                cursor.last_recv_seq = max_seq;
+                cursor.last_recv_seq = acked_seq;
                 self.db.upsert_peer(&cursor)?;
+
+                let has_more_deltas = self
+                    .has_unsent_deltas(&from_replica, allowed_prefixes)
+                    .unwrap_or(false);
 
                 // Acknowledge ONLY after committing to index.db.
                 replies.push(SyncMessage::IndexAck {
                     from_replica: replica_id,
-                    acked_up_to_seq: max_seq,
+                    acked_up_to_seq: acked_seq,
+                    has_more_deltas,
                 });
             }
             SyncMessage::DeleteDecision {
@@ -1126,7 +1229,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
 
                 let bytes = self.resolve_incoming_bytes(ann, fetch_blob)?;
                 let bytes_hash = hex::encode(blake3::hash(&bytes).as_bytes());
-                safe_write(
+                let outcome = safe_write(
                     &self.fs,
                     &self.db,
                     &self.clock,
@@ -1141,6 +1244,14 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                         last_writer: ann.last_writer.clone(),
                     },
                 )?;
+                if let crate::writer::WriteOutcome::ConcurrentLocalEdit {
+                    entry,
+                    unexpected_old_bytes,
+                    ..
+                } = outcome
+                {
+                    let _ = self.resolve_concurrent_local_edit(replica_id, entry, unexpected_old_bytes)?;
+                }
                 if ann.kind.is_crdt() {
                     if let Some(state) = &ann.crdt_state {
                         self.db.upsert_crdt_doc(&CrdtDocRecord {
@@ -1307,7 +1418,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                 merged_loc.increment(replica_id);
                             }
                             let bytes_hash = hex::encode(blake3::hash(&bytes).as_bytes());
-                            safe_write(
+                            let outcome = safe_write(
                                 &self.fs,
                                 &self.db,
                                 &self.clock,
@@ -1326,6 +1437,18 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                     last_writer: remote.last_writer,
                                 },
                             )?;
+                            if let crate::writer::WriteOutcome::ConcurrentLocalEdit {
+                                entry,
+                                unexpected_old_bytes,
+                                ..
+                            } = outcome
+                            {
+                                let _ = self.resolve_concurrent_local_edit(
+                                    replica_id,
+                                    entry,
+                                    unexpected_old_bytes,
+                                )?;
+                            }
                             if remote.kind.is_crdt() {
                                 if let Some(state) = &ann.crdt_state {
                                     self.db.upsert_crdt_doc(&CrdtDocRecord {
@@ -1472,7 +1595,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                         let merged_bytes = adapter.export_canonical_bytes(&merged_state)?;
                         let merged_hash = hex::encode(blake3::hash(&merged_bytes).as_bytes());
 
-                        safe_write(
+                        let outcome = safe_write(
                             &self.fs,
                             &self.db,
                             &self.clock,
@@ -1487,6 +1610,18 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                 last_writer: replica_id.to_string(),
                             },
                         )?;
+                        if let crate::writer::WriteOutcome::ConcurrentLocalEdit {
+                            entry,
+                            unexpected_old_bytes,
+                            ..
+                        } = outcome
+                        {
+                            let _ = self.resolve_concurrent_local_edit(
+                                replica_id,
+                                entry,
+                                unexpected_old_bytes,
+                            )?;
+                        }
                         self.db.upsert_crdt_doc(&CrdtDocRecord {
                             file_id: local.file_id.clone(),
                             adapter_kind: adapter.kind().to_string(),
@@ -1544,7 +1679,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                             Side::Remote => {
                                 let local_bytes = self.fs.read(&active_path)?;
                                 // Install remote winner at canonical path.
-                                safe_write(
+                                let outcome = safe_write(
                                     &self.fs,
                                     &self.db,
                                     &self.clock,
@@ -1559,6 +1694,18 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                         last_writer: remote.last_writer,
                                     },
                                 )?;
+                                if let crate::writer::WriteOutcome::ConcurrentLocalEdit {
+                                    entry,
+                                    unexpected_old_bytes,
+                                    ..
+                                } = outcome
+                                {
+                                    let _ = self.resolve_concurrent_local_edit(
+                                        replica_id,
+                                        entry,
+                                        unexpected_old_bytes,
+                                    )?;
+                                }
                                 // Write local loser as deterministic conflict copy.
                                 if self.db.get_entry(&conflict_file_id)?.is_none() {
                                     safe_write(
@@ -1609,7 +1756,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                             if loc_bumped {
                                 merged_loc.increment(replica_id);
                             }
-                            safe_write(
+                            let outcome = safe_write(
                                 &self.fs,
                                 &self.db,
                                 &self.clock,
@@ -1624,6 +1771,18 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                     last_writer: remote.last_writer,
                                 },
                             )?;
+                            if let crate::writer::WriteOutcome::ConcurrentLocalEdit {
+                                entry,
+                                unexpected_old_bytes,
+                                ..
+                            } = outcome
+                            {
+                                let _ = self.resolve_concurrent_local_edit(
+                                    replica_id,
+                                    entry,
+                                    unexpected_old_bytes,
+                                )?;
+                            }
                             if remote.kind.is_crdt() {
                                 if let Some(state) = &ann.crdt_state {
                                     self.db.upsert_crdt_doc(&CrdtDocRecord {
@@ -1643,6 +1802,159 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
             }
         }
         Ok(())
+    }
+
+    /// Preserve a mid-flight local edit detected during `safe_write`:
+    /// - For CRDT files, merge `unexpected_old_bytes` with the newly written bytes and bump `content_vv`
+    ///   so peers receive the merged revision.
+    /// - For binary/opaque files, materialize a deterministic `.sync-conflict-...` copy so the local
+    ///   edit is never silently stranded in `.riddlenote/versions/`.
+    fn resolve_concurrent_local_edit(
+        &mut self,
+        replica_id: &str,
+        mut entry: Entry,
+        unexpected_old_bytes: Vec<u8>,
+    ) -> SyncResult<Entry> {
+        let old_hash = hex::encode(blake3::hash(&unexpected_old_bytes).as_bytes());
+        if old_hash == entry.hash {
+            return Ok(entry);
+        }
+
+        if entry.kind.is_crdt() {
+            if let Some(adapter) = self.registry.adapter_for(entry.kind) {
+                let current_bytes = self.fs.read(&entry.rel_path).unwrap_or_default();
+                let merged_bytes_and_state = if entry.kind == FileKind::CrdtText {
+                    if let (Ok(old_str), Ok(cur_str)) = (
+                        std::str::from_utf8(&unexpected_old_bytes),
+                        std::str::from_utf8(&current_bytes),
+                    ) {
+                        let baseline = BaselineStore::lookup(&self.fs, &entry.rel_path)
+                            .and_then(|(_, b)| b)
+                            .and_then(|b| String::from_utf8(b).ok());
+                        let merged_str = match baseline.as_deref() {
+                            Some(bs) => merge_text_three_way(bs, old_str, cur_str),
+                            None => merge_text_without_baseline(old_str, cur_str),
+                        };
+                        let base_state = self
+                            .db
+                            .get_crdt_doc(&entry.file_id)?
+                            .map(|d| d.live_state)
+                            .unwrap_or_else(|| {
+                                adapter
+                                    .seed_empty(&entry.file_id, &current_bytes)
+                                    .unwrap_or_default()
+                            });
+                        adapter
+                            .apply_external_edit(
+                                &base_state,
+                                &base_state,
+                                fresh_external_client_id(),
+                                merged_str.as_bytes(),
+                            )
+                            .ok()
+                            .map(|st| (merged_str.into_bytes(), st))
+                    } else {
+                        None
+                    }
+                } else if adapter.validate(&unexpected_old_bytes).is_ok()
+                    && adapter.validate(&current_bytes).is_ok()
+                {
+                    let s1 = adapter.seed_empty(&entry.file_id, &unexpected_old_bytes)?;
+                    let s2 = adapter.seed_empty(&entry.file_id, &current_bytes)?;
+                    let merged_state = adapter.merge_states(&s1, &s2)?;
+                    let merged_bytes = adapter.export_canonical_bytes(&merged_state)?;
+                    Some((merged_bytes, merged_state))
+                } else {
+                    None
+                };
+
+                if let Some((merged_bytes, merged_state)) = merged_bytes_and_state {
+                    let merged_hash = hex::encode(blake3::hash(&merged_bytes).as_bytes());
+                    if merged_hash != entry.hash {
+                        entry.content_vv.increment(replica_id);
+                        let outcome = safe_write(
+                            &self.fs,
+                            &self.db,
+                            &self.clock,
+                            SafeWriteRequest {
+                                file_id: entry.file_id.clone(),
+                                target_rel_path: entry.rel_path.clone(),
+                                bytes: merged_bytes.clone(),
+                                expected_old_hash: Some(entry.hash.clone()),
+                                kind: entry.kind,
+                                loc_vv: entry.loc_vv.clone(),
+                                content_vv: entry.content_vv.clone(),
+                                last_writer: replica_id.to_string(),
+                            },
+                        )?;
+                        entry = match outcome {
+                            crate::writer::WriteOutcome::Committed { entry, .. }
+                            | crate::writer::WriteOutcome::ConcurrentLocalEdit { entry, .. } => entry,
+                        };
+                    }
+                    self.db.upsert_crdt_doc(&CrdtDocRecord {
+                        file_id: entry.file_id.clone(),
+                        adapter_kind: adapter.kind().to_string(),
+                        live_state: merged_state.clone(),
+                        last_written_state: merged_state,
+                        last_written_hash: entry.hash.clone(),
+                    })?;
+                    self.record_baseline(
+                        &entry.rel_path,
+                        &entry.file_id,
+                        entry.kind,
+                        &entry.hash,
+                        Some(&merged_bytes),
+                    );
+                    return Ok(entry);
+                }
+            }
+        }
+
+        // Binary / opaque fallback: write unexpected local bytes to a deterministic conflict copy.
+        let parent_prefix = entry
+            .rel_path
+            .rsplit_once('/')
+            .map(|(p, _)| format!("{p}/"))
+            .unwrap_or_default();
+        let file_name = entry
+            .rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry.rel_path);
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+            _ => (file_name, String::new()),
+        };
+        let short_rep = &replica_id[..replica_id.len().min(6)];
+        let short_hash = &old_hash[..old_hash.len().min(8)];
+        let conflict_path = format!("{parent_prefix}{stem}.sync-conflict-{short_rep}-{short_hash}{ext}");
+        let cid_hash = blake3::hash(format!("concurrent-local:{}:{old_hash}", entry.file_id).as_bytes());
+        let mut cid_bytes = [0u8; 16];
+        cid_bytes.copy_from_slice(&cid_hash.as_bytes()[..16]);
+        let conflict_id = Uuid::from_bytes(cid_bytes).to_string();
+        if self.db.get_entry(&conflict_id)?.is_none() && !self.fs.exists(&conflict_path) {
+            let mut lvv = VersionVector::new();
+            lvv.increment(replica_id);
+            let mut cvv = VersionVector::new();
+            cvv.increment(replica_id);
+            let _ = safe_write(
+                &self.fs,
+                &self.db,
+                &self.clock,
+                SafeWriteRequest {
+                    file_id: conflict_id,
+                    target_rel_path: conflict_path,
+                    bytes: unexpected_old_bytes,
+                    expected_old_hash: None,
+                    kind: entry.kind,
+                    loc_vv: lvv,
+                    content_vv: cvv,
+                    last_writer: replica_id.to_string(),
+                },
+            )?;
+        }
+        Ok(entry)
     }
 
     /// Ensure no OTHER live entry occupies `casefold_key(desired_path)` before
@@ -1860,5 +2172,425 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
             self.db.delete_pending(&p.id)?;
         }
         Ok(restored)
+    }
+
+    /// Confirm a pending mass-delete guard: clears the `MassDelete` prompt and
+    /// rescans with `allow_mass_delete = true` so the local deletions become tombstones.
+    pub fn approve_mass_delete(&mut self) -> SyncResult<ScanSummary> {
+        let items = self.db.list_pending()?;
+        for p in items {
+            if p.kind == PendingKind::MassDelete {
+                self.db.delete_pending(&p.id)?;
+            }
+        }
+        let summary = scan_vault_with_options(
+            &self.fs,
+            &self.db,
+            &self.clock,
+            &self.registry,
+            &self.scan_cfg,
+            true,
+        )?;
+        self.reconcile_crdt_docs_from_disk()?;
+        self.prune_stale_delete_approvals()?;
+        Ok(summary)
+    }
+
+    /// Reject a pending mass-delete guard and request restoration of missing files
+    /// from online peers on the next sync pass.
+    pub fn reject_mass_delete(&mut self) -> SyncResult<usize> {
+        let items = self.db.list_pending()?;
+        for p in items {
+            if p.kind == PendingKind::MassDelete {
+                self.db.delete_pending(&p.id)?;
+            }
+        }
+        let live = self.db.list_live_entries()?;
+        let mut missing_count = 0usize;
+        for mut entry in live {
+            if !self.fs.exists(&entry.rel_path) {
+                entry.hash.clear();
+                entry.size = 0;
+                entry.inode = None;
+                entry.content_vv = VersionVector::new();
+                entry.loc_vv = VersionVector::new();
+                entry.local_seq = 0;
+                entry.generation += 1;
+                self.db.upsert_entry(&entry)?;
+                missing_count += 1;
+            }
+        }
+        self.db.reset_all_peer_cursors()?;
+        Ok(missing_count)
+    }
+
+    fn pending_delete_file_ids_in_folder(&self, folder_prefix: &str) -> SyncResult<Vec<String>> {
+        let norm = folder_prefix.trim().trim_matches('/');
+        let items = self.db.list_pending()?;
+        let mut file_ids = Vec::new();
+        for item in items {
+            if item.kind != PendingKind::DeleteApproval {
+                continue;
+            }
+            let payload: serde_json::Value =
+                serde_json::from_str(&item.payload_json).unwrap_or(serde_json::Value::Null);
+            let Some(rel) = payload.get("relPath").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let matches = if norm.is_empty() || norm == "(root)" {
+                !rel.contains('/')
+            } else {
+                rel == norm || rel.starts_with(&format!("{norm}/"))
+            };
+            if matches && !file_ids.contains(&item.file_id) {
+                file_ids.push(item.file_id);
+            }
+        }
+        Ok(file_ids)
+    }
+
+    /// Approve all pending incoming deletes under `folder_prefix` in one operation.
+    pub fn approve_delete_folder(&mut self, folder_prefix: &str) -> SyncResult<usize> {
+        let file_ids = self.pending_delete_file_ids_in_folder(folder_prefix)?;
+        let count = file_ids.len();
+        for fid in file_ids {
+            self.approve_delete(&fid)?;
+        }
+        Ok(count)
+    }
+
+    /// Reject all pending incoming deletes under `folder_prefix` in one operation.
+    pub fn reject_delete_folder(&mut self, folder_prefix: &str) -> SyncResult<usize> {
+        let file_ids = self.pending_delete_file_ids_in_folder(folder_prefix)?;
+        let count = file_ids.len();
+        for fid in file_ids {
+            self.reject_delete(&fid)?;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod phase1_tests {
+    use super::*;
+    use crate::proto::PeerRole;
+    use crate::traits::{SimClock, SimFs};
+
+    fn make_engine(replica_id: &str) -> VaultEngine<SimFs, SimClock> {
+        let start_ns = 100_000_000_000;
+        let fs = SimFs::with_vault_id(start_ns, "test-vault-1");
+        let clock = SimClock::new(start_ns + 10_000_000_000);
+        let db = IndexDb::open_in_memory().unwrap();
+        db.init_meta(replica_id, false).unwrap();
+        let mut eng = VaultEngine::new(fs, clock, db);
+        eng.startup().unwrap();
+        eng
+    }
+
+    #[test]
+    fn partial_blob_fetch_failure_does_not_advance_acked_seq() {
+        let mut a = make_engine("rep-a");
+        let mut b = make_engine("rep-b");
+
+        a.fs.write_bytes("one.bin", b"first-blob").unwrap();
+        a.fs.write_bytes("two.bin", b"second-blob").unwrap();
+        a.clock.advance_ms(5_000);
+        a.rescan().unwrap();
+
+        let delta = a.build_index_delta("rep-b").unwrap();
+        let (h1, h2) = match &delta {
+            SyncMessage::IndexDelta { entries, .. } => {
+                assert_eq!(entries.len(), 2);
+                (entries[0].hash.clone(), entries[1].hash.clone())
+            }
+            _ => panic!("expected IndexDelta"),
+        };
+
+        // First delivery: blob 1 succeeds, blob 2 fails (missing).
+        let replies = b
+            .handle_sync_message("rep-a", PeerRole::Editor, &[], delta, |h| {
+                if h == h1 {
+                    Some(b"first-blob".to_vec())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        let ack1 = match &replies[0] {
+            SyncMessage::IndexAck { acked_up_to_seq, .. } => *acked_up_to_seq,
+            _ => panic!("expected IndexAck"),
+        };
+        assert!(b.fs.exists("one.bin"));
+        assert!(!b.fs.exists("two.bin"));
+
+        // Feed ack1 back to A -> A must still send two.bin on the next delta!
+        a.handle_sync_message("rep-b", PeerRole::Editor, &[], replies[0].clone(), |_| None)
+            .unwrap();
+        let retry_delta = a.build_index_delta("rep-b").unwrap();
+        match &retry_delta {
+            SyncMessage::IndexDelta { entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].rel_path, "two.bin");
+                assert!(entries[0].seq > ack1);
+            }
+            _ => panic!("expected IndexDelta"),
+        }
+
+        // Second delivery: blob 2 succeeds.
+        let replies2 = b
+            .handle_sync_message("rep-a", PeerRole::Editor, &[], retry_delta, |h| {
+                if h == h2 {
+                    Some(b"second-blob".to_vec())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(b.fs.exists("two.bin"));
+        assert_eq!(b.fs.read("two.bin").unwrap(), b"second-blob");
+        assert!(matches!(replies2[0], SyncMessage::IndexAck { .. }));
+    }
+
+    #[test]
+    fn merge_crdt_sets_has_more_deltas_on_index_ack() {
+        let mut a = make_engine("rep-a");
+        let mut b = make_engine("rep-b");
+
+        // Initial synced note
+        a.client_write(ClientWriteCmd {
+            request_id: "r1".into(),
+            rel_path: "note.md".into(),
+            bytes: b"line1\nline2\n".to_vec(),
+            base_generation: 0,
+        })
+        .unwrap();
+        let d0 = a.build_index_delta("rep-b").unwrap();
+        let ack0 = b
+            .handle_sync_message("rep-a", PeerRole::Editor, &[], d0, |_| None)
+            .unwrap();
+        a.handle_sync_message("rep-b", PeerRole::Editor, &[], ack0[0].clone(), |_| None)
+            .unwrap();
+
+        // Concurrent edits on both A and B
+        a.client_write(ClientWriteCmd {
+            request_id: "r2".into(),
+            rel_path: "note.md".into(),
+            bytes: b"line1-from-A\nline2\n".to_vec(),
+            base_generation: 1,
+        })
+        .unwrap();
+        b.client_write(ClientWriteCmd {
+            request_id: "r3".into(),
+            rel_path: "note.md".into(),
+            bytes: b"line1\nline2-from-B\n".to_vec(),
+            base_generation: 1,
+        })
+        .unwrap();
+
+        let da = a.build_index_delta("rep-b").unwrap();
+        let ack_from_b = b
+            .handle_sync_message("rep-a", PeerRole::Editor, &[], da, |_| None)
+            .unwrap();
+        match &ack_from_b[0] {
+            SyncMessage::IndexAck {
+                has_more_deltas, ..
+            } => {
+                assert!(
+                    *has_more_deltas,
+                    "MergeCrdt on B must signal has_more_deltas=true so A pulls the merged revision"
+                );
+            }
+            _ => panic!("expected IndexAck"),
+        }
+        let b_text = String::from_utf8(b.fs.read("note.md").unwrap()).unwrap();
+        assert!(b_text.contains("line1-from-A") && b_text.contains("line2-from-B"));
+    }
+
+    #[test]
+    fn concurrent_local_edit_is_merged_for_crdt_and_preserved_for_binary() {
+        let mut a = make_engine("rep-a");
+        a.client_write(ClientWriteCmd {
+            request_id: "c1".into(),
+            rel_path: "doc.md".into(),
+            bytes: b"alpha\nbeta\n".to_vec(),
+            base_generation: 0,
+        })
+        .unwrap();
+        // Simulate external concurrent edit on disk before next client_write without rescan
+        a.fs.remove_file("doc.md").unwrap();
+        a.fs.write_bytes("doc.md", b"alpha-external\nbeta\n").unwrap();
+        a.client_write(ClientWriteCmd {
+            request_id: "c2".into(),
+            rel_path: "doc.md".into(),
+            bytes: b"alpha\nbeta-client\n".to_vec(),
+            base_generation: 1,
+        })
+        .unwrap();
+        let merged = String::from_utf8(a.fs.read("doc.md").unwrap()).unwrap();
+        assert!(
+            merged.contains("alpha-external") && merged.contains("beta-client"),
+            "expected both concurrent edits preserved, got: {merged:?}"
+        );
+
+        // Binary concurrent edit -> must create a .sync-conflict-... copy
+        a.client_write(ClientWriteCmd {
+            request_id: "b1".into(),
+            rel_path: "img.bin".into(),
+            bytes: b"v1".to_vec(),
+            base_generation: 0,
+        })
+        .unwrap();
+        a.fs.remove_file("img.bin").unwrap();
+        a.fs.write_bytes("img.bin", b"v2-external").unwrap();
+        a.client_write(ClientWriteCmd {
+            request_id: "b2".into(),
+            rel_path: "img.bin".into(),
+            bytes: b"v2-client".to_vec(),
+            base_generation: 1,
+        })
+        .unwrap();
+        assert_eq!(a.fs.read("img.bin").unwrap(), b"v2-client");
+        let files: Vec<String> = a.db.list_live_entries().unwrap().into_iter().map(|e| e.rel_path).collect();
+        let conflict = files
+            .iter()
+            .find(|p| p.starts_with("img.sync-conflict-") && p.ends_with(".bin"));
+        assert!(conflict.is_some(), "expected binary conflict copy, files={files:?}");
+        assert_eq!(a.fs.read(conflict.unwrap()).unwrap(), b"v2-external");
+    }
+
+    #[test]
+    fn mass_delete_startup_does_not_brick_engine_and_supports_approve_and_reject() {
+        let mut a = make_engine("rep-a");
+        let mut b = make_engine("rep-b");
+
+        for i in 0..10 {
+            a.fs.write_bytes(&format!("archive/doc-{i}.md"), format!("content {i}").as_bytes()).unwrap();
+        }
+        a.fs.write_bytes("keep-1.md", b"keep 1").unwrap();
+        a.fs.write_bytes("keep-2.md", b"keep 2").unwrap();
+        a.clock.advance_ms(5_000);
+        a.rescan().unwrap();
+
+        // Sync initial 12 files from A -> B.
+        let delta_ab = a.build_index_delta("rep-b").unwrap();
+        let blobs_a: HashMap<String, Vec<u8>> = a
+            .db
+            .list_live_entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.hash.clone(), a.fs.read(&e.rel_path).unwrap()))
+            .collect();
+        b.handle_sync_message("rep-a", PeerRole::Editor, &[], delta_ab, &|h: &str| blobs_a.get(h).cloned()).unwrap();
+        assert_eq!(b.db.list_live_entries().unwrap().len(), 12);
+
+        // User deletes entire archive/ folder (10/12 files -> triggers mass delete guard).
+        for i in 0..10 {
+            a.fs.remove_file(&format!("archive/doc-{i}.md")).unwrap();
+        }
+        a.clock.advance_ms(5_000);
+
+        // Startup must NOT brick the engine; it must record MassDelete pending item with folder breakdown.
+        a.started = false;
+        a.startup().unwrap();
+        assert!(a.is_started(), "engine must start so UI can show mass-delete prompt");
+        assert!(a.has_pending_mass_delete().unwrap());
+        let pending = a.db.list_pending().unwrap();
+        let md = pending.iter().find(|p| p.kind == PendingKind::MassDelete).expect("MassDelete pending item");
+        let payload: serde_json::Value = serde_json::from_str(&md.payload_json).unwrap();
+        assert_eq!(payload["deleted"], 10);
+        assert_eq!(payload["total"], 12);
+        assert_eq!(payload["folders"][0]["folder"], "archive");
+        assert_eq!(payload["folders"][0]["count"], 10);
+
+        // While MassDelete is pending, outbound delta must be paused.
+        match a.build_index_delta("rep-b").unwrap() {
+            SyncMessage::IndexDelta { entries, .. } => assert!(entries.is_empty()),
+            _ => panic!("expected empty IndexDelta while mass delete is pending"),
+        }
+
+        // Reject mass delete ("Restore from Peers") -> B restores all 10 missing files to A.
+        let missing = a.reject_mass_delete().unwrap();
+        assert_eq!(missing, 10);
+        assert!(!a.has_pending_mass_delete().unwrap());
+        b.db.reset_all_peer_cursors().unwrap();
+        let delta_ba = b.build_index_delta("rep-a").unwrap();
+        let blobs_b: HashMap<String, Vec<u8>> = b
+            .db
+            .list_live_entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.hash.clone(), b.fs.read(&e.rel_path).unwrap()))
+            .collect();
+        a.handle_sync_message("rep-b", PeerRole::Editor, &[], delta_ba, &|h: &str| blobs_b.get(h).cloned()).unwrap();
+        for i in 0..10 {
+            assert!(a.fs.exists(&format!("archive/doc-{i}.md")), "doc-{i} must be restored from peer");
+        }
+
+        // Now delete archive/ again and APPROVE mass delete -> tombstones propagate to B.
+        for i in 0..10 {
+            a.fs.remove_file(&format!("archive/doc-{i}.md")).unwrap();
+        }
+        a.clock.advance_ms(5_000);
+        a.rescan().unwrap();
+        assert!(a.has_pending_mass_delete().unwrap());
+        let summary = a.approve_mass_delete().unwrap();
+        assert_eq!(summary.deleted, 10);
+        assert!(!a.has_pending_mass_delete().unwrap());
+
+        let delta_del = a.build_index_delta("rep-b").unwrap();
+        b.handle_sync_message("rep-a", PeerRole::Editor, &[], delta_del, &|_: &str| None).unwrap();
+        assert_eq!(b.db.list_live_entries().unwrap().len(), 2);
+        assert!(b.fs.exists("keep-1.md"));
+        assert!(b.fs.exists("keep-2.md"));
+    }
+
+    #[test]
+    fn folder_level_delete_approval_approves_and_rejects_whole_folder() {
+        let mut a = make_engine("rep-a");
+        let mut b = make_engine("rep-b");
+        b.require_delete_approval = true;
+
+        a.fs.write_bytes("notes/old/1.md", b"one").unwrap();
+        a.fs.write_bytes("notes/old/2.md", b"two").unwrap();
+        a.fs.write_bytes("notes/old/3.md", b"three").unwrap();
+        a.fs.write_bytes("notes/keep/a.md", b"keep-a").unwrap();
+        a.clock.advance_ms(5_000);
+        a.rescan().unwrap();
+
+        let blobs_a: HashMap<String, Vec<u8>> = a
+            .db
+            .list_live_entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.hash.clone(), a.fs.read(&e.rel_path).unwrap()))
+            .collect();
+        let d1 = a.build_index_delta("rep-b").unwrap();
+        b.handle_sync_message("rep-a", PeerRole::Editor, &[], d1, &|h: &str| blobs_a.get(h).cloned()).unwrap();
+
+        // A deletes all 3 files in notes/old/ and 1 file in notes/keep/ (below mass-delete min_count=10).
+        a.fs.remove_file("notes/old/1.md").unwrap();
+        a.fs.remove_file("notes/old/2.md").unwrap();
+        a.fs.remove_file("notes/old/3.md").unwrap();
+        a.fs.remove_file("notes/keep/a.md").unwrap();
+        a.clock.advance_ms(5_000);
+        a.rescan().unwrap();
+
+        let d2 = a.build_index_delta("rep-b").unwrap();
+        b.handle_sync_message("rep-a", PeerRole::Editor, &[], d2, &|_: &str| None).unwrap();
+        assert_eq!(b.db.list_pending().unwrap().len(), 4);
+
+        // Approve entire notes/old folder in one call.
+        assert_eq!(b.approve_delete_folder("notes/old").unwrap(), 3);
+        assert!(!b.fs.exists("notes/old/1.md"));
+        assert!(!b.fs.exists("notes/old/2.md"));
+        assert!(!b.fs.exists("notes/old/3.md"));
+        assert!(b.fs.exists("notes/keep/a.md"));
+        assert_eq!(b.db.list_pending().unwrap().len(), 1);
+
+        // Reject notes/keep folder -> file stays on disk and pending list is cleared.
+        assert_eq!(b.reject_delete_folder("notes/keep").unwrap(), 1);
+        assert!(b.fs.exists("notes/keep/a.md"));
+        assert!(b.db.list_pending().unwrap().is_empty());
     }
 }

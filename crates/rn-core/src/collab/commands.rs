@@ -646,6 +646,27 @@ pub async fn collab_open_doc(
     share_rel_path: String,
     seed_content: String,
 ) -> Result<CollabDocInit, String> {
+    collab_open_doc_with_dirty(
+        host,
+        engine,
+        vault_path,
+        share_id,
+        share_rel_path,
+        seed_content,
+        false,
+    )
+    .await
+}
+
+pub async fn collab_open_doc_with_dirty(
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
+    vault_path: String,
+    share_id: String,
+    share_rel_path: String,
+    seed_content: String,
+    seed_is_dirty: bool,
+) -> Result<CollabDocInit, String> {
     let clean_p = clean_rel(&share_rel_path);
     let node = engine.ensure_node(&host).await?;
     let file_state = load_collab_file(&vault_path)?;
@@ -653,6 +674,7 @@ pub async fn collab_open_doc(
 
     let iroh_doc_updates: Vec<Vec<u8>> = Vec::new();
     let mut peer_updates: Vec<Vec<u8>> = Vec::new();
+    let mut peer_svs: Vec<StateVector> = Vec::new();
     let mut peer_had_doc = false;
 
     if let Some(ref s) = share {
@@ -692,10 +714,15 @@ pub async fn collab_open_doc(
             if let Ok(Ok(SyncWireResponse::CollabDocState {
                 has_doc: true,
                 update_b64,
-                ..
+                state_vector_b64: peer_sv_b64,
             })) = joined
             {
                 peer_had_doc = true;
+                if let Ok(sv_bytes) = BASE64.decode(&peer_sv_b64) {
+                    if let Ok(sv) = <StateVector as yrs::updates::decoder::Decode>::decode_v1(&sv_bytes) {
+                        peer_svs.push(sv);
+                    }
+                }
                 if let Ok(bytes) = BASE64.decode(&update_b64) {
                     if !bytes.is_empty() {
                         peer_updates.push(bytes);
@@ -706,7 +733,66 @@ pub async fn collab_open_doc(
     }
 
     let key = (vault_path.clone(), share_id.clone(), clean_p.clone());
-    let (is_dirty, has_local, doc) = {
+    // Resolve authoritative last-synced baseline from rn-sync's `.riddlenote/baselines/` so
+    // even after closing a file or restarting the app we can distinguish untouched stale disk
+    // (Peer B) from genuinely newer local edits (Peer A).
+    let vault_rel_for_disk: Option<String> = if !is_json_rel_path(&clean_p) {
+        Some(
+            share
+                .as_ref()
+                .map(|s| {
+                    let root = local_root_for_share(s, &node.node_id_str);
+                    if s.scope == ShareScope::File {
+                        if root.is_empty() {
+                            clean_rel(&s.target_path)
+                        } else {
+                            format!("{root}/{}", clean_rel(&s.target_path))
+                        }
+                    } else if root.is_empty() {
+                        clean_p.clone()
+                    } else {
+                        format!("{root}/{clean_p}")
+                    }
+                })
+                .unwrap_or_else(|| clean_p.clone()),
+        )
+    } else {
+        None
+    };
+    let disk_content_opt: Option<String> = vault_rel_for_disk.as_ref().and_then(|vr| {
+        let abs = std::path::Path::new(&vault_path).join(vr);
+        std::fs::read_to_string(&abs)
+            .ok()
+            .map(|s| s.replace("
+", "
+"))
+    });
+    // Defense-in-depth: when opening a clean tab (`!seed_is_dirty`), disk is the sole
+    // local truth. Never allow a stale frontend tab cache (e.g. an inactive tab that missed
+    // a reload while a remote peer was editing) to impersonate a "newer local edit" against
+    // `BaselineStore` and revert a peer's already-synced changes.
+    let raw_seed_bytes = seed_content.len();
+    let seed_content: String = if !seed_is_dirty {
+        match disk_content_opt {
+            Some(ref disk_text) => disk_text.clone(),
+            None => seed_content.replace("
+", "
+"),
+        }
+    } else {
+        seed_content.replace("
+", "
+")
+    };
+    let baseline_info: Option<(String, Option<String>)> = vault_rel_for_disk.as_ref().and_then(|vr| {
+        let rfs = rn_sync::traits::RealFs::new(std::path::PathBuf::from(&vault_path));
+        rn_sync::baseline::BaselineStore::lookup(&rfs, vr).map(|(entry, bytes)| {
+            let text = bytes.and_then(|b| String::from_utf8(b).ok());
+            (entry.hash, text)
+        })
+    });
+
+    let (is_dirty, has_local, mut doc) = {
         let mut reg = engine.inner.doc_registry.lock().await;
         let is_dirty = reg.is_dirty(&key);
         let has_local = reg.has(&key);
@@ -720,7 +806,29 @@ pub async fn collab_open_doc(
         applied_remote = true;
     }
     if !peer_updates.is_empty() {
-        crdt::apply_updates(&doc, &peer_updates);
+        let local_sv = doc.transact().state_vector();
+        let is_disjoint_lineage = !local_sv.is_empty()
+            && !peer_svs.is_empty()
+            && !peer_svs
+                .iter()
+                .any(|psv| psv.iter().any(|(cid, _)| local_sv.get(cid) > 0));
+        if is_disjoint_lineage {
+            // Peer and local doc have completely disjoint Yrs clientID lineages
+            // (e.g. one side restarted and re-seeded from disk). Adopt the peer's
+            // canonical Yrs lineage instead of concatenating two independent histories;
+            // the 3-way merge block below will preserve any genuinely newer local edits.
+            let canonical = crdt::new_device_doc(&node.node_id_str, &share_id, &clean_p);
+            crdt::apply_updates(&canonical, &peer_updates);
+            engine
+                .inner
+                .doc_registry
+                .lock()
+                .await
+                .replace_doc(&key, &node.node_id_str, canonical.clone());
+            doc = canonical;
+        } else {
+            crdt::apply_updates(&doc, &peer_updates);
+        }
         applied_remote = true;
     }
 
@@ -749,26 +857,78 @@ pub async fn collab_open_doc(
             }
         }
     } else if !seed_content.is_empty() && !is_json_rel_path(&clean_p) {
-        // Peer supplied live Yrs state. Only merge local `seed_content` if this device
-        // genuinely modified the file offline since its last synced disk snapshot (proving
-        // real offline edits rather than stale unedited disk bytes).
+        // Peer supplied live Yrs state. Use the authoritative baseline (in-memory snapshot or
+        // rn-sync BaselineStore) to decide cleanly:
+        // - `seed_content == base`: our disk is stale/untouched -> keep peer's live text.
+        // - `existing_str == base`: peer's live doc is stale at baseline -> apply our newer disk!
+        // - both != base: genuine concurrent edits -> 3-way merge and broadcast delta.
         let existing_str = crdt::doc_text(&doc);
-        let disk_hash = blake3::hash(seed_content.as_bytes()).to_hex().to_string();
-        let (prev_hash, prev_text) = {
-            let reg = engine.inner.doc_registry.lock().await;
-            (
-                reg.last_disk_hash(&key).unwrap_or_default(),
-                reg.last_disk_text(&key),
-            )
-        };
-        if existing_str != seed_content && !prev_hash.is_empty() && prev_hash != disk_hash {
-            let merged = merge_offline_with_live(
-                prev_text.as_deref().unwrap_or(""),
-                &existing_str,
-                &seed_content,
-            );
-            if merged != existing_str {
-                use yrs::updates::encoder::Encode;
+        if existing_str == seed_content {
+            {
+                let mut reg = engine.inner.doc_registry.lock().await;
+                reg.ack_disk_snapshot(&key, &node.node_id_str, &existing_str);
+            }
+            // If any responding peer's StateVector is behind our local doc (e.g. A had
+            // unsynced edits in `doc_registry` and B replied with an older subset),
+            // push our missing delta immediately so B converges without waiting for rn-sync.
+            if let Some(ref s) = share {
+                let delta_opt: Option<Vec<u8>> = {
+                    let txn = doc.transact();
+                    let local_sv = txn.state_vector();
+                    let mut behind_sv: Option<StateVector> = None;
+                    for psv in &peer_svs {
+                        let peer_behind = local_sv
+                            .iter()
+                            .any(|(cid, &clock)| clock > psv.get(cid));
+                        if peer_behind {
+                            behind_sv = Some(psv.clone());
+                            break;
+                        }
+                    }
+                    behind_sv.map(|psv| txn.encode_diff_v1(&psv))
+                };
+                if let Some(delta) = delta_opt {
+                    if !delta.is_empty() {
+                        let msg = GossipMessage::DocUpdate {
+                            share_id: share_id.clone(),
+                            rel_path: clean_p.clone(),
+                            sender_id: node.node_id_str.clone(),
+                            update_b64: BASE64.encode(delta),
+                        };
+                        engine.broadcast_live_message(&host, s, msg).await;
+                    }
+                }
+            }
+        } else {
+            let disk_hash = blake3::hash(seed_content.as_bytes()).to_hex().to_string();
+            let existing_hash = blake3::hash(existing_str.as_bytes()).to_hex().to_string();
+            // ONLY rn-sync's persisted BaselineStore proves a snapshot was mutually synced
+            // with a peer. Never treat `reg.last_disk_hash` (what THIS device last wrote to
+            // disk) as a peer-synced baseline: if A edited & saved locally, closed, B opened
+            // stale v0, and A reopened, `reg.last_disk_hash == disk_hash` would falsely mark
+            // A's newer disk as "untouched" and revert A back to B's stale v0!
+            let baseline_hash = baseline_info.as_ref().map(|(bh, _)| bh.as_str());
+            let baseline_text = baseline_info.as_ref().and_then(|(_, bt)| bt.as_deref());
+            let disk_matches_base = baseline_hash == Some(disk_hash.as_str());
+            let peer_matches_base = baseline_hash == Some(existing_hash.as_str());
+
+            let target_merged: Option<String> = if disk_matches_base {
+                None
+            } else if peer_matches_base {
+                Some(seed_content.clone())
+            } else if let Some(bt) = baseline_text {
+                let merged = merge_offline_with_live(bt, &existing_str, &seed_content);
+                if merged != existing_str { Some(merged) } else { None }
+            } else {
+                let merged = if existing_str.is_empty() {
+                    seed_content.clone()
+                } else {
+                    rn_sync::baseline::merge_text_without_baseline(&existing_str, &seed_content)
+                };
+                if merged != existing_str { Some(merged) } else { None }
+            };
+
+            if let Some(merged) = target_merged {
                 let before_sv = doc.transact().state_vector();
                 if crdt::apply_text_diff(&doc, &merged) {
                     let delta = doc.transact().encode_diff_v1(&before_sv);
@@ -789,12 +949,27 @@ pub async fn collab_open_doc(
                         }
                     }
                 }
+            } else {
+                let mut reg = engine.inner.doc_registry.lock().await;
+                reg.ack_disk_snapshot(&key, &node.node_id_str, &existing_str);
             }
-        } else {
-            let mut reg = engine.inner.doc_registry.lock().await;
-            reg.ack_disk_snapshot(&key, &node.node_id_str, &existing_str);
         }
     }
+
+    let result_bytes = crdt::doc_text(&doc).len();
+    rn_sync::debug_log::log(
+        "collab",
+        &format!(
+            "collab_open_doc rel={} raw_seed={} eff_seed={} disk={} dirty={} peer_had_doc={} result={}",
+            clean_p,
+            raw_seed_bytes,
+            seed_content.len(),
+            disk_content_opt.as_ref().map(|s| s.len() as isize).unwrap_or(-1),
+            seed_is_dirty,
+            peer_had_doc,
+            result_bytes,
+        ),
+    );
 
     let (sv_b64, update_b64) = {
         use yrs::updates::encoder::Encode;
@@ -874,11 +1049,10 @@ pub async fn collab_ack_disk_saved(
         .await
         .map(|n| n.node_id_str.clone())
         .unwrap_or_default();
-    let disk_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-    engine.inner.doc_registry.lock().await.ack_disk_hash(
+    engine.inner.doc_registry.lock().await.ack_disk_snapshot(
         &(vault_path, share_id, clean_p),
         &node_id,
-        disk_hash,
+        &content,
     );
     Ok(())
 }
@@ -1268,24 +1442,5 @@ pub async fn collab_sync_now(
 /// document without clobbering either peer's work. Preserves live additions/edits and
 /// appends or splices non-overlapping offline additions cleanly.
 pub fn merge_offline_with_live(base: &str, live: &str, local_offline: &str) -> String {
-    if local_offline == base || local_offline == live {
-        return live.to_string();
-    }
-    if live == base {
-        return local_offline.to_string();
-    }
-    let base_lines: std::collections::HashSet<&str> = base.lines().collect();
-    let live_lines: Vec<&str> = live.lines().collect();
-    let live_set: std::collections::HashSet<&str> = live_lines.iter().copied().collect();
-    let mut out: Vec<String> = live_lines.into_iter().map(|l| l.to_string()).collect();
-    for line in local_offline.lines() {
-        if !base_lines.contains(line) && !live_set.contains(line) {
-            out.push(line.to_string());
-        }
-    }
-    let mut joined = out.join("\n");
-    if (live.ends_with('\n') || local_offline.ends_with('\n')) && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
+    rn_sync::baseline::merge_text_three_way(base, local_offline, live)
 }

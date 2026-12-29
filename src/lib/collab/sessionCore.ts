@@ -39,7 +39,8 @@ export interface LiveSessionTransport {
     vaultPath: string,
     shareId: string,
     shareRel: string,
-    seedContent: string
+    seedContent: string,
+    seedIsDirty?: boolean
   ) => Promise<{ updateB64: string }>;
   sendDocUpdate: (
     vaultPath: string,
@@ -146,7 +147,7 @@ export interface ShareLiveSession {
   awareness: Awareness;
   ready: Promise<boolean>;
   isStopped: () => boolean;
-  start: (seedContent: string) => Promise<boolean>;
+  start: (seedContent: string, seedIsDirty?: boolean) => Promise<boolean>;
   sendUpdate: (update: Uint8Array) => void;
   sendAwareness: (update: Uint8Array) => void;
   sendPreview: (patch: unknown | null) => void;
@@ -408,11 +409,17 @@ export function createShareLiveSession(opts: ShareLiveSessionOptions): ShareLive
   ydoc.on("update", onDocUpdate);
   awareness.on("update", onAwarenessUpdate);
 
-  const start = async (seedContent: string): Promise<boolean> => {
+  const start = async (seedContent: string, seedIsDirty = false): Promise<boolean> => {
     if (started) return ready;
     started = true;
     try {
-      const init = await transport.openDoc(vaultPath, shareId, shareRel, seedContent);
+      const init = await transport.openDoc(
+        vaultPath,
+        shareId,
+        shareRel,
+        seedContent,
+        seedIsDirty
+      );
       if (stopped) {
         resolveReady(false);
         return false;

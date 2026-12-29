@@ -663,6 +663,15 @@ impl SyncV2Registry {
         self.hosts.lock().await.values().cloned().collect()
     }
 
+    /// Evict all cached QUIC peer connections across every open vault (e.g. on mobile
+    /// network switch or wake from Doze) so the next sync pass dials fresh sockets.
+    pub async fn evict_all_connections(&self) {
+        let hosts = self.list_open_vaults().await;
+        for h in hosts {
+            h.node.evict_all_connections().await;
+        }
+    }
+
     /// Resolve which open `LiveVaultHost` owns an incoming `riddlenote/sync/2` `share_id`.
     /// Matches by `vault_id` first, then by `share.id` in each open vault's `collab.json`.
     /// Only falls back to a single open vault when exactly 1 vault is open and `share_id` is

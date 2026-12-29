@@ -2,9 +2,13 @@ package com.snauts.riddlenote
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
+import android.webkit.WebView
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -31,6 +35,65 @@ import app.tauri.plugin.Plugin
   ]
 )
 class BackgroundSyncPlugin(private val activity: Activity) : Plugin(activity) {
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  @Volatile private var hasSeenInitialNetwork = false
+  @Volatile private var lastNetworkAvailableMs = 0L
+
+  override fun load(webView: WebView) {
+    super.load(webView)
+    instance = this
+    registerNetworkCallback()
+  }
+
+  companion object {
+    @Volatile
+    private var instance: BackgroundSyncPlugin? = null
+
+    fun notifyAppLifecycle(foreground: Boolean) {
+      try {
+        instance?.trigger("app-lifecycle", JSObject().put("foreground", foreground))
+      } catch (_: Exception) {
+      }
+    }
+
+    fun notifyAlarmWake() {
+      try {
+        instance?.trigger("alarm-wake", JSObject().put("atMs", System.currentTimeMillis()))
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun registerNetworkCallback() {
+    if (networkCallback != null) return
+    try {
+      val cm = activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return
+      val cb = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          val now = System.currentTimeMillis()
+          // Skip the initial bind callback; fire on actual reconnects / network switches (debounced 2s).
+          if (!hasSeenInitialNetwork) {
+            hasSeenInitialNetwork = true
+            lastNetworkAvailableMs = now
+            return
+          }
+          if (now - lastNetworkAvailableMs < 2_000L) return
+          lastNetworkAvailableMs = now
+          trigger("network-available", JSObject().put("atMs", now))
+        }
+
+        override fun onLost(network: Network) {
+          hasSeenInitialNetwork = true
+        }
+      }
+      cm.registerDefaultNetworkCallback(cb)
+      connectivityManager = cm
+      networkCallback = cb
+    } catch (_: Exception) {
+    }
+  }
 
   private fun runtimeNotificationGranted(): Boolean {
     return Build.VERSION.SDK_INT < 33 ||

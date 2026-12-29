@@ -128,7 +128,7 @@
   import { renderFootnoteItemHtml } from "$lib/markdown/renderer";
   import { remoteTableCaretsExtension } from "$lib/editor/tableWidget";
   import { extractNoteCssClasses } from "$lib/markdown/propertyTypes";
-  import { writeVaultBinaryFile } from "$lib/api/vault";
+  import { readVaultFile, writeVaultBinaryFile } from "$lib/api/vault";
   import { openImageLightbox } from "$lib/editor/imageLightbox.svelte";
   import { openMermaidLightbox } from "$lib/markdown/mermaidUtils";
   import CollabAvatarStack from "./CollabAvatarStack.svelte";
@@ -170,6 +170,7 @@
     vaultIndex?: VaultIndex;
     headingTarget?: { relPath: string; heading: string; nonce: number } | null;
     rawCode?: boolean;
+    isDirty?: boolean;
     externalVersion?: number;
     onChange: (next: string) => void;
     onPendingEdit?: (pending: boolean) => void;
@@ -197,6 +198,7 @@
     vaultIndex,
     headingTarget = null,
     rawCode = false,
+    isDirty = false,
     externalVersion = 0,
     onChange,
     onPendingEdit,
@@ -1774,6 +1776,42 @@
       },
       onApplyExternalBody: (fn) => {
         applyExternalBodyToYDoc = fn;
+      },
+      isDirty: () =>
+        untrack(() => isDirty) ||
+        pendingChangeValue !== null ||
+        pendingChangeTimer !== null ||
+        pendingChangeMaxTimer !== null,
+      refreshCleanFromDisk: async () => {
+        if (
+          untrack(() => isDirty) ||
+          pendingChangeValue !== null ||
+          pendingChangeTimer !== null ||
+          pendingChangeMaxTimer !== null
+        ) {
+          return null;
+        }
+        try {
+          return await readVaultFile(vp, rp);
+        } catch {
+          return null;
+        }
+      },
+      applyCleanDiskText: (targetView, nextText) => {
+        const sel = targetView.state.selection.main;
+        const maxPos = nextText.length;
+        suppressPropSyncEmit = true;
+        try {
+          targetView.dispatch({
+            changes: { from: 0, to: targetView.state.doc.length, insert: nextText },
+            selection: {
+              anchor: Math.min(sel.anchor, maxPos),
+              head: Math.min(sel.head, maxPos),
+            },
+          });
+        } finally {
+          suppressPropSyncEmit = false;
+        }
       },
       untrack,
     });

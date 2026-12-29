@@ -31,6 +31,9 @@ export interface LiveSessionParams {
   base64ToBytes: (b64: string) => Uint8Array;
   onActiveChange: (active: boolean) => void;
   onApplyExternalBody: (fn: ((nextBody: string) => void) | null) => void;
+  isDirty?: () => boolean;
+  refreshCleanFromDisk?: () => Promise<string | null>;
+  applyCleanDiskText?: (view: EditorView, nextText: string) => void;
   untrack: <T>(fn: () => T) => T;
 }
 
@@ -123,8 +126,28 @@ export function startLiveCollabSession(p: LiveSessionParams): () => void {
   awareness.on("update", syncRemoteCarets);
 
   void (async () => {
-    const beforeDoc = view.state.doc.toString();
-    const ok = await session.start(beforeDoc.replace(/\r\n/g, "\n"));
+    let beforeDoc = view.state.doc.toString();
+    if (p.refreshCleanFromDisk) {
+      const fresh = await p.refreshCleanFromDisk();
+      if (session.isStopped() || p.currentView() !== view) return;
+      if (fresh !== null && view.state.doc.toString() === beforeDoc && fresh !== beforeDoc) {
+        if (p.applyCleanDiskText) {
+          p.applyCleanDiskText(view, fresh);
+        } else {
+          const sel = view.state.selection.main;
+          view.dispatch({
+            changes: { from: 0, to: view.state.doc.length, insert: fresh },
+            selection: {
+              anchor: Math.min(sel.anchor, fresh.length),
+              head: Math.min(sel.head, fresh.length),
+            },
+          });
+        }
+        beforeDoc = fresh;
+      }
+    }
+    const seedIsDirty = p.isDirty ? p.isDirty() : false;
+    const ok = await session.start(beforeDoc.replace(/\r\n/g, "\n"), seedIsDirty);
     if (!ok || session.isStopped() || p.currentView() !== view) return;
 
     const currentDoc = view.state.doc.toString();

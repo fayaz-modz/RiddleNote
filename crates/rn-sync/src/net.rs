@@ -484,14 +484,25 @@ async fn handle_inbound_message<F: Fs + Send + 'static, C: Clock + Send + 'stati
                 let Ok(mut eng) = state.engine.lock() else {
                     return Vec::new();
                 };
-                eng.handle_sync_message(
+                match eng.handle_sync_message(
                     from_peer,
                     access.role,
                     &access.allowed_prefixes,
                     other,
                     |h| fetched.get(h).cloned(),
-                )
-                .unwrap_or_default()
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        crate::debug_log::log(
+                            "net",
+                            format!(
+                                "handle_sync_message err from={}: {e}",
+                                &from_peer[..from_peer.len().min(8)]
+                            ),
+                        );
+                        Vec::new()
+                    }
+                }
             };
             if !applied_paths.is_empty() {
                 if let Ok(guard) = state.on_files_applied.lock() {
@@ -707,14 +718,30 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
         should_initiate_connection(&self.node_id_string(), &remote_id.to_string())
     }
 
-    async fn get_or_connect(&self, addr: EndpointAddr) -> SyncResult<Connection> {
+    /// Evict a single cached peer QUIC connection (e.g. after an RPC failure or NAT rebind).
+    pub async fn evict_connection(&self, peer_id: EndpointId) {
+        if let Some(old) = self.state.conns.lock().await.remove(&peer_id) {
+            old.close(0u32.into(), b"evicted");
+        }
+    }
+
+    /// Evict all cached peer QUIC connections (e.g. on mobile network switch or wake from Doze).
+    pub async fn evict_all_connections(&self) {
+        let mut guard = self.state.conns.lock().await;
+        for (_, conn) in guard.drain() {
+            conn.close(0u32.into(), b"network_reset");
+        }
+    }
+
+    async fn get_or_connect_with_flag(&self, addr: EndpointAddr) -> SyncResult<(Connection, bool)> {
         let peer_id = addr.id;
         {
-            let guard = self.state.conns.lock().await;
+            let mut guard = self.state.conns.lock().await;
             if let Some(existing) = guard.get(&peer_id) {
                 if existing.close_reason().is_none() {
-                    return Ok(existing.clone());
+                    return Ok((existing.clone(), true));
                 }
+                guard.remove(&peer_id);
             }
         }
         let conn = tokio::time::timeout(
@@ -731,48 +758,19 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
         tokio::spawn(async move {
             serve_connection_streams(state_bg, conn_bg).await;
         });
-        Ok(conn)
+        Ok((conn, false))
     }
 
-    /// Run a full bidirectional `riddlenote/sync/2` sync round with `peer_addr`:
-    /// 1. Rescan local disk if needed.
-    /// 2. Send `Handshake`, process peer's `IndexDelta` (prefetching missing blobs), send `IndexAck`.
-    /// 3. Send our `IndexDelta` and process peer's `IndexAck`.
-    /// 4. Exchange `.rdb` `DbFrontier` / `DbDeltaResponse` for all live `SqliteDb` entries if a
-    ///    `DbSyncBackend` is attached.
-    pub async fn sync_with_peer(
+    async fn apply_pulled_replies(
         &self,
-        peer_addr: EndpointAddr,
-        share_id: &str,
-    ) -> SyncResult<SyncRoundStats> {
-        let peer_str = peer_addr.id.to_string();
-        crate::debug_log::log(
-            "net",
-            format!("sync_with_peer start peer={} share={}", &peer_str[..peer_str.len().min(8)], share_id),
-        );
-        let conn = self.get_or_connect(peer_addr).await?;
-        let mut stats = SyncRoundStats {
-            peer_id: peer_str.clone(),
-            ..Default::default()
-        };
-
-        // 1. Handshake
-        let handshake = {
-            let eng = self
-                .state
-                .engine
-                .lock()
-                .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
-            eng.build_handshake(share_id, &peer_str)?
-        };
-        stats.sent_messages += 1;
-        let hs_replies = rpc_send_message(&conn, &handshake).await?;
-        stats.received_messages += hs_replies.len();
-
-        // Process any IndexDelta returned by the peer in response to Handshake.
+        conn: &Connection,
+        peer_str: &str,
+        replies: Vec<SyncMessage>,
+        stats: &mut SyncRoundStats,
+    ) -> SyncResult<()> {
         let mut followups = Vec::new();
         let mut received_paths: Vec<String> = Vec::new();
-        for reply in hs_replies {
+        for reply in replies {
             if let SyncMessage::IndexDelta { ref entries, .. } = reply {
                 for e in entries {
                     if !e.rel_path.is_empty() {
@@ -780,9 +778,9 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                     }
                 }
             }
-            let fetched = prefetch_needed_blobs(&self.state, &conn, &reply).await;
+            let fetched = prefetch_needed_blobs(&self.state, conn, &reply).await;
             stats.fetched_blobs += fetched.len();
-            let access = access_for_peer(&self.state, &peer_str);
+            let access = access_for_peer(&self.state, peer_str);
             let next = {
                 let mut eng = self
                     .state
@@ -790,7 +788,7 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                     .lock()
                     .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
                 eng.handle_sync_message(
-                    &peer_str,
+                    peer_str,
                     access.role,
                     &access.allowed_prefixes,
                     reply,
@@ -806,12 +804,75 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                 }
             }
         }
-
-        // Send IndexAck / follow-ups back to peer.
         for msg in followups {
             stats.sent_messages += 1;
-            let _ = rpc_send_message(&conn, &msg).await?;
+            if let Err(e) = rpc_send_message(conn, &msg).await {
+                self.evict_connection(conn.remote_id()).await;
+                return Err(e);
+            }
         }
+        Ok(())
+    }
+
+    /// Run a full bidirectional `riddlenote/sync/2` sync round with `peer_addr`:
+    /// 1. Send `Handshake`, process peer's `IndexDelta` (prefetching missing blobs), send `IndexAck`.
+    /// 2. Send our `IndexDelta` and process peer's `IndexAck`.
+    /// 3. If the peer's `IndexAck` sets `has_more_deltas` (e.g. remote `MergeCrdt` or conflict copy),
+    ///    immediately perform one follow-up `Handshake` pull on the same connection.
+    /// 4. Exchange `.rdb` `DbFrontier` / `DbDeltaResponse` for all live `SqliteDb` entries if a
+    ///    `DbSyncBackend` is attached.
+    pub async fn sync_with_peer(
+        &self,
+        peer_addr: EndpointAddr,
+        share_id: &str,
+    ) -> SyncResult<SyncRoundStats> {
+        let peer_id = peer_addr.id;
+        let peer_str = peer_id.to_string();
+        crate::debug_log::log(
+            "net",
+            format!("sync_with_peer start peer={} share={}", &peer_str[..peer_str.len().min(8)], share_id),
+        );
+        let (mut conn, was_cached) = self.get_or_connect_with_flag(peer_addr.clone()).await?;
+        let mut stats = SyncRoundStats {
+            peer_id: peer_str.clone(),
+            ..Default::default()
+        };
+
+        // 1. Handshake (with automatic one-shot eviction & redial if a cached handle went stale)
+        let handshake = {
+            let eng = self
+                .state
+                .engine
+                .lock()
+                .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
+            eng.build_handshake(share_id, &peer_str)?
+        };
+        stats.sent_messages += 1;
+        let hs_replies = match rpc_send_message(&conn, &handshake).await {
+            Ok(r) => r,
+            Err(first_err) => {
+                self.evict_connection(peer_id).await;
+                if was_cached {
+                    let (fresh_conn, _) = self.get_or_connect_with_flag(peer_addr).await?;
+                    conn = fresh_conn;
+                    stats.sent_messages += 1;
+                    match rpc_send_message(&conn, &handshake).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.evict_connection(peer_id).await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+        stats.received_messages += hs_replies.len();
+
+        // Process any IndexDelta returned by the peer in response to Handshake.
+        self.apply_pulled_replies(&conn, &peer_str, hs_replies, &mut stats)
+            .await?;
 
         // 2. Push our IndexDelta to peer (filtered by peer's allowed_prefixes scope).
         let peer_access = access_for_peer(&self.state, &peer_str);
@@ -823,6 +884,7 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                 .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
             eng.build_index_delta_scoped(&peer_str, &peer_access.allowed_prefixes)?
         };
+        let mut peer_has_more = false;
         if let SyncMessage::IndexDelta { ref entries, .. } = our_delta {
             if !entries.is_empty() {
                 let paths: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
@@ -831,7 +893,13 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                     format!("outbound IndexDelta peer={} paths={:?}", &peer_str[..peer_str.len().min(8)], paths),
                 );
                 stats.sent_messages += 1;
-                let acks = rpc_send_message(&conn, &our_delta).await?;
+                let acks = match rpc_send_message(&conn, &our_delta).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.evict_connection(peer_id).await;
+                        return Err(e);
+                    }
+                };
                 stats.received_messages += acks.len();
                 let access = access_for_peer(&self.state, &peer_str);
                 let mut eng = self
@@ -840,6 +908,13 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                     .lock()
                     .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
                 for ack in acks {
+                    if let SyncMessage::IndexAck {
+                        has_more_deltas: true,
+                        ..
+                    } = ack
+                    {
+                        peer_has_more = true;
+                    }
                     let _ = eng.handle_sync_message(
                         &peer_str,
                         access.role,
@@ -847,6 +922,31 @@ impl<F: Fs + Send + 'static, C: Clock + Send + 'static> IrohSyncNode<F, C> {
                         ack,
                         |_| None,
                     )?;
+                }
+            }
+        }
+
+        // 2b. If the peer generated merged/conflict entries while applying our delta, pull them now
+        // so both replicas converge in a single sync pass.
+        if peer_has_more {
+            let followup_hs = {
+                let eng = self
+                    .state
+                    .engine
+                    .lock()
+                    .map_err(|_| SyncError::Lock("engine mutex poisoned".to_string()))?;
+                eng.build_handshake(share_id, &peer_str)?
+            };
+            stats.sent_messages += 1;
+            match rpc_send_message(&conn, &followup_hs).await {
+                Ok(more_replies) => {
+                    stats.received_messages += more_replies.len();
+                    self.apply_pulled_replies(&conn, &peer_str, more_replies, &mut stats)
+                        .await?;
+                }
+                Err(e) => {
+                    self.evict_connection(peer_id).await;
+                    return Err(e);
                 }
             }
         }
@@ -1066,6 +1166,170 @@ mod tests {
         assert!(!dir_a.join("index.db-shm").exists());
         assert!(!dir_b.join("index.db-wal").exists());
         assert!(!dir_b.join("index.db-shm").exists());
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    async fn setup_test_node(
+        tmp_dir: &std::path::Path,
+        name: &str,
+        vault_id: &str,
+    ) -> (std::path::PathBuf, Arc<Mutex<VaultEngine<RealFs, RealClock>>>, IrohSyncNode<RealFs, RealClock>) {
+        let dir = tmp_dir.join(name);
+        let vault = dir.join("vault");
+        fs::create_dir_all(vault.join(".riddlenote")).unwrap();
+        fs::write(vault.join(".riddlenote/vault.id"), vault_id.as_bytes()).unwrap();
+        let key = load_or_create_sync_secret_key(&dir, "sync_v2.key").unwrap();
+        let db = IndexDb::open(&dir.join("index.db")).unwrap();
+        db.init_meta(&key.public().to_string(), false).unwrap();
+        let mut eng = VaultEngine::new(RealFs::new(vault.clone()), RealClock, db);
+        eng.startup().unwrap();
+        let shared = Arc::new(Mutex::new(eng));
+        let node = IrohSyncNode::bind(key, shared.clone(), None, PeerAccess::default())
+            .await
+            .expect("bind test node");
+        (vault, shared, node)
+    }
+
+    #[tokio::test]
+    async fn pc_edits_closes_android_opens_syncs_and_fires_callbacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (vault_a, eng_a, node_a) = setup_test_node(tmp.path(), "pc", "v-pc-android-1").await;
+        let (vault_b, eng_b, node_b) = setup_test_node(tmp.path(), "android", "v-pc-android-1").await;
+
+        let applied_on_b = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let applied_on_b_c = applied_on_b.clone();
+        node_b.set_on_files_applied(Arc::new(move |rels| {
+            applied_on_b_c.lock().unwrap().extend(rels);
+        }));
+
+        // Initial baseline on PC
+        fs::write(vault_a.join("note.md"), b"base\n").unwrap();
+        eng_a.lock().unwrap().rescan().unwrap();
+
+        let addr_b = node_b.endpoint().addr();
+        node_a.sync_with_peer(addr_b.clone(), "share-1").await.unwrap();
+        assert_eq!(fs::read_to_string(vault_b.join("note.md")).unwrap(), "base\n");
+        applied_on_b.lock().unwrap().clear();
+
+        // PC edits note.md and closes it; sync pushes to Android
+        let base_gen = eng_a.lock().unwrap().db.get_live_entry_by_path("note.md").unwrap().unwrap().generation;
+        eng_a
+            .lock()
+            .unwrap()
+            .client_write(crate::actor::ClientWriteCmd {
+                request_id: "req-pc-edit-1".to_string(),
+                rel_path: "note.md".to_string(),
+                base_generation: base_gen,
+                bytes: b"edited by PC\n".to_vec(),
+            })
+            .unwrap();
+        node_a.sync_with_peer(addr_b.clone(), "share-1").await.unwrap();
+
+        assert_eq!(fs::read_to_string(vault_b.join("note.md")).unwrap(), "edited by PC\n");
+        assert!(
+            applied_on_b.lock().unwrap().iter().any(|r| r == "note.md"),
+            "expected on_files_applied to include note.md, got {:?}",
+            *applied_on_b.lock().unwrap()
+        );
+
+        // Android rescans & syncs back (simulating pressing Sync now); PC must NOT revert
+        eng_b.lock().unwrap().rescan().unwrap();
+        node_a.sync_with_peer(addr_b, "share-1").await.unwrap();
+        assert_eq!(fs::read_to_string(vault_a.join("note.md")).unwrap(), "edited by PC\n");
+        assert_eq!(fs::read_to_string(vault_b.join("note.md")).unwrap(), "edited by PC\n");
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_on_pc_and_android_merge_and_converge_over_quic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (vault_a, eng_a, node_a) = setup_test_node(tmp.path(), "pc_c", "v-concurrent-1").await;
+        let (vault_b, eng_b, node_b) = setup_test_node(tmp.path(), "android_c", "v-concurrent-1").await;
+
+        fs::write(vault_a.join("shared.md"), b"line1\nline2\nline3\n").unwrap();
+        eng_a.lock().unwrap().rescan().unwrap();
+        let addr_b = node_b.endpoint().addr();
+        node_a.sync_with_peer(addr_b.clone(), "share-c").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(vault_b.join("shared.md")).unwrap(),
+            "line1\nline2\nline3\n"
+        );
+
+        // Divergent concurrent edits before next sync
+        fs::write(vault_a.join("shared.md"), b"line1-PC\nline2\nline3\n").unwrap();
+        eng_a.lock().unwrap().rescan().unwrap();
+
+        fs::write(vault_b.join("shared.md"), b"line1\nline2\nline3-ANDROID\n").unwrap();
+        eng_b.lock().unwrap().rescan().unwrap();
+
+        // Sync both ways (handles concurrent CRDT merge + follow-up pull)
+        node_a.sync_with_peer(addr_b.clone(), "share-c").await.unwrap();
+        node_a.sync_with_peer(addr_b, "share-c").await.unwrap();
+
+        let text_a = fs::read_to_string(vault_a.join("shared.md")).unwrap();
+        let text_b = fs::read_to_string(vault_b.join("shared.md")).unwrap();
+        assert_eq!(text_a, text_b, "PC and Android failed to converge");
+        assert!(text_a.contains("line1-PC"), "missing PC edit: {text_a:?}");
+        assert!(text_a.contains("line3-ANDROID"), "missing Android edit: {text_a:?}");
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_quic_connection_evicts_and_redials_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (vault_a, eng_a, node_a) = setup_test_node(tmp.path(), "evict_a", "v-evict-1").await;
+        let (vault_b, eng_b, node_b) = setup_test_node(tmp.path(), "evict_b", "v-evict-1").await;
+
+        fs::write(vault_a.join("doc.md"), b"v1\n").unwrap();
+        eng_a.lock().unwrap().rescan().unwrap();
+        let addr_b = node_b.endpoint().addr();
+        node_a.sync_with_peer(addr_b.clone(), "share-e").await.unwrap();
+        assert_eq!(fs::read_to_string(vault_b.join("doc.md")).unwrap(), "v1\n");
+
+        // Evict all cached QUIC handles (simulating network switch / Sync now / resume)
+        node_a.evict_all_connections().await;
+
+        // B updates doc.md; A reconnects and pulls v2 cleanly
+        fs::write(vault_b.join("doc.md"), b"v2-after-evict\n").unwrap();
+        eng_b.lock().unwrap().rescan().unwrap();
+
+        node_a.sync_with_peer(addr_b, "share-e").await.unwrap();
+        assert_eq!(fs::read_to_string(vault_a.join("doc.md")).unwrap(), "v2-after-evict\n");
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_handshake_rescans_unindexed_disk_edit_on_first_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (vault_a, eng_a, node_a) = setup_test_node(tmp.path(), "hs_a", "v-hs-rescan-1").await;
+        let (vault_b, _eng_b, node_b) = setup_test_node(tmp.path(), "hs_b", "v-hs-rescan-1").await;
+
+        fs::write(vault_a.join("note.md"), b"baseline v0\n").unwrap();
+        eng_a.lock().unwrap().rescan().unwrap();
+        let addr_a = node_a.endpoint().addr();
+        let addr_b = node_b.endpoint().addr();
+        node_a.sync_with_peer(addr_b.clone(), "share-hs").await.unwrap();
+        assert_eq!(fs::read_to_string(vault_b.join("note.md")).unwrap(), "baseline v0\n");
+
+        // A edits note.md on disk WITHOUT calling eng_a.rescan() (e.g. fallback write or
+        // missed/debounced watcher before A closed).
+        fs::write(vault_a.join("note.md"), b"baseline v0\nchange from A\n").unwrap();
+
+        // B dials A (Sync Now / app open). A's Handshake handler MUST rescan disk before
+        // building IndexDelta so B receives A's edit in a single round.
+        node_b.sync_with_peer(addr_a, "share-hs").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(vault_b.join("note.md")).unwrap(),
+            "baseline v0\nchange from A\n"
+        );
 
         node_a.shutdown().await;
         node_b.shutdown().await;

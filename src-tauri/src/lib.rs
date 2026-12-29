@@ -149,6 +149,8 @@ pub fn run() {
             commands::sync_v2_scan,
             commands::sync_v2_ipc,
             commands::sync_v2_sync_peer,
+            commands::sync_v2_network_reconnected,
+            commands::collab_set_app_foreground,
             commands::sync_v2_run_bg_window,
             commands::db_create,
             commands::db_open,

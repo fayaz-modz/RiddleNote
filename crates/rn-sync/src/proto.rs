@@ -122,6 +122,10 @@ pub enum SyncMessage {
     IndexAck {
         from_replica: ReplicaId,
         acked_up_to_seq: u64,
+        /// True when applying the peer's delta produced new local entries (e.g. `MergeCrdt`,
+        /// conflict copies, or `join_mode` promotions) that the peer should pull immediately.
+        #[serde(default)]
+        has_more_deltas: bool,
     },
     BlobRequest {
         hash: String,

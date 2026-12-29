@@ -84,13 +84,15 @@ export async function collabOpenDoc(
   vaultPath: string,
   shareId: string,
   shareRelPath: string,
-  seedContent: string
+  seedContent: string,
+  seedIsDirty?: boolean
 ) {
   return invoke<CollabDocInit>("collab_open_doc", {
     vaultPath,
     shareId,
     shareRelPath,
     seedContent,
+    seedIsDirty: seedIsDirty ?? false,
   });
 }
 
