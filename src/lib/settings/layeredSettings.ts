@@ -38,6 +38,7 @@ export const DEVICE_SETTINGS_KEYS = [
   "tabSize",
   "vimMode",
   "showProperties",
+  "showFileExtensions",
   "showDevToolsInQuickMenu",
 ] as const satisfies readonly (keyof VaultSettings)[];
 
@@ -57,6 +58,7 @@ export const ALL_SETTINGS_KEYS = [
   "vimMode",
   "hotkeys",
   "showProperties",
+  "showFileExtensions",
   "confirmDelete",
   "updateLinksOnRename",
   "attachmentsFolder",

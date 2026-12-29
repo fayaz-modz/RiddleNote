@@ -91,6 +91,7 @@ export interface VaultSettings {
   vimMode?: boolean;
   hotkeys?: Record<string, string>;
   showProperties: boolean;
+  showFileExtensions?: boolean;
   confirmDelete: boolean;
   updateLinksOnRename?: "ask" | "always" | "never";
   attachmentsFolder: string;

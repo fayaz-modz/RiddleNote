@@ -2253,7 +2253,8 @@
   }
 
   .rn-cm-host .cm-scroller {
-    padding: 0.5rem 0 48vh;
+    padding: 0.5rem var(--rn-doc-pad-x) 48vh;
+    box-sizing: border-box;
     font-family: inherit;
     overflow: visible;
     max-width: 100%;
@@ -2265,7 +2266,7 @@
     min-width: 0;
     max-width: 100%;
     box-sizing: border-box;
-    padding: 0 var(--rn-doc-pad-x);
+    padding: 0;
     caret-color: var(--rn-caret-color);
   }
 
@@ -2332,6 +2333,12 @@
     font-family: var(--rn-font-mono);
     font-size: 0.86em;
     padding: var(--rn-codeblock-line-padding, 0.14rem 1rem);
+  }
+
+  /* When drawSelection() is active (Vim mode), keep codeblock bg translucent so
+     CodeMirror's selectionLayer shines through without z-index clipping bugs. */
+  .rn-cm-host .cm-editor:has(.cm-selectionLayer) .cm-line.cm-rn-codeblock-line {
+    background: color-mix(in srgb, var(--rn-surface-sunken) 50%, transparent);
   }
 
   .rn-cm-host .cm-line.cm-rn-codeblock-start {

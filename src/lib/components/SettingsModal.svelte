@@ -1936,6 +1936,24 @@
             />
           {:else if displaySection === "files"}
             <div class="rn-settings-group">
+              <div data-setting-id="show-file-extensions" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Show file extensions</div>
+                  <div class="rn-setting-desc">
+                    Display file extensions in the file explorer and when naming or renaming files.
+                  </div>
+                </div>
+                <Switch
+                  checked={settings.showFileExtensions ?? true}
+                  onCheckedChange={(checked) =>
+                    patchSettings({ showFileExtensions: checked })
+                  }
+                  aria-label="Show file extensions"
+                >
+                  <SwitchThumb />
+                </Switch>
+              </div>
+
               <div data-setting-id="confirm-delete" class="rn-setting-row">
                 <div>
                   <div class="rn-setting-title">Confirm file deletion</div>

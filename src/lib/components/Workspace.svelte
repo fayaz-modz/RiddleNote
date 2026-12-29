@@ -458,6 +458,7 @@
     vimMode: false,
     hotkeys: {},
     showProperties: true,
+    showFileExtensions: true,
     confirmDelete: true,
     attachmentsFolder: "attachments",
     imagePasteLocation: "same-folder",
@@ -2753,17 +2754,47 @@
     const lease = await pluginManager.acquire(pluginId);
     if (!lease) return;
     try {
-      await lease.module.onExplorerMenu?.(
-        menuId,
-        {
-          vaultPath,
-          entry,
-          targetDir,
-          openFile: (rel) => void openFile(rel, layout.focusedPaneId),
-          refreshTree,
-        },
-        lease.ctx
-      );
+      if (lease.module.onExplorerMenu) {
+        await lease.module.onExplorerMenu(
+          menuId,
+          {
+            vaultPath,
+            entry,
+            targetDir,
+            openFile: (rel) => void openFile(rel, layout.focusedPaneId),
+            refreshTree,
+          },
+          lease.ctx
+        );
+        return;
+      }
+      // Fallback for plugins that declare `explorerMenus` (`section: "new"`) and
+      // `fileHandlers` (`createExtension`) + `createEmptyContent` (e.g. Excalidraw, Typst).
+      const manifest = pluginManager.getManifest(pluginId);
+      const menu = manifest?.explorerMenus?.find((m) => m.id === menuId);
+      const handler = manifest?.fileHandlers?.find((h) => Boolean(h.createExtension));
+      if (menu?.section === "new" && handler?.createExtension && vaultPath) {
+        const ext = handler.createExtension.replace(/^\.+/, "");
+        const baseName = handler.createDefaultName?.trim() || "Untitled";
+        const prefix = targetDir ? `${targetDir}/` : "";
+        const existing = new Set(entries.map((e) => e.relPath.toLowerCase()));
+        let idx = 0;
+        let rel = `${prefix}${baseName}.${ext}`;
+        while (existing.has(rel.toLowerCase()) && idx < 500) {
+          idx += 1;
+          rel = `${prefix}${baseName} (${idx}).${ext}`;
+        }
+        const initial = lease.module.createEmptyContent?.(ext) ?? "";
+        await writeVaultFile(vaultPath, rel, initial);
+        if (targetDir) {
+          expandedDirs = { ...expandedDirs, [targetDir]: true };
+        }
+        await refreshTree();
+        await openFile(rel, layout.focusedPaneId);
+        leftDrawerOpen = false;
+      }
+    } catch (e) {
+      statusMsg = `Plugin action failed: ${String(e)}`;
     } finally {
       lease.release();
     }
@@ -3679,6 +3710,27 @@
     }
   }
 
+  function splitFileName(name: string, isDir: boolean): { stem: string; extSuffix: string } {
+    if (isDir) return { stem: name, extSuffix: "" };
+    const dot = name.lastIndexOf(".");
+    if (dot <= 0) return { stem: name, extSuffix: "" };
+    return { stem: name.slice(0, dot), extSuffix: name.slice(dot) };
+  }
+
+  function formatExplorerName(entry: VaultEntry): string {
+    if ((settings.showFileExtensions ?? true) || entry.isDir) return entry.name;
+    return splitFileName(entry.name, false).stem;
+  }
+
+  function resolveRenamedFileName(oldName: string, isDir: boolean, rawInput: string): string {
+    const trimmed = rawInput.trim();
+    if (!trimmed || isDir || (settings.showFileExtensions ?? true)) return trimmed;
+    const { extSuffix } = splitFileName(oldName, false);
+    if (!extSuffix) return trimmed;
+    if (trimmed.toLowerCase().endsWith(extSuffix.toLowerCase())) return trimmed;
+    return `${trimmed}${extSuffix}`;
+  }
+
   function startRename(entry: VaultEntry) {
     fileCtxMenu = null;
     // On mobile the inline input's programmatic focus won't summon the
@@ -3689,12 +3741,14 @@
       return;
     }
     renamingEntry = entry;
-    renameValue = entry.name;
+    renameValue = formatExplorerName(entry);
   }
 
   async function confirmRename() {
     const entry = renamingEntry;
-    const nextName = renameValue.trim();
+    const nextName = entry
+      ? resolveRenamedFileName(entry.name, entry.isDir, renameValue)
+      : "";
     renamingEntry = null;
     if (!entry || !nextName) return;
     const oldRel = entry.relPath;
@@ -3894,13 +3948,23 @@
 
   function requestRenameFile(relPath: string) {
     renameFileTarget = relPath;
-    renameFileValue = relPath.split("/").pop() ?? relPath;
+    const baseName = relPath.split("/").pop() ?? relPath;
+    const entry = entries.find((e) => e.relPath === relPath);
+    const isDir = entry?.isDir ?? false;
+    renameFileValue =
+      (settings.showFileExtensions ?? true) || isDir
+        ? baseName
+        : splitFileName(baseName, false).stem;
     renameFileOpen = true;
   }
 
   async function confirmRenameFile() {
     const oldRel = renameFileTarget;
-    const trimmed = renameFileValue.trim();
+    const oldName = oldRel ? (oldRel.split("/").pop() ?? oldRel) : "";
+    const entry = oldRel ? entries.find((e) => e.relPath === oldRel) : undefined;
+    const trimmed = oldRel
+      ? resolveRenamedFileName(oldName, entry?.isDir ?? false, renameFileValue)
+      : "";
     renameFileOpen = false;
     renameFileTarget = null;
     if (!oldRel || !trimmed) return;
@@ -4669,7 +4733,7 @@
                   />
                 </form>
               {:else}
-                <span class="rn-tree-label">{entry.name}</span>
+                <span class="rn-tree-label">{formatExplorerName(entry)}</span>
               {/if}
 
               <button
@@ -5023,7 +5087,7 @@
               {@render explorerFileIcon(entry.ext)}
             {/if}
           </span>
-          <span class="rn-tree-label">{entry.name}</span>
+          <span class="rn-tree-label">{formatExplorerName(entry)}</span>
           <button
             type="button"
             class="rn-tree-overflow"

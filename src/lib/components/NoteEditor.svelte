@@ -32,7 +32,7 @@
   } from "$lib/collab/collab.svelte";
   import { startLiveCollabSession } from "$lib/collab/liveSession";
   import { Compartment, EditorState, Prec, StateEffect } from "@codemirror/state";
-  import { drawSelection, EditorView, keymap } from "@codemirror/view";
+  import { EditorView, keymap } from "@codemirror/view";
   import { createRiddlenoteAutocomplete } from "$lib/editor/autocomplete";
   import { createMarkdownFoldingExtension } from "$lib/editor/folding";
   import { createSyntaxHighlightExtension } from "$lib/editor/highlight";
@@ -1036,11 +1036,13 @@
         // here, in the editor's own (unlayered) theme.
         ".cm-scroller": {
           overflow: "visible",
+          boxSizing: "border-box",
+          padding: "0.5rem var(--rn-doc-pad-x) 48vh",
           fontFamily: "var(--rn-font-mono)",
           fontFeatureSettings: "var(--rn-font-feature-settings)",
         },
         ".cm-content": {
-          padding: "0 var(--rn-doc-pad-x)",
+          padding: "0",
           boxSizing: "border-box",
           caretColor: "var(--rn-caret-color, var(--rn-accent))",
           fontFeatureSettings: "var(--rn-font-feature-settings)",
@@ -1074,11 +1076,14 @@
         ".cm-cursor, .cm-dropCursor": {
           borderLeftColor: "var(--rn-caret-color, var(--rn-accent))",
         },
+        ".cm-content ::selection": {
+          backgroundColor: "color-mix(in srgb, var(--rn-accent) 32%, transparent)",
+        },
         ".cm-selectionBackground": {
-          backgroundColor: "color-mix(in srgb, var(--rn-accent) 22%, transparent)",
+          backgroundColor: "color-mix(in srgb, var(--rn-accent) 24%, transparent)",
         },
         "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
-          backgroundColor: "color-mix(in srgb, var(--rn-accent) 32%, transparent)",
+          backgroundColor: "color-mix(in srgb, var(--rn-accent) 35%, transparent)",
         },
         ".cm-vimMode .cm-fat-cursor": {
           backgroundColor: "color-mix(in srgb, var(--rn-caret-color, var(--rn-accent)) 65%, transparent)",
@@ -1535,7 +1540,6 @@
                 }),
               ]),
         createSyntaxHighlightExtension(),
-        drawSelection(),
         EditorView.lineWrapping,
         EditorView.domEventHandlers({
           paste: (event, view) => {

@@ -1,5 +1,6 @@
 import { Vim, vim } from "@replit/codemirror-vim";
 import type { Extension } from "@codemirror/state";
+import { drawSelection } from "@codemirror/view";
 import { pushPluginNotification } from "$lib/plugins/notifications.svelte";
 
 let exRegistered = false;
@@ -44,5 +45,5 @@ function ensureVimExCommands(): void {
 
 export function createVimExtension(): Extension {
   ensureVimExCommands();
-  return vim();
+  return [vim(), drawSelection()];
 }
