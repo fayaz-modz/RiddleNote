@@ -457,6 +457,220 @@ pub fn notify_local_rename(
     });
 }
 
+/// Pure state helper: replace `old_node_id` with `new_node_id` across `trusted_devices`
+/// and all shares (preserving permissions & role, tombstoning `old_node_id`).
+/// Returns the list of affected share IDs.
+pub fn apply_replace_peer_id_in_state(
+    state: &mut CollabFileState,
+    share_id: &str,
+    local_node_id: &str,
+    old_node_id: &str,
+    new_node_id: &str,
+    new_name: Option<&str>,
+    now: u64,
+) -> Result<Vec<String>, String> {
+    let old_id = old_node_id.trim();
+    let new_id = new_node_id.trim();
+    if old_id.is_empty() || new_id.is_empty() {
+        return Err("Both old and new device IDs are required".to_string());
+    }
+    if old_id == new_id {
+        return Err("New device ID is the same as the current device ID".to_string());
+    }
+    if new_id == local_node_id {
+        return Err("Cannot replace a peer with this device's own ID".to_string());
+    }
+
+    let prev_trusted = state
+        .trusted_devices
+        .iter()
+        .find(|d| d.node_id == old_id)
+        .cloned();
+    let preferred_name = new_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            prev_trusted
+                .as_ref()
+                .map(|d| d.name.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "Peer".to_string());
+    let preferred_avatar = prev_trusted
+        .as_ref()
+        .map(|d| d.avatar_id.clone())
+        .unwrap_or_default();
+
+    state.trusted_devices.retain(|d| d.node_id != old_id);
+    if !state.removed_trusted_devices.iter().any(|id| id == old_id) {
+        state.removed_trusted_devices.push(old_id.to_string());
+    }
+    clear_removed_trusted(state, new_id);
+    upsert_trusted_device(state, new_id, &preferred_name, &preferred_avatar);
+
+    let mut affected_share_ids = Vec::new();
+    for share in &mut state.shares {
+        let has_old_owner = share.owner_node_id == old_id;
+        let has_old_peer = share.peers.iter().any(|p| p.node_id == old_id);
+        if share.id != share_id && !has_old_owner && !has_old_peer {
+            continue;
+        }
+        affected_share_ids.push(share.id.clone());
+
+        if has_old_owner {
+            share.owner_node_id = new_id.to_string();
+        }
+
+        let mut preserved_role = "editor".to_string();
+        let mut preserved_paths = Vec::new();
+        let mut preserved_name = preferred_name.clone();
+        if let Some(old_peer) = share.peers.iter().find(|p| p.node_id == old_id) {
+            preserved_role = old_peer.role.clone();
+            preserved_paths = old_peer.allowed_paths.clone();
+            if new_name.map(str::trim).filter(|s| !s.is_empty()).is_none()
+                && !old_peer.name.trim().is_empty()
+            {
+                preserved_name = old_peer.name.clone();
+            }
+        }
+
+        share.peers.retain(|p| p.node_id != old_id);
+        share.removed_peers.retain(|t| t.node_id != new_id);
+        share.removed_peers.retain(|t| t.node_id != old_id);
+        share.removed_peers.push(RemovedPeerTombstone {
+            node_id: old_id.to_string(),
+            removed_at: now,
+            removed_by: local_node_id.to_string(),
+        });
+
+        if let Some(existing_new) = share.peers.iter_mut().find(|p| p.node_id == new_id) {
+            existing_new.name = preserved_name;
+            existing_new.role = preserved_role;
+            existing_new.allowed_paths = preserved_paths;
+            existing_new.updated_at = now;
+        } else {
+            share.peers.push(SharePeerPermission {
+                node_id: new_id.to_string(),
+                name: preserved_name,
+                role: preserved_role,
+                allowed_paths: preserved_paths,
+                added_by: local_node_id.to_string(),
+                updated_at: now,
+            });
+        }
+    }
+
+    if affected_share_ids.is_empty() {
+        return Err("Share not found".to_string());
+    }
+    Ok(affected_share_ids)
+}
+
+pub async fn collab_replace_peer_id(
+    host: Arc<dyn CollabHost>,
+    engine: &CollabEngine,
+    vault_path: String,
+    share_id: String,
+    old_node_id: String,
+    new_node_id: String,
+    new_name: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    let node = engine.ensure_node(&host).await?;
+    let clean_old = old_node_id.trim().to_string();
+    let clean_new = new_node_id.trim().to_string();
+    let peer_ep = clean_new
+        .parse::<EndpointId>()
+        .map_err(|e| format!("Invalid new device ID: {e}"))?;
+
+    let mut state = load_collab_file(&vault_path)?;
+    let affected_share_ids = apply_replace_peer_id_in_state(
+        &mut state,
+        &share_id,
+        &node.node_id_str,
+        &clean_old,
+        &clean_new,
+        new_name.as_deref(),
+        now_unix_secs(),
+    )?;
+    save_collab_file(&vault_path, &state)?;
+
+    for sid in affected_share_ids {
+        let Some(updated_share) = state.shares.iter().find(|s| s.id == sid).cloned() else {
+            continue;
+        };
+        {
+            let eng_t = engine.clone();
+            let host_t = host.clone();
+            let share_t = updated_share.clone();
+            crate::spawn(async move {
+                let _ = eng_t.ensure_topic_sender(&host_t, &share_t).await;
+            });
+        }
+
+        // Push a direct share offer to the newly scanned device ID so if it reinstalled
+        // fresh, it can immediately accept & rejoin without needing a separate invite link.
+        let offer = DirectShareOffer {
+            id: next_op_id("offer"),
+            share_id: updated_share.id.clone(),
+            share_name: updated_share.name.clone(),
+            scope: updated_share.scope.clone(),
+            target_path: updated_share.target_path.clone(),
+            topic_id: updated_share.topic_id.clone(),
+            owner_node_id: if updated_share.owner_node_id.is_empty() {
+                node.node_id_str.clone()
+            } else {
+                updated_share.owner_node_id.clone()
+            },
+            owner_name: if updated_share.owner_name.is_empty() {
+                engine.inner.local_device_name.read().await.clone()
+            } else {
+                updated_share.owner_name.clone()
+            },
+            owner_avatar_id: engine.inner.local_avatar_id.read().await.clone(),
+            share_media: updated_share.share_media,
+            status: "pending".to_string(),
+            created_at: now_unix_secs(),
+            namespace_id: updated_share.namespace_id.clone(),
+            doc_ticket: updated_share.doc_ticket.clone(),
+            owner_author_id: updated_share.owner_author_id.clone(),
+            peers: updated_share.peers.clone(),
+        };
+        let req = SyncWireRequest::ShareOffer {
+            offer: offer.clone(),
+        };
+        if CollabEngine::send_request_with_timeout(&node, peer_ep, &req, 6_000)
+            .await
+            .is_err()
+        {
+            engine
+                .inner
+                .pending_outgoing_offers
+                .lock()
+                .await
+                .insert((vault_path.clone(), sid.clone(), clean_new.clone()), offer);
+        }
+
+        // Gossip updated membership to all peers in the share so everyone gets the latest ID.
+        let eng_g = engine.clone();
+        let host_g = host.clone();
+        let vp_g = vault_path.clone();
+        let sid_g = sid.clone();
+        crate::spawn(async move {
+            let _ = eng_g.gossip_share_membership(&host_g, &vp_g, &sid_g).await;
+        });
+    }
+
+    let resp = engine
+        .state_response_full(&vault_path, &node.node_id_str)
+        .await?;
+    let _ = host.emit_event(
+        "collab-state-changed",
+        serde_json::to_value(resp.clone()).unwrap_or(serde_json::Value::Null),
+    );
+    Ok(resp)
+}
+
 /// Legacy v1 watcher hook (no-op: `rn-sync` v2 owns vault file & `.rdb` sync).
 pub fn notify_fs_change(_engine: &CollabEngine, _host: &Arc<dyn CollabHost>, _vault_path: &str) {}
 

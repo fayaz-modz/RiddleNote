@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use uuid::Uuid;
 
-use crate::baseline::{merge_json_three_way, merge_text_three_way, BaselineStore};
+use crate::baseline::{merge_json_three_way, merge_text_three_way, merge_text_without_baseline, BaselineStore};
 use crate::convergence::{
     reject_delete_version, resolve_entry_pair, resolve_path_clash, ContentResolution,
     LocationResolution, PathClashResolution, Side,
@@ -135,13 +135,7 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
         self.db.bump_epoch_enter_join_mode()?;
         self.db.reset_all_peer_cursors()?;
         let live = self.db.list_live_entries()?;
-        let count = live.len();
-        for mut e in live {
-            e.loc_vv = VersionVector::default();
-            e.content_vv = VersionVector::default();
-            self.db.upsert_entry(&e)?;
-        }
-        Ok(count)
+        Ok(live.len())
     }
 
     fn reconcile_crdt_docs_from_disk(&mut self) -> SyncResult<()> {
@@ -251,6 +245,20 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                 expected: cmd.base_generation,
                 actual: current_gen,
             });
+        }
+
+        let new_hash = hex::encode(blake3::hash(&cmd.bytes).as_bytes());
+        if let Some(ref e) = existing {
+            if !e.deleted && e.hash == new_hash && self.fs.exists(&clean_path) {
+                let ack = ClientWriteAck {
+                    file_id: e.file_id.clone(),
+                    generation: e.generation,
+                    hash: e.hash.clone(),
+                    deduplicated: true,
+                };
+                self.dedup_writes.insert(cmd.request_id, ack.clone());
+                return Ok(ack);
+            }
         }
 
         let kind = self.registry.classify_path(&clean_path);
@@ -583,11 +591,18 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                     .find(|e| casefold_key(&e.rel_path) == casefold_key(clean_path));
 
                 // Reinstall / re-join adoption: if the local entry at this path is an
-                // unadopted join-mode baseline (empty VVs), adopt the remote identity cleanly
+                // unadopted join-mode baseline (empty VVs) OR a local-only entry in join_mode
+                // (never synced with another replica), adopt the remote identity cleanly
                 // instead of treating it as a concurrent path clash or resurrecting a delete.
+                let in_join_mode = self.db.get_meta()?.join_mode;
                 if let Some(unadopted) = clash_target
                     .as_ref()
-                    .filter(|e| e.content_vv.is_empty() && e.loc_vv.is_empty())
+                    .filter(|e| {
+                        (e.content_vv.is_empty() && e.loc_vv.is_empty())
+                            || (in_join_mode
+                                && e.content_vv.0.keys().all(|k| k == replica_id)
+                                && e.loc_vv.0.keys().all(|k| k == replica_id))
+                    })
                     .cloned()
                 {
                     self.db.delete_entry(&unadopted.file_id)?;
@@ -1349,11 +1364,57 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                 adapter.seed_empty(&local.file_id, &rb)?
                             }
                         };
-                        // If both sides independently autosaved overlapping live-collab edits
-                        // from the same baseline, a 3-way merge against `.riddlenote/baselines/`
-                        // prevents Yjs from duplicating identical live-inserted lines.
                         let local_bytes_opt = self.fs.read(&active_path).ok();
                         let remote_bytes_opt = adapter.export_canonical_bytes(&remote_state).ok();
+
+                        // Fast path: identical content bytes with concurrent VVs — never re-merge
+                        // CRDT states or rewrite disk (prevents Yjs T+T duplication & ping-pong).
+                        if let (Some(lb), Some(rb)) = (&local_bytes_opt, &remote_bytes_opt) {
+                            if lb == rb {
+                                let canonical_state =
+                                    if (local.last_writer.as_str(), local.hash.as_str())
+                                        <= (remote.last_writer.as_str(), remote.hash.as_str())
+                                    {
+                                        local_state
+                                    } else {
+                                        remote_state
+                                    };
+                                let canonical_hash = hex::encode(blake3::hash(lb).as_bytes());
+                                local.rel_path = active_path.clone();
+                                local.name = active_path
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(&active_path)
+                                    .to_string();
+                                local.hash = canonical_hash.clone();
+                                local.loc_vv = merged_loc;
+                                local.content_vv = merged_content;
+                                if loc_changed {
+                                    local.local_seq = self.db.alloc_local_seq()?;
+                                }
+                                local.generation += 1;
+                                self.db.upsert_entry(&local)?;
+                                self.db.upsert_crdt_doc(&CrdtDocRecord {
+                                    file_id: local.file_id.clone(),
+                                    adapter_kind: adapter.kind().to_string(),
+                                    live_state: canonical_state.clone(),
+                                    last_written_state: canonical_state,
+                                    last_written_hash: canonical_hash.clone(),
+                                })?;
+                                self.record_baseline(
+                                    &active_path,
+                                    &local.file_id,
+                                    local.kind,
+                                    &canonical_hash,
+                                    Some(lb),
+                                );
+                                return Ok(());
+                            }
+                        }
+
+                        // If both sides independently autosaved overlapping edits, a line-level
+                        // 3-way merge against `.riddlenote/baselines/` (or LCS merge when no
+                        // baseline exists yet) prevents Yjs from concatenating both full texts.
                         let baseline_bytes = BaselineStore::lookup(&self.fs, &active_path)
                             .and_then(|(_, b)| b);
                         let merged_state = match (local.kind, local_bytes_opt, remote_bytes_opt, baseline_bytes) {
@@ -1363,8 +1424,6 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                     std::str::from_utf8(&rb),
                                     std::str::from_utf8(&bb),
                                 ) {
-                                    // Order inputs deterministically by (last_writer, hash) so
-                                    // every replica produces byte-for-byte identical merged output.
                                     let (first_s, second_s, anchor) =
                                         if (local.last_writer.as_str(), local.hash.as_str())
                                             <= (remote.last_writer.as_str(), remote.hash.as_str())
@@ -1374,6 +1433,30 @@ impl<F: Fs, C: Clock> VaultEngine<F, C> {
                                             (rs, ls, &remote_state)
                                         };
                                     let merged_str = merge_text_three_way(bs, first_s, second_s);
+                                    adapter.apply_external_edit(
+                                        anchor,
+                                        anchor,
+                                        fresh_external_client_id(),
+                                        merged_str.as_bytes(),
+                                    )?
+                                } else {
+                                    adapter.merge_states(&local_state, &remote_state)?
+                                }
+                            }
+                            (FileKind::CrdtText, Some(lb), Some(rb), None) => {
+                                if let (Ok(ls), Ok(rs)) = (
+                                    std::str::from_utf8(&lb),
+                                    std::str::from_utf8(&rb),
+                                ) {
+                                    let (first_s, second_s, anchor) =
+                                        if (local.last_writer.as_str(), local.hash.as_str())
+                                            <= (remote.last_writer.as_str(), remote.hash.as_str())
+                                        {
+                                            (ls, rs, &local_state)
+                                        } else {
+                                            (rs, ls, &remote_state)
+                                        };
+                                    let merged_str = merge_text_without_baseline(first_s, second_s);
                                     adapter.apply_external_edit(
                                         anchor,
                                         anchor,

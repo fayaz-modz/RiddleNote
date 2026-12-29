@@ -219,6 +219,100 @@ pub fn merge_text_three_way(base: &str, local: &str, remote: &str) -> String {
     out
 }
 
+/// Deterministic line-level merge when no common baseline is available.
+/// Uses the line-level LCS so identical/shared lines appear once instead of
+/// concatenating both full documents (`T + T`).
+pub fn merge_text_without_baseline(first: &str, second: &str) -> String {
+    if first == second {
+        return first.to_string();
+    }
+    if first.is_empty() {
+        return second.to_string();
+    }
+    if second.is_empty() {
+        return first.to_string();
+    }
+    let a = split_lines_keep_ending(first);
+    let b = split_lines_keep_ending(second);
+    // Guard against huge O(N*M) DP tables: strip common prefix/suffix first.
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (a.len() - prefix)
+        && suffix < (b.len() - prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut out = String::with_capacity(first.len().max(second.len()));
+    for line in &a[..prefix] {
+        out.push_str(line);
+    }
+
+    let mid_a = &a[prefix..a.len() - suffix];
+    let mid_b = &b[prefix..b.len() - suffix];
+
+    if mid_a.is_empty() {
+        for line in mid_b {
+            out.push_str(line);
+        }
+    } else if mid_b.is_empty() {
+        for line in mid_a {
+            out.push_str(line);
+        }
+    } else if mid_a.len().saturating_mul(mid_b.len()) <= 400_000 {
+        let n = mid_a.len();
+        let m = mid_b.len();
+        let mut dp = vec![vec![0usize; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                if mid_a[i] == mid_b[j] {
+                    dp[i][j] = dp[i + 1][j + 1] + 1;
+                } else {
+                    dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+                }
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if mid_a[i] == mid_b[j] {
+                out.push_str(mid_a[i]);
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                out.push_str(mid_a[i]);
+                i += 1;
+            } else {
+                out.push_str(mid_b[j]);
+                j += 1;
+            }
+        }
+        while i < n {
+            out.push_str(mid_a[i]);
+            i += 1;
+        }
+        while j < m {
+            out.push_str(mid_b[j]);
+            j += 1;
+        }
+    } else {
+        for line in mid_a {
+            out.push_str(line);
+        }
+        for line in mid_b {
+            out.push_str(line);
+        }
+    }
+
+    for line in &a[a.len() - suffix..] {
+        out.push_str(line);
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 struct LineHunk<'a> {
     base_start: usize,

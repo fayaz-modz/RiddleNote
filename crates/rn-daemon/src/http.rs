@@ -512,7 +512,9 @@ async fn write_file(
         .sync_v2
         .try_client_write(std::path::Path::new(&body.vault_path), &body.rel_path, bytes.clone())
     {
-        Some(res) => res?,
+        Some(res) => {
+            let _ = res?;
+        }
         None => {
             rn_core::vault::write_vault_binary_file(
                 body.vault_path.clone(),

@@ -326,6 +326,9 @@ impl CollabEngine {
             };
             if let Some(update_b64) = delta_b64_opt {
                 any_reconciled = true;
+                // Update only the local open editor; never re-broadcast sync/2 arrivals back
+                // over live gossip (other peers receive the canonical state via sync/2, and
+                // echoing a locally synthesized yrs diff causes save->sync->save duplication loops).
                 let _ = host.emit_event(
                     "collab-doc-update",
                     serde_json::json!({
@@ -335,15 +338,6 @@ impl CollabEngine {
                         "updateB64": update_b64,
                     }),
                 );
-                if !local_id.is_empty() {
-                    let msg = GossipMessage::DocUpdate {
-                        share_id: share.id.clone(),
-                        rel_path: share_rel,
-                        sender_id: local_id.clone(),
-                        update_b64,
-                    };
-                    self.broadcast_live_message(host, share, msg).await;
-                }
             }
         }
         any_reconciled
@@ -438,12 +432,17 @@ pub fn merge_share_membership(
             changed = true;
         }
 
-        // 1. Apply owner-issued removal tombstones.
+        // 1. Apply removal tombstones issued by the owner or an active editor
+        // (enables any device to rescan/replace a reinstalled peer's ID and gossip it).
         for tomb in remote_removed {
             if tomb.node_id.is_empty() || tomb.node_id == owner_id {
                 continue;
             }
-            let valid_issuer = from_owner || tomb.removed_by == owner_id;
+            let issuer_is_editor = share
+                .peers
+                .iter()
+                .any(|p| p.node_id == tomb.removed_by && p.role != "viewer");
+            let valid_issuer = from_owner || tomb.removed_by == owner_id || issuer_is_editor;
             if !valid_issuer {
                 continue;
             }

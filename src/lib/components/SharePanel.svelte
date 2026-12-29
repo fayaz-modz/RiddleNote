@@ -48,6 +48,7 @@
     parseInviteLink,
     pollCollabJoin,
     pushShareToPeer,
+    replacePeerId,
     removeTrustedDevice,
     requestCollabJoin,
     respondCollabJoin,
@@ -100,10 +101,12 @@
   let renamingDeviceId = $state<string | null>(null);
   let deviceAliasDraft = $state("");
   let expandedPeerId = $state<string | null>(null);
+  let replacingPeerId = $state<string | null>(null);
+  let replacePeerKey = $state("");
   let activeScanShareId = $state<string | null>(null);
 
   let scanning = $state(false);
-  let scanTarget = $state<"join" | "peer">("join");
+  let scanTarget = $state<"join" | "peer" | "replace">("join");
   let videoEl = $state<HTMLVideoElement | null>(null);
   let mediaStream: MediaStream | null = null;
   let scanRaf = 0;
@@ -251,7 +254,7 @@
 
   onDestroy(() => stopScanner());
 
-  async function startScanner(target: "join" | "peer" = "join") {
+  async function startScanner(target: "join" | "peer" | "replace" = "join") {
     errorText = "";
     scanTarget = target;
     try {
@@ -285,6 +288,13 @@
                   return;
                 }
               }
+              if (scanTarget === "replace" && replacingPeerId) {
+                const dev = parseDevicePayload(scanned);
+                const parsedId = dev?.nodeId || scanned;
+                replacePeerKey = parsedId;
+                void commitReplacePeerId(replacingPeerId, parsedId, dev?.name);
+                return;
+              }
               joinInput = scanned;
               void handleJoinRaw();
               return;
@@ -297,6 +307,38 @@
     } catch (err) {
       errorText = `Camera access denied or unavailable: ${String(err)}`;
       stopScanner();
+    }
+  }
+
+  async function commitReplacePeerId(
+    oldNodeId: string,
+    rawInput: string,
+    scannedName?: string
+  ) {
+    if (!activeShare) return;
+    errorText = "";
+    statusText = "";
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      errorText = "Paste a new device ID or scan its QR code.";
+      return;
+    }
+    const dev = parseDevicePayload(trimmed);
+    const nextNodeId = (dev?.nodeId || trimmed).trim();
+    const nextName = scannedName || dev?.name || undefined;
+    try {
+      await replacePeerId(
+        vaultPath,
+        activeShare.id,
+        oldNodeId,
+        nextNodeId,
+        nextName
+      );
+      replacingPeerId = null;
+      replacePeerKey = "";
+      statusText = "Device ID updated and synced to all members.";
+    } catch (err) {
+      errorText = String(err);
     }
   }
 
@@ -1061,6 +1103,23 @@
                 </div>
               </div>
               <div class="rn-row">
+                {#if peer.nodeId !== collabStore.localNodeId && (isOwner || activeShare.peers.some((p) => p.nodeId === collabStore.localNodeId && p.role !== "viewer"))}
+                  <Button
+                    title="Rescan or paste new Device ID for this device"
+                    onclick={() => {
+                      if (replacingPeerId === peer.nodeId) {
+                        replacingPeerId = null;
+                        replacePeerKey = "";
+                      } else {
+                        replacingPeerId = peer.nodeId;
+                        replacePeerKey = "";
+                      }
+                    }}
+                  >
+                    <QrCode size={14} />
+                    <span>Rescan ID</span>
+                  </Button>
+                {/if}
                 {#if isOwner && !isPeerOwner}
                   <Button
                     onclick={() =>
@@ -1095,6 +1154,40 @@
                 {/if}
               </div>
             </div>
+
+            {#if replacingPeerId === peer.nodeId}
+              <div class="rn-row" style="width: 100%; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.35rem;">
+                <Input
+                  bind:value={replacePeerKey}
+                  placeholder="Paste new device ID or scan QR"
+                  aria-label="New device ID"
+                />
+                <button
+                  type="button"
+                  class="rn-icon-btn"
+                  title="Scan new device QR code"
+                  aria-label="Scan new device QR code"
+                  onclick={() => void startScanner("replace")}
+                >
+                  <QrCode size={16} />
+                </button>
+                <Button
+                  class="rn-btn-neutral"
+                  data-rn-variant="neutral"
+                  onclick={() => void commitReplacePeerId(peer.nodeId, replacePeerKey)}
+                >
+                  Update ID
+                </Button>
+                <Button
+                  onclick={() => {
+                    replacingPeerId = null;
+                    replacePeerKey = "";
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+            {/if}
 
             {#if expandedPeerId === peer.nodeId}
               <div class="rn-perm-checklist">

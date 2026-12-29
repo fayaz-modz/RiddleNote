@@ -140,6 +140,7 @@ pub fn run() {
             commands::collab_debug_stats,
             commands::collab_push_share_to_peer,
             commands::collab_respond_share_offer,
+            commands::collab_replace_peer_id,
             commands::collab_remove_trusted_device,
             commands::collab_respond_delete_notice,
             commands::collab_restore_rejected_delete,

@@ -128,7 +128,9 @@ async fn call_tool(state: &DaemonState, user: &AuthUser, name: &str, args: &Json
                 .sync_v2
                 .try_client_write(std::path::Path::new(&vp), &rel, content.as_bytes().to_vec())
             {
-                Some(res) => res?,
+                Some(res) => {
+                    let _ = res?;
+                }
                 None => rn_core::vault::write_vault_file(vp.clone(), rel, content)?,
             }
             state.sync_v2.notify_fs_change(std::path::Path::new(&vp));

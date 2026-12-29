@@ -271,3 +271,114 @@ fn merge_offline_with_live_preserves_both_offline_and_live_edits_without_resurre
         "shared lines must not be duplicated"
     );
 }
+
+#[test]
+fn replace_peer_id_updates_share_and_gossips_to_all_peers() {
+    use rn_core::collab::{
+        apply_replace_peer_id_in_state, merge_share_membership, CollabFileState,
+        SharePeerPermission, TrustedDevice,
+    };
+
+    let owner_id = "owner-node-aaa";
+    let editor_id = "editor-node-bbb";
+    let old_phone_id = "phone-node-old-ccc";
+    let new_phone_id = "phone-node-new-ddd";
+
+    let mut share_on_editor = make_share("share-rescan-1", "Main Vault", owner_id);
+    share_on_editor.peers = vec![
+        SharePeerPermission {
+            node_id: editor_id.to_string(),
+            name: "Laptop".to_string(),
+            role: "editor".to_string(),
+            allowed_paths: Vec::new(),
+            added_by: owner_id.to_string(),
+            updated_at: 100,
+        },
+        SharePeerPermission {
+            node_id: old_phone_id.to_string(),
+            name: "Phone".to_string(),
+            role: "editor".to_string(),
+            allowed_paths: vec!["notes".to_string()],
+            added_by: owner_id.to_string(),
+            updated_at: 100,
+        },
+    ];
+
+    let mut editor_state = CollabFileState {
+        shares: vec![share_on_editor.clone()],
+        trusted_devices: vec![
+            TrustedDevice {
+                node_id: owner_id.to_string(),
+                name: "Desktop".to_string(),
+                avatar_id: String::new(),
+                trusted_at: 100,
+            },
+            TrustedDevice {
+                node_id: old_phone_id.to_string(),
+                name: "Phone".to_string(),
+                avatar_id: "orbit-02".to_string(),
+                trusted_at: 100,
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Owner starts with the exact same share before the rescan happens on Laptop (editor).
+    let mut owner_state = CollabFileState {
+        shares: vec![share_on_editor],
+        ..Default::default()
+    };
+
+    // Laptop rescans Phone's new ID after Phone reinstalled.
+    let affected = apply_replace_peer_id_in_state(
+        &mut editor_state,
+        "share-rescan-1",
+        editor_id,
+        old_phone_id,
+        new_phone_id,
+        None,
+        250,
+    )
+    .expect("replace peer id");
+    assert_eq!(affected, vec!["share-rescan-1".to_string()]);
+
+    let updated_editor_share = &editor_state.shares[0];
+    assert!(
+        !updated_editor_share.peers.iter().any(|p| p.node_id == old_phone_id),
+        "old phone ID must be removed from share.peers"
+    );
+    let new_peer = updated_editor_share
+        .peers
+        .iter()
+        .find(|p| p.node_id == new_phone_id)
+        .expect("new phone ID must be present");
+    assert_eq!(new_peer.name, "Phone");
+    assert_eq!(new_peer.role, "editor");
+    assert_eq!(new_peer.allowed_paths, vec!["notes".to_string()]);
+    assert!(updated_editor_share
+        .removed_peers
+        .iter()
+        .any(|t| t.node_id == old_phone_id && t.removed_by == editor_id));
+
+    // Gossip membership from Laptop (editor) to Desktop (owner): Desktop must also adopt
+    // the new phone ID and prune the old dead ID!
+    let changed = merge_share_membership(
+        &mut owner_state,
+        "share-rescan-1",
+        editor_id,
+        owner_id,
+        "Desktop",
+        &updated_editor_share.peers,
+        &updated_editor_share.removed_peers,
+    );
+    assert!(changed, "owner state should update from editor's rescan gossip");
+    let owner_share = &owner_state.shares[0];
+    assert!(
+        !owner_share.peers.iter().any(|p| p.node_id == old_phone_id),
+        "owner must drop old tombstoned phone ID"
+    );
+    assert!(
+        owner_share.peers.iter().any(|p| p.node_id == new_phone_id),
+        "owner must adopt new phone ID"
+    );
+}

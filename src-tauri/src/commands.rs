@@ -319,10 +319,15 @@ pub fn write_vault_file(
             .state::<rn_daemon::SyncV2Registry>()
             .try_client_write(std::path::Path::new(&vault_path), clean, content.as_bytes().to_vec())
         {
-            if res.is_ok() {
-                schedule_debounced_v2_sync(&app);
-            }
-            return res;
+            return match res {
+                Ok(changed) => {
+                    if changed {
+                        schedule_debounced_v2_sync(&app);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
         }
     }
     let res = rn_core::vault::write_vault_file(vault_path, rel_path, content);
@@ -346,10 +351,15 @@ pub fn write_vault_binary_file(
             .state::<rn_daemon::SyncV2Registry>()
             .try_client_write(std::path::Path::new(&vault_path), clean, data.clone())
         {
-            if res.is_ok() {
-                schedule_debounced_v2_sync(&app);
-            }
-            return res;
+            return match res {
+                Ok(changed) => {
+                    if changed {
+                        schedule_debounced_v2_sync(&app);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
         }
     }
     let res = rn_core::vault::write_vault_binary_file(vault_path, rel_path, data);
@@ -733,6 +743,33 @@ pub async fn collab_respond_share_offer(
     supersede_share_ids: Option<Vec<String>>,
 ) -> Result<CollabStateResponse, String> {
     rn_core::collab::collab_respond_share_offer(collab_host(&app), &engine, vault_path, offer_id, accept, local_path, supersede_share_ids).await
+}
+
+#[tauri::command]
+pub async fn collab_replace_peer_id(
+    app: AppHandle,
+    engine: State<'_, CollabEngine>,
+    vault_path: String,
+    share_id: String,
+    old_node_id: String,
+    new_node_id: String,
+    new_name: Option<String>,
+) -> Result<CollabStateResponse, String> {
+    let resp = rn_core::collab::collab_replace_peer_id(
+        collab_host(&app),
+        &engine,
+        vault_path.clone(),
+        share_id,
+        old_node_id,
+        new_node_id,
+        new_name,
+    )
+    .await?;
+    if let Ok(host) = open_sync_v2_host(&app, &vault_path).await {
+        host.refresh_peer_access_from_collab();
+        schedule_v2_sync_after(&app, 100, false, "peer_id_replaced");
+    }
+    Ok(resp)
 }
 
 #[tauri::command]

@@ -4,6 +4,7 @@ import {
   collabJoinStatus,
   collabMountShare,
   collabPushShareToPeer,
+  collabReplacePeerId,
   collabRemoveTrustedDevice,
   collabRequestJoin,
   collabRespondDeleteNotice,
@@ -296,6 +297,24 @@ export async function respondShareOffer(
     accept,
     localPath,
     supersedeShareIds
+  );
+  applyState(res);
+  return res;
+}
+
+export async function replacePeerId(
+  vaultPath: string,
+  shareId: string,
+  oldNodeId: string,
+  newNodeId: string,
+  newName?: string
+) {
+  const res = await collabReplacePeerId(
+    vaultPath,
+    shareId,
+    oldNodeId,
+    newNodeId,
+    newName
   );
   applyState(res);
   return res;

@@ -204,6 +204,22 @@ export async function collabRespondShareOffer(
   });
 }
 
+export async function collabReplacePeerId(
+  vaultPath: string,
+  shareId: string,
+  oldNodeId: string,
+  newNodeId: string,
+  newName?: string
+) {
+  return invoke<CollabStateResponse>("collab_replace_peer_id", {
+    vaultPath,
+    shareId,
+    oldNodeId,
+    newNodeId,
+    newName: newName ?? null,
+  });
+}
+
 export async function collabRemoveTrustedDevice(
   vaultPath: string,
   peerNodeId: string

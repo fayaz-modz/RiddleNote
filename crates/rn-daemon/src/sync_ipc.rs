@@ -371,7 +371,7 @@ impl LiveVaultHost {
 
     /// Write a vault file serially through `VaultEngine::client_write` (6-step journaled
     /// `safe_write` + CRDT update) using the current live generation.
-    pub fn client_write_latest(&self, rel_path: &str, bytes: Vec<u8>) -> Result<(), String> {
+    pub fn client_write_latest(&self, rel_path: &str, bytes: Vec<u8>) -> Result<bool, String> {
         let mut eng = self
             .engine
             .lock()
@@ -385,14 +385,15 @@ impl LiveVaultHost {
         static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let req_id = format!("tauri-write-{}-{seq}", crate::now_ms());
-        eng.client_write(ClientWriteCmd {
-            request_id: req_id,
-            rel_path: rel_path.to_string(),
-            base_generation,
-            bytes,
-        })
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        let ack = eng
+            .client_write(ClientWriteCmd {
+                request_id: req_id,
+                rel_path: rel_path.to_string(),
+                base_generation,
+                bytes,
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(!ack.deduplicated)
     }
 
     /// Reconcile `db_sync_state` in `index.db` against every live `.rdb` file on disk
@@ -732,7 +733,7 @@ impl SyncV2Registry {
         vault_root: &Path,
         rel_path: &str,
         bytes: Vec<u8>,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<bool, String>> {
         let key = Self::key(vault_root);
         let host = self.hosts.try_lock().ok()?.get(&key)?.clone();
         Some(host.client_write_latest(rel_path, bytes))
