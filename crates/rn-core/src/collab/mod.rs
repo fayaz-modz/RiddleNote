@@ -208,7 +208,149 @@ impl CollabEngine {
         Ok(changed)
     }
 
-    /// Gossip membership for a share with all other known peers (best-effort, skips offline peers).
+    /// Register a vault path with `CollabEngine` so multi-vault `sync/1` and live collab
+    /// messages can route by `share_id` even when the vault is not `active_vault`.
+    pub async fn register_vault(&self, vault_path: &str) {
+        let trimmed = vault_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.inner
+            .known_vaults
+            .write()
+            .await
+            .insert(trimmed.to_string());
+    }
+
+    /// Resolve which open/known vault owns `share_id`, preferring `active_vault` first
+    /// and falling back to all registered vaults so secondary vaults never drop live
+    /// collab or membership frames.
+    pub async fn resolve_vault_for_share(&self, share_id: &str) -> Option<String> {
+        let active = self.inner.active_vault.read().await.clone();
+        if let Some(ref vp) = active {
+            if let Ok(st) = load_collab_file(vp) {
+                if st.shares.iter().any(|s| s.id == share_id) {
+                    return Some(vp.clone());
+                }
+            }
+        }
+        let known: Vec<String> = self
+            .inner
+            .known_vaults
+            .read()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        for vp in known {
+            if active.as_deref() == Some(vp.as_str()) {
+                continue;
+            }
+            if let Ok(st) = load_collab_file(&vp) {
+                if st.shares.iter().any(|s| s.id == share_id) {
+                    return Some(vp);
+                }
+            }
+        }
+        active
+    }
+
+    /// Bridge a `sync/2` disk update into any open live collab `yrs::Doc` for `vault_rel_path`.
+    /// Strictly idempotent: if the open `yrs::Doc` already matches disk bytes (or its
+    /// `last_disk_hash` already matches), this is a zero-op so live collab + sync/2 never
+    /// double-apply or echo each other. When an offline peer's edits arrive via `sync/2`,
+    /// this diffs them into the live `yrs::Doc` and emits `collab-doc-update` so active
+    /// editors converge without overwriting the offline peer's work.
+    pub async fn reconcile_synced_file(
+        &self,
+        host: &Arc<dyn host::CollabHost>,
+        vault_path: &str,
+        vault_rel_path: &str,
+    ) -> bool {
+        let clean_p = clean_rel(vault_rel_path);
+        if clean_p.is_empty()
+            || clean_p.ends_with(".rdb")
+            || is_json_rel_path(&clean_p)
+        {
+            return false;
+        }
+        let Ok(state) = load_collab_file(vault_path) else {
+            return false;
+        };
+        let local_id = {
+            let guard = self.inner.node.lock().await;
+            guard
+                .as_ref()
+                .map(|n| n.node_id_str.clone())
+                .unwrap_or_default()
+        };
+        let abs = std::path::Path::new(vault_path).join(&clean_p);
+        let Ok(disk_content) = std::fs::read_to_string(&abs) else {
+            return false;
+        };
+        let disk_hash = blake3::hash(disk_content.as_bytes()).to_hex().to_string();
+
+        let mut any_reconciled = false;
+        for share in &state.shares {
+            let Some(share_rel) = vault_rel_to_share_rel(share, &local_id, &clean_p) else {
+                continue;
+            };
+            let key = (vault_path.to_string(), share.id.clone(), share_rel.clone());
+            let delta_b64_opt = {
+                use yrs::updates::encoder::Encode;
+                use yrs::{ReadTxn, Transact};
+                let mut reg = self.inner.doc_registry.lock().await;
+                let Some(doc) = reg.get(&key) else {
+                    continue;
+                };
+                if reg.last_disk_hash(&key).as_deref() == Some(disk_hash.as_str()) {
+                    continue;
+                }
+                let existing = crdt::doc_text(&doc);
+                if existing == disk_content {
+                    reg.ack_disk_snapshot(&key, &local_id, &disk_content);
+                    continue;
+                }
+                let before_sv = doc.transact().state_vector();
+                let changed = crdt::apply_text_diff(&doc, &disk_content);
+                reg.ack_disk_snapshot(&key, &local_id, &disk_content);
+                if !changed {
+                    continue;
+                }
+                let delta = doc.transact().encode_diff_v1(&before_sv);
+                if delta.is_empty() {
+                    None
+                } else {
+                    Some(BASE64.encode(delta))
+                }
+            };
+            if let Some(update_b64) = delta_b64_opt {
+                any_reconciled = true;
+                let _ = host.emit_event(
+                    "collab-doc-update",
+                    serde_json::json!({
+                        "shareId": share.id,
+                        "relPath": share_rel,
+                        "senderId": "sync-v2",
+                        "updateB64": update_b64,
+                    }),
+                );
+                if !local_id.is_empty() {
+                    let msg = GossipMessage::DocUpdate {
+                        share_id: share.id.clone(),
+                        rel_path: share_rel,
+                        sender_id: local_id.clone(),
+                        update_b64,
+                    };
+                    self.broadcast_live_message(host, share, msg).await;
+                }
+            }
+        }
+        any_reconciled
+    }
+
+    /// Gossip membership for a share with all other known peers concurrently
+    /// (best-effort, skips offline peers without sequential timeout stalls).
     /// Returns the count of peers whose response updated local `collab.json`.
     pub async fn gossip_share_membership(
         &self,
@@ -222,15 +364,30 @@ impl CollabEngine {
             return Ok(0);
         };
         let targets = share_peer_set(&share, &node.node_id_str);
-        let mut updates = 0usize;
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut join_set = tokio::task::JoinSet::new();
         for peer_id in targets {
-            if let Ok(changed) = self
-                .sync_membership_with_peer(host, vault_path, share_id, &peer_id)
-                .await
-            {
-                if changed {
-                    updates += 1;
-                }
+            let eng = self.clone();
+            let host_c = host.clone();
+            let vp = vault_path.to_string();
+            let sid = share_id.to_string();
+            join_set.spawn(async move {
+                matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        eng.sync_membership_with_peer(&host_c, &vp, &sid, &peer_id),
+                    )
+                    .await,
+                    Ok(Ok(true))
+                )
+            });
+        }
+        let mut updates = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if matches!(res, Ok(true)) {
+                updates += 1;
             }
         }
         Ok(updates)
@@ -396,6 +553,7 @@ pub(crate) struct CollabEngineInner {
     pub share_sync_locks: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     pub sync_status: Mutex<SyncStatusPayload>,
     pub active_vault: RwLock<Option<String>>,
+    pub known_vaults: RwLock<HashSet<String>>,
     pub local_device_name: RwLock<String>,
     pub local_avatar_id: RwLock<String>,
     pub presence: Mutex<HashMap<String, String>>,
@@ -434,6 +592,7 @@ impl Default for CollabEngineInner {
                 message: String::new(),
             }),
             active_vault: RwLock::new(None),
+            known_vaults: RwLock::new(HashSet::new()),
             local_device_name: RwLock::new("My Device".to_string()),
             local_avatar_id: RwLock::new("orbit-01".to_string()),
             presence: Mutex::new(HashMap::new()),

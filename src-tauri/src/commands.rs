@@ -201,6 +201,53 @@ pub fn read_vault_binary_data_url(vault_path: String, rel_path: String) -> Resul
     rn_core::vault::read_vault_binary_data_url(vault_path, rel_path)
 }
 
+fn offline_peer_backoff_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn mark_peer_sync_reachable(peer_id: &str) {
+    if let Ok(mut guard) = offline_peer_backoff_map().lock() {
+        guard.remove(peer_id);
+    }
+}
+
+fn clear_all_offline_peer_backoffs() {
+    if let Ok(mut guard) = offline_peer_backoff_map().lock() {
+        guard.clear();
+    }
+}
+
+fn mark_peer_sync_offline(peer_id: &str) {
+    if let Ok(mut guard) = offline_peer_backoff_map().lock() {
+        let next_streak = guard
+            .get(peer_id)
+            .map(|(_, streak)| streak.saturating_add(1).min(4))
+            .unwrap_or(1);
+        guard.insert(peer_id.to_string(), (std::time::Instant::now(), next_streak));
+    }
+}
+
+fn should_skip_hot_dial(peer_id: &str) -> bool {
+    let Ok(guard) = offline_peer_backoff_map().lock() else {
+        return false;
+    };
+    let Some((since, streak)) = guard.get(peer_id) else {
+        return false;
+    };
+    // Exponential cooldown for hot delta pushes: 15s -> 30s -> 60s (capped at 60s).
+    // Full passes (Sync Now, startup, reconnect, Android wake) always bypass this.
+    let cooldown_secs = match streak {
+        0 | 1 => 15,
+        2 => 30,
+        _ => 60,
+    };
+    since.elapsed() < std::time::Duration::from_secs(cooldown_secs)
+}
+
 fn schedule_v2_sync_after(app: &AppHandle, delay_ms: u64, rescan: bool, reason: &'static str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -1447,6 +1494,11 @@ fn handle_bg_event(app: &AppHandle, event: &str, payload: &JsonValue) {
             });
         }
         "collab-peer-reconnected" => {
+            if let Some(pid) = payload.get("peerId").and_then(|v| v.as_str()) {
+                mark_peer_sync_reachable(pid);
+            } else {
+                clear_all_offline_peer_backoffs();
+            }
             schedule_v2_sync_after(app, 200, false, "peer_reconnected");
         }
         "bg-window-end" => {
@@ -1605,6 +1657,7 @@ async fn open_sync_v2_host(
             shared_ep,
         )
         .await?;
+    collab_engine.register_vault(vault_path).await;
     collab_engine.register_sync_v2_handler(registry.accept_connection_fn());
     let app_for_db = app.clone();
     let vp_for_db = vault_path.to_string();
@@ -1619,16 +1672,29 @@ async fn open_sync_v2_host(
     }));
     let app_for_files = app.clone();
     let vp_for_files = vault_path.trim_end_matches('/').to_string();
+    let vp_raw_for_files = vault_path.to_string();
     host.node.set_on_files_applied(Arc::new(move |rel_paths: Vec<String>| {
         let abs_paths: Vec<String> = rel_paths
-            .into_iter()
+            .iter()
             .map(|r| format!("{vp_for_files}/{r}"))
             .collect();
         let _ = app_for_files.emit("vault-fs-changed", abs_paths);
+        // Bridge durable sync/2 updates into any open live collab yrs::Doc (idempotent;
+        // zero-op when disk already matches live doc, merges offline peer edits cleanly).
+        let app_c = app_for_files.clone();
+        let vp_c = vp_raw_for_files.clone();
+        tauri::async_runtime::spawn(async move {
+            let eng = engine_of(&app_c);
+            let ch = collab_host(&app_c);
+            for rel in rel_paths {
+                let _ = eng.reconcile_synced_file(&ch, &vp_c, &rel).await;
+            }
+        });
     }));
     let app_for_peer = app.clone();
     let vp_for_peer = vault_path.to_string();
     host.node.set_on_peer_activity(Arc::new(move |peer_id: &str| {
+        mark_peer_sync_reachable(peer_id);
         let app_c = app_for_peer.clone();
         let vp_c = vp_for_peer.clone();
         let pid = peer_id.to_string();
@@ -1878,24 +1944,35 @@ pub(crate) async fn run_sync_v2_pass(
             format!("Syncing {total_peers} peer(s)…"),
         );
     }
+    let is_hot_delta = !do_rescan && !do_gossip;
+    let peer_timeout = if is_hot_delta {
+        std::time::Duration::from_secs(4)
+    } else {
+        std::time::Duration::from_secs(12)
+    };
     let mut join_set = tokio::task::JoinSet::new();
     for (peer_id, share_id) in targets.iter().cloned() {
+        if is_hot_delta && should_skip_hot_dial(&peer_id) {
+            offline_peers += 1;
+            continue;
+        }
         let host_c = host.clone();
         join_set.spawn(async move {
             let short_id: String = peer_id.chars().take(8).collect();
             let res = tokio::time::timeout(
-                std::time::Duration::from_secs(12),
+                peer_timeout,
                 host_c.sync_peer(&peer_id, &share_id),
             )
             .await;
-            (short_id, res)
+            (peer_id, short_id, res)
         });
     }
-    let mut completed_peers = 0usize;
+    let mut completed_peers = offline_peers;
     while let Some(joined) = join_set.join_next().await {
         completed_peers += 1;
         match joined {
-            Ok((_, Ok(Ok(stats)))) => {
+            Ok((peer_id, _, Ok(Ok(stats)))) => {
+                mark_peer_sync_reachable(&peer_id);
                 synced_peers += 1;
                 fetched_blobs += stats.fetched_blobs;
                 db_ops_applied += stats.db_ops_applied;
@@ -1909,14 +1986,18 @@ pub(crate) async fn run_sync_v2_pass(
                     ),
                 );
             }
-            Ok((short_id, Ok(Err(e)))) => {
+            Ok((peer_id, short_id, Ok(Err(e)))) => {
                 if e.contains("timed out") || e.contains("connect failed") {
+                    mark_peer_sync_offline(&peer_id);
                     offline_peers += 1;
                 } else {
                     errors.push(format!("{short_id}: {e}"));
                 }
             }
-            Ok((_short_id, Err(_))) => offline_peers += 1,
+            Ok((peer_id, _short_id, Err(_))) => {
+                mark_peer_sync_offline(&peer_id);
+                offline_peers += 1;
+            }
             Err(e) => errors.push(format!("sync task error: {e}")),
         }
     }

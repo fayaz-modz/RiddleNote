@@ -671,19 +671,29 @@ pub async fn collab_open_doc(
                 .map(|d| d.transact().state_vector().encode_v1())
                 .unwrap_or_else(|| StateVector::default().encode_v1())
         };
+        engine.register_vault(&vault_path).await;
         let req = SyncWireRequest::CollabDocSync {
             share_id: share_id.clone(),
             rel_path: clean_p.clone(),
             state_vector_b64: BASE64.encode(my_sv),
         };
+        let mut doc_sync_set = tokio::task::JoinSet::new();
         for peer in peers {
-            if let Ok(SyncWireResponse::CollabDocState {
+            let eng_c = engine.clone();
+            let node_c = node.clone();
+            let req_c = req.clone();
+            doc_sync_set.spawn(async move {
+                eng_c
+                    .send_request_with_timeout_pooled(&node_c, peer, &req_c, 3_000)
+                    .await
+            });
+        }
+        while let Some(joined) = doc_sync_set.join_next().await {
+            if let Ok(Ok(SyncWireResponse::CollabDocState {
                 has_doc: true,
                 update_b64,
                 ..
-            }) = engine
-                .send_request_with_timeout_pooled(&node, peer, &req, 4_000)
-                .await
+            })) = joined
             {
                 peer_had_doc = true;
                 if let Ok(bytes) = BASE64.decode(&update_b64) {
@@ -717,16 +727,13 @@ pub async fn collab_open_doc(
     if !applied_remote && !peer_had_doc {
         if crdt::doc_is_empty_sv(&doc) && !seed_content.is_empty() && !is_json_rel_path(&clean_p) {
             if crdt::seed_doc_if_empty(&doc, &share_id, &clean_p, &seed_content) {
-                engine
-                    .inner
-                    .doc_registry
-                    .lock()
-                    .await
-                    .mark_dirty(&key, &node.node_id_str);
+                let mut reg = engine.inner.doc_registry.lock().await;
+                reg.ack_disk_snapshot(&key, &node.node_id_str, &seed_content);
+                reg.mark_dirty(&key, &node.node_id_str);
             }
         } else if has_local && !is_dirty && !is_json_rel_path(&clean_p) {
             let existing_str = crdt::doc_text(&doc);
-            let disk_hash = hex::encode(blake3::hash(seed_content.as_bytes()).as_bytes());
+            let disk_hash = blake3::hash(seed_content.as_bytes()).to_hex().to_string();
             let prev_hash = engine
                 .inner
                 .doc_registry
@@ -737,9 +744,55 @@ pub async fn collab_open_doc(
             if existing_str != seed_content && (prev_hash.is_empty() || prev_hash != disk_hash) {
                 crdt::apply_text_diff(&doc, &seed_content);
                 let mut reg = engine.inner.doc_registry.lock().await;
-                reg.ack_disk_hash(&key, &node.node_id_str, disk_hash);
+                reg.ack_disk_snapshot(&key, &node.node_id_str, &seed_content);
                 reg.mark_dirty(&key, &node.node_id_str);
             }
+        }
+    } else if !seed_content.is_empty() && !is_json_rel_path(&clean_p) {
+        // Peer supplied live Yrs state. Only merge local `seed_content` if this device
+        // genuinely modified the file offline since its last synced disk snapshot (proving
+        // real offline edits rather than stale unedited disk bytes).
+        let existing_str = crdt::doc_text(&doc);
+        let disk_hash = blake3::hash(seed_content.as_bytes()).to_hex().to_string();
+        let (prev_hash, prev_text) = {
+            let reg = engine.inner.doc_registry.lock().await;
+            (
+                reg.last_disk_hash(&key).unwrap_or_default(),
+                reg.last_disk_text(&key),
+            )
+        };
+        if existing_str != seed_content && !prev_hash.is_empty() && prev_hash != disk_hash {
+            let merged = merge_offline_with_live(
+                prev_text.as_deref().unwrap_or(""),
+                &existing_str,
+                &seed_content,
+            );
+            if merged != existing_str {
+                use yrs::updates::encoder::Encode;
+                let before_sv = doc.transact().state_vector();
+                if crdt::apply_text_diff(&doc, &merged) {
+                    let delta = doc.transact().encode_diff_v1(&before_sv);
+                    {
+                        let mut reg = engine.inner.doc_registry.lock().await;
+                        reg.ack_disk_snapshot(&key, &node.node_id_str, &merged);
+                        reg.mark_dirty(&key, &node.node_id_str);
+                    }
+                    if let Some(ref s) = share {
+                        if !delta.is_empty() {
+                            let msg = GossipMessage::DocUpdate {
+                                share_id: share_id.clone(),
+                                rel_path: clean_p.clone(),
+                                sender_id: node.node_id_str.clone(),
+                                update_b64: BASE64.encode(delta),
+                            };
+                            engine.broadcast_live_message(&host, s, msg).await;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut reg = engine.inner.doc_registry.lock().await;
+            reg.ack_disk_snapshot(&key, &node.node_id_str, &existing_str);
         }
     }
 
@@ -1209,4 +1262,30 @@ pub async fn collab_sync_now(
     );
     let _ = host.emit_event("collab-sync-result", serde_json::to_value(local_res.clone()).unwrap_or(serde_json::Value::Null));
     Ok(local_res)
+}
+
+/// Line-level 3-way merge for recovering local offline edits into an active live collab
+/// document without clobbering either peer's work. Preserves live additions/edits and
+/// appends or splices non-overlapping offline additions cleanly.
+pub fn merge_offline_with_live(base: &str, live: &str, local_offline: &str) -> String {
+    if local_offline == base || local_offline == live {
+        return live.to_string();
+    }
+    if live == base {
+        return local_offline.to_string();
+    }
+    let base_lines: std::collections::HashSet<&str> = base.lines().collect();
+    let live_lines: Vec<&str> = live.lines().collect();
+    let live_set: std::collections::HashSet<&str> = live_lines.iter().copied().collect();
+    let mut out: Vec<String> = live_lines.into_iter().map(|l| l.to_string()).collect();
+    for line in local_offline.lines() {
+        if !base_lines.contains(line) && !live_set.contains(line) {
+            out.push(line.to_string());
+        }
+    }
+    let mut joined = out.join("\n");
+    if (live.ends_with('\n') || local_offline.ends_with('\n')) && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }

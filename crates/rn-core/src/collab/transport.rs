@@ -802,7 +802,15 @@ impl CollabEngine {
             let guard = self.inner.node.lock().await;
             guard.as_ref().map(|n| n.node_id_str.clone()).unwrap_or_default()
         };
-        let vault_path = self.inner.active_vault.read().await.clone();
+        let msg_share_id = match &msg {
+            GossipMessage::DocUpdate { share_id, .. }
+            | GossipMessage::Awareness { share_id, .. }
+            | GossipMessage::LivePreview { share_id, .. }
+            | GossipMessage::Presence { share_id, .. }
+            | GossipMessage::DbOps { share_id, .. }
+            | GossipMessage::DbCursor { share_id, .. } => share_id.as_str(),
+        };
+        let vault_path = self.resolve_vault_for_share(msg_share_id).await;
 
         match msg {
             GossipMessage::DocUpdate {

@@ -37,7 +37,7 @@ impl CollabEngine {
                 rel_path,
                 state_vector_b64,
             } => {
-                let Some(vp) = vault_opt else {
+                let Some(vp) = self.resolve_vault_for_share(&share_id).await else {
                     return SyncWireResponse::CollabDocState {
                         has_doc: false,
                         update_b64: String::new(),
@@ -103,7 +103,7 @@ impl CollabEngine {
                 if requester_node_id != remote_peer {
                     return SyncWireResponse::JoinRejected;
                 }
-                let Some(vp) = vault_opt else {
+                let Some(vp) = self.resolve_vault_for_share(&share_id).await else {
                     return SyncWireResponse::JoinRejected;
                 };
                 let Ok(mut state) = load_collab_file(&vp) else {
@@ -523,7 +523,7 @@ impl CollabEngine {
                         message: "Mismatched membership sender".to_string(),
                     };
                 }
-                let Some(vp) = vault_opt else {
+                let Some(vp) = self.resolve_vault_for_share(&share_id).await else {
                     return SyncWireResponse::Error {
                         message: "No active vault".to_string(),
                     };
@@ -566,7 +566,7 @@ impl CollabEngine {
             }
             SyncWireRequest::DeleteAck { .. } => SyncWireResponse::DeleteAckOk,
             SyncWireRequest::SyncTrigger { share_id } => {
-                let Some(vp) = vault_opt else {
+                let Some(vp) = self.resolve_vault_for_share(&share_id).await else {
                     return SyncWireResponse::SyncAck {
                         ok: false,
                         errors: vec!["No active vault".to_string()],
