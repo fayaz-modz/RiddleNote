@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RiddleNote Daemon — Dashboard</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #101012; --panel: #1a1a1d; --panel2: #222227; --border: #2e2e34;
+    --text: #e8e8ea; --muted: #9a9aa3; --accent: #7aa2f7;
+    --ok: #4caf7d; --warn: #e0a458; --err: #e0605f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header.top { display: flex; align-items: center; gap: 12px; padding: 12px 20px;
+    border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  header.top h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  header.top .sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--err); flex: none; }
+  .dot.live { background: var(--ok); box-shadow: 0 0 0 3px rgba(76,175,125,.18); }
+  .spacer { flex: 1; }
+  main { padding: 18px 20px 40px; max-width: 1180px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+  .card .value { font-size: 20px; font-weight: 600; margin-top: 2px; }
+  .card .hint { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
+  .panel h2 { font-size: 13px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .issues-ok { color: var(--ok); }
+  .issue-item { padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .issue-item:last-child { border-bottom: 0; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  select, input[type="search"], input[type="password"], input[type="text"] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px; font-size: 13px; }
+  input[type="search"] { flex: 1; min-width: 160px; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #10131c; border-color: transparent; font-weight: 600; }
+  button.danger:hover { border-color: var(--err); color: var(--err); }
+  label.check { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; cursor: pointer; }
+  table.logs { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.logs th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  table.logs td { padding: 5px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.logs tr:last-child td { border-bottom: 0; }
+  .mono, td.time { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  td.time { color: var(--muted); white-space: nowrap; }
+  .badge { display: inline-block; min-width: 44px; text-align: center; padding: 1px 7px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+  .badge.info { background: rgba(122,162,247,.16); color: var(--accent); }
+  .badge.warn { background: rgba(224,164,88,.16); color: var(--warn); }
+  .badge.error { background: rgba(224,96,95,.18); color: var(--err); }
+  .src { color: var(--muted); white-space: nowrap; }
+  .empty { color: var(--muted); padding: 14px 0; text-align: center; }
+  /* login */
+  #loginView { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  .login-card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 26px 28px; width: min(380px, 100%); }
+  .login-card h1 { font-size: 17px; margin: 0 0 4px; }
+  .login-card p { color: var(--muted); margin: 0 0 16px; font-size: 13px; }
+  .login-card label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 5px; text-transform: uppercase; letter-spacing: .06em; }
+  .login-card input { width: 100%; }
+  .login-card button { width: 100%; margin-top: 14px; padding: 9px; }
+  .login-error { color: var(--err); font-size: 13px; min-height: 18px; margin-top: 10px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<div id="loginView">
+  <form class="login-card" id="passwordForm">
+    <h1>RiddleNote Daemon</h1>
+    <p>Sign in with the daemon password, or paste an admin token.</p>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" placeholder="Daemon password">
+    <button class="primary" type="submit">Log in</button>
+    <label for="token">Admin token</label>
+    <input id="token" type="text" autocomplete="off" placeholder="rn_…" class="mono">
+    <button type="button" id="tokenBtn">Use token</button>
+    <div class="login-error" id="loginError"></div>
+  </form>
+</div>
+
+<div id="appView" class="hidden">
+  <header class="top">
+    <span class="dot" id="liveDot" title="Daemon reachability"></span>
+    <h1>RiddleNote Daemon</h1>
+    <span class="sub mono" id="statusLine">connecting…</span>
+    <span class="spacer"></span>
+    <button id="refreshBtn">Refresh</button>
+    <button id="logoutBtn">Log out</button>
+  </header>
+  <main>
+    <section class="cards" id="cards">
+      <div class="card"><div class="label">Uptime</div><div class="value" id="cUptime">–</div><div class="hint" id="cStarted"></div></div>
+      <div class="card"><div class="label">Requests</div><div class="value" id="cRequests">–</div><div class="hint" id="cRequestErrors"></div></div>
+      <div class="card"><div class="label">Vault</div><div class="value" id="cVault" style="font-size:15px">–</div><div class="hint mono" id="cNode"></div></div>
+      <div class="card"><div class="label">Shares / Peers</div><div class="value" id="cShares">–</div><div class="hint" id="cSync"></div></div>
+      <div class="card"><div class="label">Log buffer</div><div class="value" id="cLogs">–</div><div class="hint" id="cLogsHint"></div></div>
+      <div class="card"><div class="label">Tokens</div><div class="value" id="cTokens">–</div><div class="hint">admin tokens issued</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Issues</h2>
+      <div id="issues"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Logs <span id="logMeta" style="text-transform:none; letter-spacing:0"></span></h2>
+      <div class="toolbar">
+        <select id="levelFilter">
+          <option value="">All levels</option>
+          <option value="error">Error</option>
+          <option value="warn">Warn</option>
+          <option value="info">Info</option>
+        </select>
+        <select id="sourceFilter">
+          <option value="">All sources</option>
+          <option>http</option><option>auth</option><option>collab</option>
+          <option>vault</option><option>index</option><option>mcp</option><option>daemon</option>
+        </select>
+        <input type="search" id="search" placeholder="Filter by text…">
+        <label class="check"><input type="checkbox" id="autoRefresh" checked> Auto-refresh</label>
+        <span class="spacer"></span>
+        <button class="danger" id="clearBtn">Clear logs</button>
+      </div>
+      <table class="logs">
+        <thead><tr><th style="width:92px">Time</th><th style="width:64px">Level</th><th style="width:76px">Source</th><th>Message</th></tr></thead>
+        <tbody id="logRows"></tbody>
+      </table>
+      <div class="empty hidden" id="logEmpty">No log entries match.</div>
+    </section>
+  </main>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const TOKEN_KEY = "rn-daemon-admin-token";
+let token = localStorage.getItem(TOKEN_KEY) || "";
+let timer = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function fmtUptime(secs) {
+  secs = Math.max(0, Math.floor(secs || 0));
+  const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60), s = secs % 60;
+  return (d ? d + "d " : "") + (h ? h + "h " : "") + m + "m " + s + "s";
+}
+function fmtTime(tsMs) {
+  const d = new Date(tsMs);
+  return d.toLocaleTimeString([], { hour12: false });
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json", ...(opts.headers || {}) },
+  });
+  let body = null;
+  try { body = await res.json(); } catch (_) {}
+  if (res.status === 401 || res.status === 403) { logout(); throw new Error((body && body.error) || "unauthorized"); }
+  if (!res.ok) throw new Error((body && body.error) || ("HTTP " + res.status));
+  return body;
+}
+
+function showApp() {
+  $("loginView").classList.add("hidden");
+  $("appView").classList.remove("hidden");
+  refreshAll();
+  if (timer) clearInterval(timer);
+  timer = setInterval(() => { if ($("autoRefresh").checked && !document.hidden) refreshAll(); }, 2000);
+}
+function logout() {
+  token = ""; localStorage.removeItem(TOKEN_KEY);
+  if (timer) clearInterval(timer);
+  $("appView").classList.add("hidden");
+  $("loginView").classList.remove("hidden");
+  $("liveDot").classList.remove("live");
+}
+
+async function refreshStatus() {
+  try {
+    const st = await api("/v1/admin/status");
+    $("liveDot").classList.add("live");
+    $("statusLine").textContent = "v" + st.version + " · " + st.bind + (st.deviceName ? " · " + st.deviceName : "");
+    $("cUptime").textContent = fmtUptime(st.uptimeSecs);
+    $("cStarted").textContent = "since " + new Date(st.startedAt).toLocaleString();
+    $("cRequests").textContent = st.requests.total;
+    $("cRequestErrors").textContent = st.requests.status4xx + "× 4xx · " + st.requests.status5xx + "× 5xx";
+    $("cVault").textContent = st.activeVault ? st.activeVault.split("/").pop() : "none";
+    $("cVault").title = st.activeVault || "";
+    $("cNode").textContent = st.nodeId ? st.nodeId.slice(0, 12) + "…" : "";
+    $("cShares").textContent = st.shares + " / " + st.peers;
+    $("cSync").textContent = st.syncEnabled ? "sync enabled" : "sync disabled";
+    $("cTokens").textContent = st.tokens;
+    $("cLogs").textContent = st.logs.stored + " / " + st.logs.capacity;
+    $("cLogsHint").textContent = st.logs.dropped + " evicted (bounded)";
+    return st;
+  } catch (_) {
+    $("liveDot").classList.remove("live");
+    return null;
+  }
+}
+
+function currentLogQuery() {
+  const params = new URLSearchParams({ limit: "200" });
+  const level = $("levelFilter").value, source = $("sourceFilter").value;
+  if (level) params.set("level", level);
+  if (source) params.set("source", source);
+  return params;
+}
+
+async function refreshLogs() {
+  try {
+    const data = await api("/v1/admin/logs?" + currentLogQuery());
+    const q = $("search").value.trim().toLowerCase();
+    const rows = (data.entries || []).filter(e => !q || (e.message + " " + e.source).toLowerCase().includes(q));
+    $("logRows").innerHTML = rows.map(e =>
+      "<tr><td class='time mono'>" + esc(fmtTime(e.ts_ms)) + "</td>" +
+      "<td><span class='badge " + esc(e.level) + "'>" + esc(e.level) + "</span></td>" +
+      "<td class='src mono'>" + esc(e.source) + "</td>" +
+      "<td>" + esc(e.message) + "</td></tr>"
+    ).join("");
+    $("logEmpty").classList.toggle("hidden", rows.length > 0);
+    $("logMeta").textContent = data.stats ? "(" + data.stats.stored + "/" + data.stats.capacity + " retained, " + data.stats.dropped + " evicted)" : "";
+  } catch (_) {}
+}
+
+async function refreshIssues() {
+  try {
+    const data = await api("/v1/admin/logs?level=error&limit=50");
+    const entries = data.entries || [];
+    if (!entries.length) {
+      $("issues").innerHTML = "<div class='issues-ok'>No errors recorded in the current buffer.</div>";
+      return;
+    }
+    $("issues").innerHTML = entries.slice(0, 5).map(e =>
+      "<div class='issue-item'><span class='badge error'>error</span> " +
+      "<span class='mono' style='color:var(--muted)'>" + esc(fmtTime(e.ts_ms)) + " · " + esc(e.source) + "</span><br>" +
+      esc(e.message) + "</div>"
+    ).join("") + (entries.length > 5 ? "<div class='hint' style='color:var(--muted);margin-top:6px'>+" + (entries.length - 5) + " more — see filtered logs below</div>" : "");
+  } catch (_) {}
+}
+
+async function refreshAll() {
+  await refreshStatus();
+  await Promise.all([refreshLogs(), refreshIssues()]);
+}
+
+$("passwordForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("loginError").textContent = "";
+  try {
+    const res = await fetch("/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("password").value }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((body && body.error) || ("HTTP " + res.status));
+    token = body.token;
+    localStorage.setItem(TOKEN_KEY, token);
+    showApp();
+  } catch (e) {
+    $("loginError").textContent = e.message;
+  }
+});
+$("tokenBtn").addEventListener("click", async () => {
+  $("loginError").textContent = "";
+  token = $("token").value.trim();
+  if (!token) { $("loginError").textContent = "Paste a token first."; return; }
+  try {
+    const res = await fetch("/v1/admin/status", { headers: { "Authorization": "Bearer " + token } });
+    if (!res.ok) throw new Error(res.status === 401 ? "Invalid token." : "HTTP " + res.status);
+    localStorage.setItem(TOKEN_KEY, token);
+    showApp();
+  } catch (e) {
+    token = "";
+    $("loginError").textContent = e.message;
+  }
+});
+$("logoutBtn").addEventListener("click", logout);
+$("refreshBtn").addEventListener("click", refreshAll);
+$("clearBtn").addEventListener("click", async () => {
+  if (!confirm("Clear the in-memory log buffer?")) return;
+  try { await api("/v1/admin/logs", { method: "DELETE" }); refreshAll(); } catch (_) {}
+});
+for (const id of ["levelFilter", "sourceFilter"]) $(id).addEventListener("change", refreshLogs);
+$("search").addEventListener("input", refreshLogs);
+
+if (token) showApp();
+</script>
+</body>
+</html>

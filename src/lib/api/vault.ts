@@ -286,3 +286,75 @@ export async function writeVaultSettings(
     settings,
   });
 }
+
+export interface DeveloperStatus {
+  enabled: boolean;
+  running: boolean;
+  bind: string;
+  actualBind: string | null;
+  error: string | null;
+  hasPassword: boolean;
+}
+
+export async function getDeveloperStatus(): Promise<DeveloperStatus> {
+  return invoke<DeveloperStatus>("developer_get_status");
+}
+
+export async function setDeveloperApi(
+  enabled: boolean,
+  bind: string | null,
+): Promise<DeveloperStatus> {
+  return invoke<DeveloperStatus>("developer_set_enabled", {
+    enabled,
+    bind: bind ?? null,
+  });
+}
+
+export type NotificationPermissionState = "granted" | "prompt" | "denied";
+
+export interface NotificationPermissionInfo {
+  granted: boolean;
+  status: NotificationPermissionState;
+}
+
+export interface BackgroundSyncStatus {
+  mode: string;
+  windowStartUtcMins: number;
+  windowDurationMins: number;
+  periodicIntervalMins: number;
+  periodicWindowMins: number;
+  serviceEnabled: boolean;
+  serviceRunning: boolean;
+  notificationPermission: boolean;
+  notificationPermissionStatus: NotificationPermissionState;
+}
+
+export async function getBackgroundSync(): Promise<BackgroundSyncStatus> {
+  return invoke<BackgroundSyncStatus>("developer_get_background_sync");
+}
+
+export async function setBackgroundSync(input: {
+  mode: string;
+  windowStartUtcMins: number;
+  windowDurationMins: number;
+  periodicIntervalMins: number;
+  periodicWindowMins: number;
+  serviceEnabled: boolean;
+}): Promise<BackgroundSyncStatus> {
+  return invoke<BackgroundSyncStatus>("developer_set_background_sync", {
+    mode: input.mode,
+    windowStartUtcMins: input.windowStartUtcMins,
+    windowDurationMins: input.windowDurationMins,
+    periodicIntervalMins: input.periodicIntervalMins,
+    periodicWindowMins: input.periodicWindowMins,
+    serviceEnabled: input.serviceEnabled,
+  });
+}
+
+export async function requestBgNotificationPermission(): Promise<NotificationPermissionInfo> {
+  return invoke<NotificationPermissionInfo>("android_bg_request_notification_permission");
+}
+
+export async function openBgNotificationSettings(): Promise<void> {
+  return invoke<void>("android_bg_open_notification_settings");
+}

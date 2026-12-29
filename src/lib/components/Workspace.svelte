@@ -128,10 +128,16 @@
     getPeerDisplayName,
     onlinePeerCount,
     openShareDialog,
+    decidePendingDeleteV2,
     refreshCollabState,
+    refreshSyncV2,
+    refreshSyncV2Versions,
+    restoreVersionV2,
+    syncNowV2,
     respondCollabJoin,
     respondDeleteNotice,
     restoreRejectedDelete,
+    dismissRejectedDelete,
     respondShareOffer,
     setOpenCollabFile,
     setSyncStatus,
@@ -178,6 +184,7 @@
   import { hotkeyRegistry } from "$lib/hotkeys/registry.svelte";
   import { buildSystemHotkeys } from "$lib/hotkeys/defaults";
   import { notifyPreviewFileChanged } from "$lib/markdown/embeds";
+  import { riddleEventBus } from "$lib/markdown/riddleEvents";
   import { notifyDbFileChanged } from "$lib/api/database";
   import {
     loadLayeredSettings,
@@ -254,6 +261,21 @@
   let tabs = $state<OpenTab[]>([]);
   let activeNotePath = $state<string | null>(null);
   let viewMode = $state<EditorViewMode>("edit");
+  let paneViewModes = $state<Record<string, EditorViewMode>>({});
+
+  function getPaneViewMode(paneId?: string | null): EditorViewMode {
+    if (paneId && paneViewModes[paneId]) return paneViewModes[paneId];
+    return viewMode;
+  }
+
+  function setPaneViewMode(mode: EditorViewMode, paneId?: string | null) {
+    const targetId = paneId ?? layout.focusedPaneId;
+    if (targetId) {
+      paneViewModes = { ...paneViewModes, [targetId]: mode };
+    } else {
+      viewMode = mode;
+    }
+  }
   let sidebarOpen = $state(true);
   let leftSidebarWidth = $state(
     (() => {
@@ -396,6 +418,7 @@
     }
   });
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let longPressHandled = false;
   let importFileInput = $state<HTMLInputElement | null>(null);
   let importDestDir = $state("");
   let selectionAnchor = $state<string | null>(null);
@@ -1082,6 +1105,7 @@
     const payload = JSON.stringify({
       sidebarOpen,
       viewMode,
+      paneViewModes,
       expandedDirs,
       stashedSidebar,
     });
@@ -1499,6 +1523,16 @@
           : [];
       notifyPreviewFileChanged(paths);
       notifyDbFileChanged(paths);
+      if (vaultPath) {
+        const vpPrefix = vaultPath.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+        for (const absPath of paths) {
+          if (absPath.includes("/.riddlenote/") || absPath.endsWith("/.riddlenote")) continue;
+          const rel = absPath.startsWith(vpPrefix) ? absPath.slice(vpPrefix.length) : absPath;
+          if (/\.(md|markdown|txt)$/i.test(rel)) {
+            void index.refreshFromDisk(rel);
+          }
+        }
+      }
       if (paths.some((p) => p.includes("/.riddlenote/fonts"))) {
         void refreshVaultFonts();
       }
@@ -1722,6 +1756,26 @@
         if (event.payload) setSyncStatus(event.payload);
       }
     );
+    unlistenSyncV2Window = await listen<{ vaultPath?: string; syncedPeers?: number }>(
+      "sync-v2-window-complete",
+      (event) => {
+        const vp = event.payload?.vaultPath || vaultPath;
+        if (vp) {
+          void refreshSyncV2(vp);
+          void refreshSyncV2Versions(vp);
+        }
+      }
+    );
+    unlistenDbSynced = await listen<{ vaultPath?: string; relPath?: string }>(
+      "db-synced",
+      (event) => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("riddlenote:db-synced", { detail: event.payload })
+          );
+        }
+      }
+    );
     await index.load(vaultPath, entries);
     await restoreLayout();
     workspaceRestored = true;
@@ -1738,6 +1792,13 @@
       [relPath]: !expandedDirs[relPath],
     };
   }
+
+  $effect(() => {
+    if (syncPopoverOpen && vaultPath) {
+      void refreshSyncV2(vaultPath);
+      void refreshSyncV2Versions(vaultPath);
+    }
+  });
 
   $effect(() => {
     const path = activeNotePath ?? "";
@@ -1855,6 +1916,11 @@
   function setTabPendingEdit(relPath: string, pending: boolean) {
     if (pending) {
       tabSave.markPending(relPath);
+      if (tabs.some((tab) => tab.relPath === relPath && !tab.edited)) {
+        tabs = tabs.map((tab) =>
+          tab.relPath === relPath ? { ...tab, edited: true } : tab
+        );
+      }
       statusMsg = "Saving…";
       if (!tabSave.hasTimer(relPath) && !tabSave.isInFlight(relPath)) {
         tabSave.schedule(relPath, 1000, (rel) => void persistTab(rel));
@@ -1939,6 +2005,9 @@
   let unlistenCollabJoin: (() => void) | null = null;
   let unlistenCollabSync: (() => void) | null = null;
   let unlistenCollabStatus: (() => void) | null = null;
+  let unlistenSyncV2Window: (() => void) | null = null;
+  let unlistenDbSynced: (() => void) | null = null;
+  let showV2Backups = $state(false);
   let backButtonListener: Awaited<ReturnType<typeof onBackButtonPress>> | null =
     null;
 
@@ -1979,6 +2048,10 @@
     unlistenCollabSync = null;
     unlistenCollabStatus?.();
     unlistenCollabStatus = null;
+    unlistenSyncV2Window?.();
+    unlistenSyncV2Window = null;
+    unlistenDbSynced?.();
+    unlistenDbSynced = null;
     clearPresence();
     clearVaultFonts();
     clearVaultThemesAndSnippets();
@@ -2055,7 +2128,8 @@
             paletteOpen = true;
           },
           toggleViewMode: () => {
-            viewMode = viewMode === "edit" ? "preview" : "edit";
+            const cur = getPaneViewMode(layout.focusedPaneId);
+            setPaneViewMode(cur === "edit" ? "preview" : "edit", layout.focusedPaneId);
           },
           openSettings: () => {
             settingsOpen = !settingsOpen;
@@ -2147,13 +2221,24 @@
       statusMsg = `Unsupported file type: ${relPath}`;
     } else if (!tabs.some((tab) => tab.relPath === relPath)) {
       const content = isPdf || isDb || isMedia ? "" : await readVaultFile(vaultPath, relPath);
-      const name = relPath.split("/").pop() ?? relPath;
-      tabs = [
-        ...tabs,
-        { relPath, name, content, savedContent: content, dirty: false },
-      ];
-      if (!isPdf && !isDb && !isMedia) {
-        index.setContent(relPath, content);
+      if (!tabs.some((tab) => tab.relPath === relPath)) {
+        const name = relPath.split("/").pop() ?? relPath;
+        tabs = [
+          ...tabs,
+          { relPath, name, content, savedContent: content, dirty: false, edited: false },
+        ];
+        if (!isPdf && !isDb && !isMedia) {
+          index.setContent(relPath, content);
+        }
+      }
+    } else {
+      const openInAnyPane = layout
+        .panes()
+        .some((p) => p.tabs.some((t) => t.kind === "note" && t.relPath === relPath));
+      if (!openInAnyPane) {
+        tabs = tabs.map((t) =>
+          t.relPath === relPath && !t.dirty && t.edited ? { ...t, edited: false } : t
+        );
       }
     }
 
@@ -2191,7 +2276,14 @@
         activeTab && activeTab.kind === "note"
           ? tabs.find((t) => t.relPath === activeTab.relPath)
           : null;
-      if (activeTab && activeTab.kind === "note" && activeNote && !activeNote.dirty) {
+      if (
+        activeTab &&
+        activeTab.kind === "note" &&
+        activeNote &&
+        !activeNote.dirty &&
+        !activeNote.edited &&
+        !tabSave.isPending(activeNote.relPath)
+      ) {
         const nextTab = makeNoteTab(relPath);
         layout.addTab(pane.id, nextTab, activeIdx);
         layout.removeTab(activeTab.id, true);
@@ -2202,7 +2294,7 @@
     }
     activeNotePath = relPath;
     if (ext !== "md" && ext !== "typ") {
-      viewMode = "preview";
+      setPaneViewMode("preview", pane.id);
     }
     if (isMobile) {
       leftDrawerOpen = false;
@@ -2210,6 +2302,73 @@
     }
     statusMsg = `Opened ${relPath}`;
   }
+
+  // Safety net: if any pane displays a note tab whose document isn't loaded yet
+  // (e.g. after drag-to-split or layout restore), load it automatically so it
+  // never stays stuck on "Loading note…".
+  const autoLoadingDocs = new Set<string>();
+  $effect(() => {
+    const vp = vaultPath;
+    if (!vp) return;
+    const loadedPaths = new Set(tabs.map((t) => t.relPath));
+    for (const p of layout.panes()) {
+      const active = p.tabs.find((t) => t.id === p.activeTabId);
+      if (!active || active.kind !== "note" || !active.relPath) continue;
+      const rel = active.relPath;
+      if (loadedPaths.has(rel) || autoLoadingDocs.has(rel)) continue;
+      const support = classifyFileSupport(rel);
+      if (
+        support.kind === "database" ||
+        support.kind === "media" ||
+        support.kind === "plugin-disabled" ||
+        support.kind === "unsupported"
+      ) {
+        continue;
+      }
+      autoLoadingDocs.add(rel);
+      const isPdf = support.kind === "pdf";
+      void (isPdf ? Promise.resolve("") : readVaultFile(vp, rel))
+        .then((content) => {
+          if (vaultPath !== vp) return;
+          if (!tabs.some((t) => t.relPath === rel)) {
+            const name = rel.split("/").pop() ?? rel;
+            tabs = [
+              ...tabs,
+              { relPath: rel, name, content, savedContent: content, dirty: false, edited: false },
+            ];
+            if (!isPdf) index.setContent(rel, content);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          autoLoadingDocs.delete(rel);
+        });
+    }
+  });
+
+  // Mark open .rdb tabs as edited on local mutations so clicking another file
+  // opens a new tab instead of replacing the database tab being edited.
+  $effect(() => {
+    const vp = vaultPath;
+    if (!vp) return;
+    return riddleEventBus.subscribe({ kind: "db" }, (ev) => {
+      if (ev.kind !== "db" || ev.action === "sync") return;
+      const evPath = ev.path.replace(/\\/g, "/").toLowerCase();
+      if (
+        tabs.some(
+          (t) =>
+            !t.edited &&
+            dbAbsolutePath(vp, t.relPath).replace(/\\/g, "/").toLowerCase() === evPath
+        )
+      ) {
+        tabs = tabs.map((t) =>
+          dbAbsolutePath(vp, t.relPath).replace(/\\/g, "/").toLowerCase() === evPath
+            ? { ...t, edited: true }
+            : t
+        );
+      }
+    });
+  });
 
   let tagIndexStatus = $state<TagIndexStatus>({
     state: "idle",
@@ -2281,7 +2440,8 @@
       if (tab.relPath !== relPath) return tab;
       const dirty = next !== tab.savedContent;
       becameDirty = dirty;
-      return { ...tab, content: next, dirty };
+      const edited = Boolean(tab.edited || dirty || next !== tab.content);
+      return { ...tab, content: next, dirty, edited };
     });
     const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
     const isMarkdownFile = ext === "md" || ext === "markdown";
@@ -2671,10 +2831,11 @@
       return tabs;
     },
     get viewMode() {
-      return viewMode;
+      return getPaneViewMode(layout.focusedPaneId);
     },
-    setViewMode: (mode) => {
-      viewMode = mode;
+    getViewMode: (paneId) => getPaneViewMode(paneId),
+    setViewMode: (mode, paneId) => {
+      setPaneViewMode(mode, paneId);
     },
     get colorScheme() {
       return colorScheme;
@@ -2919,11 +3080,19 @@
         const ui = JSON.parse(uiRaw) as {
           sidebarOpen?: boolean;
           viewMode?: EditorViewMode;
+          paneViewModes?: Record<string, EditorViewMode>;
           expandedDirs?: Record<string, boolean>;
           stashedSidebar?: LayoutNode | null;
         };
         if (typeof ui.sidebarOpen === "boolean") sidebarOpen = ui.sidebarOpen;
         if (ui.viewMode === "edit" || ui.viewMode === "preview") viewMode = ui.viewMode;
+        if (ui.paneViewModes && typeof ui.paneViewModes === "object") {
+          const nextModes: Record<string, EditorViewMode> = {};
+          for (const [k, v] of Object.entries(ui.paneViewModes)) {
+            if (v === "edit" || v === "preview") nextModes[k] = v;
+          }
+          paneViewModes = nextModes;
+        }
         if (ui.expandedDirs && typeof ui.expandedDirs === "object" && !Array.isArray(ui.expandedDirs)) {
           expandedDirs = ui.expandedDirs;
         }
@@ -3180,6 +3349,10 @@
 
   function handleTreeItemClick(e: MouseEvent, entry: VaultEntry) {
     e.stopPropagation();
+    if (longPressHandled) {
+      longPressHandled = false;
+      return;
+    }
     if (renamingEntry?.relPath === entry.relPath) return;
     fileCtxMenu = null;
 
@@ -3520,13 +3693,13 @@
   }
 
   async function confirmRename() {
-    if (!renamingEntry || !renameValue.trim()) {
-      renamingEntry = null;
-      return;
-    }
-    const oldRel = renamingEntry.relPath;
+    const entry = renamingEntry;
+    const nextName = renameValue.trim();
+    renamingEntry = null;
+    if (!entry || !nextName) return;
+    const oldRel = entry.relPath;
     const parts = oldRel.split("/");
-    parts[parts.length - 1] = renameValue.trim();
+    parts[parts.length - 1] = nextName;
     const newRel = parts.join("/");
     if (newRel !== oldRel) {
       await renameVaultEntry(vaultPath, oldRel, newRel);
@@ -3536,7 +3709,6 @@
       statusMsg = `Renamed to ${newRel}`;
       void handlePostRenameLinks(oldRel, newRel);
     }
-    renamingEntry = null;
   }
 
   interface FileMetadataInfo {
@@ -4398,15 +4570,24 @@
                 if (renamingEntry?.relPath === entry.relPath) return;
                 if (e.pointerType !== "touch" && !isMobile) return;
                 if (longPressTimer) clearTimeout(longPressTimer);
-                const cx = e.clientX;
-                const cy = e.clientY;
+                longPressHandled = false;
                 longPressTimer = setTimeout(() => {
                   longPressTimer = null;
-                  if (!selectedPaths.includes(entry.relPath)) {
-                    selectedPaths = [entry.relPath];
-                    selectionAnchor = entry.relPath;
+                  longPressHandled = true;
+                  if (selectedPaths.includes(entry.relPath)) {
+                    if (multiSelectMode) {
+                      selectedPaths = selectedPaths.filter((p) => p !== entry.relPath);
+                      if (selectedPaths.length === 0) multiSelectMode = false;
+                    } else {
+                      multiSelectMode = true;
+                    }
+                  } else {
+                    selectedPaths = multiSelectMode
+                      ? [...selectedPaths, entry.relPath]
+                      : [entry.relPath];
+                    multiSelectMode = true;
                   }
-                  fileCtxMenu = { x: cx, y: cy, entry };
+                  selectionAnchor = entry.relPath;
                 }, 480);
               }}
               onpointerup={() => {
@@ -4433,6 +4614,7 @@
               oncontextmenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                if (isMobile || longPressHandled) return;
                 if (!selectedPaths.includes(entry.relPath)) {
                   selectedPaths = [entry.relPath];
                   selectionAnchor = entry.relPath;
@@ -4440,10 +4622,11 @@
                 fileCtxMenu = { x: e.clientX, y: e.clientY, entry };
               }}
               onkeydown={(e) => {
+                if (renamingEntry?.relPath === entry.relPath) return;
                 if (e.key === "Enter") {
                   if (entry.isDir) toggleDir(entry.relPath);
                   else openFile(entry.relPath);
-                } else if (e.key === "Delete" && renamingEntry?.relPath !== entry.relPath) {
+                } else if (e.key === "Delete") {
                   e.preventDefault();
                   requestDeleteEntry(entry);
                 }
@@ -4480,6 +4663,7 @@
                     onpointerdown={(e) => e.currentTarget.focus()}
                     onblur={confirmRename}
                     onkeydown={(e) => {
+                      e.stopPropagation();
                       if (e.key === "Escape") renamingEntry = null;
                     }}
                   />
@@ -5118,36 +5302,101 @@
         {/each}
       </div>
     {/if}
+    {#if collabStore.syncV2}
+      <div class="rn-note-path">
+        {collabStore.syncV2.liveFiles} files indexed · sync v2
+      </div>
+    {/if}
     {#if total > 0}
       <div class="rn-note-path">{online}/{total} peers online</div>
     {/if}
-    {#if collabStore.shares.length > 0}
-      <Button
-        class="rn-btn-neutral"
-        data-rn-variant="neutral"
-        disabled={collabStore.syncing}
-        onclick={async () => {
-          for (const share of collabStore.shares) {
-            try {
-              await syncCollabShare(vaultPath, share.id);
-            } catch {
-              // Error toast & status already surfaced by syncCollabShare.
-            }
-          }
-          await refreshTree();
-          await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
-        }}
-      >
-        <ArrowsClockwise size={13} class={collabStore.syncing ? "rn-spin" : ""} />
-        <span>
-          {effectiveState === "indexing"
-            ? "Indexing…"
-            : collabStore.syncing
-              ? "Syncing…"
-              : "Sync now"}
-        </span>
-      </Button>
+    {#if collabStore.syncV2Errors.length > 0 && (!last || last.errors.length === 0)}
+      <div class="rn-note-path" style="color: var(--rn-red, #dc2626); word-break: break-word;">
+        {#each collabStore.syncV2Errors.slice(0, 3) as err}
+          <div>{err}</div>
+        {/each}
+      </div>
     {/if}
+    {#if collabStore.syncV2 && collabStore.syncV2.pendingItems.length > 0}
+      <div class="rn-note-path" style="margin-top: 0.25rem; font-weight: 600;">
+        Pending approvals ({collabStore.syncV2.pendingItems.length})
+      </div>
+      {#each collabStore.syncV2.pendingItems.slice(0, 4) as item (item.id)}
+        <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
+          <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+            {(() => { try { return JSON.parse(item.payload_json)?.relPath || item.file_id.slice(0, 12); } catch { return item.file_id.slice(0, 12); } })()}
+          </span>
+          <div class="rn-row" style="gap: 0.25rem;">
+            <Button
+              size="sm"
+              class="rn-btn-neutral"
+              onclick={async () => {
+                await decidePendingDeleteV2(vaultPath, item.file_id, true);
+                await refreshTree();
+              }}
+            >Delete</Button>
+            <Button
+              size="sm"
+              class="rn-btn-neutral"
+              onclick={async () => {
+                await decidePendingDeleteV2(vaultPath, item.file_id, false);
+                await refreshTree();
+              }}
+            >Keep</Button>
+          </div>
+        </div>
+      {/each}
+    {/if}
+    {#if collabStore.syncV2Versions.length > 0}
+      <button
+        type="button"
+        class="rn-note-path"
+        style="text-align: left; background: none; border: none; padding: 0; cursor: pointer; text-decoration: underline;"
+        onclick={() => { showV2Backups = !showV2Backups; }}
+      >
+        {showV2Backups ? "Hide" : "Show"} recent backups ({collabStore.syncV2Versions.length})
+      </button>
+      {#if showV2Backups}
+        {#each collabStore.syncV2Versions.slice(0, 5) as ver (ver.version_id)}
+          <div class="rn-row" style="justify-content: space-between; gap: 0.35rem; align-items: center;">
+            <span class="rn-note-path" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title={ver.orig_path}>
+              {ver.orig_path}
+            </span>
+            <Button
+              size="sm"
+              class="rn-btn-neutral"
+              onclick={async () => {
+                await restoreVersionV2(vaultPath, ver.version_id);
+                await refreshTree();
+              }}
+            >Restore</Button>
+          </div>
+        {/each}
+      {/if}
+    {/if}
+    <Button
+      class="rn-btn-neutral"
+      data-rn-variant="neutral"
+      disabled={collabStore.syncing}
+      onclick={async () => {
+        try {
+          await syncNowV2(vaultPath);
+        } catch {
+          // Error toast & status already surfaced by syncNowV2.
+        }
+        await refreshTree();
+        await refreshCollabState(vaultPath, config.sync.deviceName, config.sync.avatarId);
+      }}
+    >
+      <ArrowsClockwise size={13} class={collabStore.syncing ? "rn-spin" : ""} />
+      <span>
+        {effectiveState === "indexing"
+          ? "Indexing…"
+          : collabStore.syncing
+            ? "Syncing…"
+            : "Sync now"}
+      </span>
+    </Button>
   </PopoverContent>
 </Popover>
 
@@ -6393,6 +6642,13 @@
                 onclick={() => void restoreRejectedDelete(vaultPath, rej.shareId, rej.relPath)}
               >
                 Restore {rej.isDir ? "folder" : "file"}
+              </Button>
+              <Button
+                class="rn-btn-cancel"
+                data-rn-variant="cancel"
+                onclick={() => void dismissRejectedDelete(vaultPath, rej.shareId, rej.relPath)}
+              >
+                Cancel
               </Button>
             </div>
           </div>

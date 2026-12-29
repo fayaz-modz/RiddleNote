@@ -1,3 +1,4 @@
+import { riddleEventBus, type RiddleDbEvent } from "$lib/markdown/riddleEvents";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -74,6 +75,13 @@ export function dbNodeId(): string {
 }
 
 export function dbAbsolutePath(vaultPath: string, relPath: string): string {
+  // Windows verbatim paths (\\?\...) disable Win32 slash normalization, so
+  // mixing forward slashes into a Windows path makes fs/SQLite report "does not exist".
+  if (/^\\\\\?\\/.test(vaultPath) || /^[A-Za-z]:\\/.test(vaultPath)) {
+    const base = vaultPath.replace(/[\\/]+$/, "");
+    const rel = relPath.replace(/^[\\/]+/, "").replace(/\//g, "\\");
+    return `${base}\\${rel}`;
+  }
   return `${vaultPath.replace(/\/$/, "")}/${relPath.replace(/^\//, "")}`;
 }
 
@@ -89,7 +97,7 @@ export function subscribeDbChanges(fn: DbChangeListener): () => void {
 }
 
 let dbBridgeStarted = false;
-function ensureDbEventBridge() {
+export function ensureDbEventBridge() {
   if (dbBridgeStarted || typeof window === "undefined") return;
   dbBridgeStarted = true;
   void listen<{ path?: string }>("db-changed", (ev) => {
@@ -97,11 +105,24 @@ function ensureDbEventBridge() {
   }).catch(() => {
     dbBridgeStarted = false;
   });
+  void listen<{ vaultPath?: string; relPath?: string }>("db-synced", (ev) => {
+    const vp = ev.payload?.vaultPath;
+    const rp = ev.payload?.relPath;
+    if (vp && rp) {
+      notifyDbChanged(dbAbsolutePath(vp, rp), { action: "sync" });
+    } else if (rp) {
+      notifyDbChanged(rp);
+    }
+  }).catch(() => {});
 }
 
-export function notifyDbChanged(absPath: string) {
+export function notifyDbChanged(
+  absPath: string,
+  meta?: { table?: string; columns?: string[]; action?: RiddleDbEvent["action"] }
+) {
   const norm = absPath.replace(/\\/g, "/");
   for (const fn of [...dbChangeListeners]) fn(norm);
+  riddleEventBus.emitDbEvent(norm, meta);
 }
 
 export function notifyDbFileChanged(paths: string[]) {
@@ -141,7 +162,7 @@ export async function dbInsertRow(
   values: Record<string, unknown>
 ): Promise<string> {
   const id = await invoke<string>("db_insert_row", { path, nodeId: dbNodeId(), table, values });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, columns: Object.keys(values), action: "insert" });
   return id;
 }
 
@@ -158,17 +179,17 @@ export async function dbUpdateCells(
     rowId,
     values,
   });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, columns: Object.keys(values), action: "update" });
 }
 
 export async function dbDeleteRow(path: string, table: string, rowId: string): Promise<void> {
   await invoke("db_delete_row", { path, nodeId: dbNodeId(), table, rowId });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, action: "delete" });
 }
 
 export async function dbRestoreRow(path: string, table: string, rowId: string): Promise<void> {
   await invoke("db_restore_row", { path, nodeId: dbNodeId(), table, rowId });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, action: "restore" });
 }
 
 export async function dbAddColumn(
@@ -188,7 +209,7 @@ export async function dbAddColumn(
     targetTable: targetTable ?? null,
     targetColumn: targetColumn ?? null,
   });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, columns: [name], action: "schema" });
   return id;
 }
 
@@ -204,7 +225,7 @@ export async function dbAddTable(
     columns,
     dedupMode: "none",
   });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table: name, columns: columns.map((c) => c.name), action: "schema" });
   return id;
 }
 
@@ -214,12 +235,12 @@ export async function dbRenameTable(
   newName: string
 ): Promise<void> {
   await invoke("db_rename_table", { path, nodeId: dbNodeId(), table, newName });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table: newName, action: "schema" });
 }
 
 export async function dbDropTable(path: string, table: string): Promise<void> {
   await invoke("db_drop_table", { path, nodeId: dbNodeId(), table });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, action: "schema" });
 }
 
 export async function dbRenameColumn(
@@ -244,7 +265,7 @@ export async function dbDropColumn(
   column: string
 ): Promise<void> {
   await invoke("db_drop_column", { path, nodeId: dbNodeId(), table, column });
-  notifyDbChanged(path);
+  notifyDbChanged(path, { table, columns: [column], action: "schema" });
 }
 
 export async function dbSetColumnIndexed(

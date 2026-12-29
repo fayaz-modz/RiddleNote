@@ -1851,7 +1851,7 @@ function buildDecorations(
     }
 
     // Executable ```sql: / ```js: / ```typst: fenced blocks (collapsed to their result)
-    const execFence = trimmed.match(/^```(sql|js|typst):$/);
+    const execFence = trimmed.match(/^```(sql|js|typst):(?:[ \t]+([^\r\n]+))?$/);
     if (execFence) {
       let endLineNo = lineNo + 1;
       const buf: string[] = [];
@@ -1864,7 +1864,9 @@ function buildDecorations(
         const inside = cursorOverlaps(line.from, endLine.to);
         const shouldExec = preview || (execFence[1] === "typst" && !inside);
         if (shouldExec) {
-          const code = buf.join("\n").trim();
+          const fenceArg = (execFence[2] ?? "").trim();
+          const bodyCode = buf.join("\n").trim();
+          const code = execFence[1] === "sql" && fenceArg ? `${fenceArg}\n${bodyCode}` : bodyCode;
           const entriesNow = callbacks.getVaultEntries?.() ?? [];
           const widget = new ExecBlockWidget(
             execFence[1] as "sql" | "js" | "typst",

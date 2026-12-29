@@ -10,7 +10,7 @@ on:
         default: ""
 
 concurrency:
-  group: nightly-release
+  group: nightly-release-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -19,47 +19,63 @@ permissions:
 jobs:
   prepare-release:
     runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      branch: ${{ steps.meta.outputs.branch }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Update nightly tag and recreate prerelease
+        id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CUSTOM_NOTE: ${{ inputs.note }}
         run: |
+          BRANCH="$GITHUB_REF_NAME"
+          if [ "$BRANCH" = "main" ]; then
+            TAG="nightly"
+            TITLE_PREFIX="RiddleNote Nightly"
+          else
+            SLUG="$(echo "$BRANCH" | tr '/_' '-' | tr -cd 'a-zA-Z0-9.-' | tr '[:upper:]' '[:lower:]' | sed 's/-\+/-/g; s/^-//; s/-$//')"
+            TAG="nightly-${SLUG}"
+            TITLE_PREFIX="RiddleNote Nightly [${BRANCH}]"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f nightly "$GITHUB_SHA"
-          git push -f origin nightly
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "$TAG"
 
           SHORT_SHA="${GITHUB_SHA::7}"
           BUILD_DATE="$(date -u +'%Y-%m-%d')"
           VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
 
-          if gh release view nightly >/dev/null 2>&1; then
-            mapfile -t ASSETS < <(gh release view nightly --json assets --jq '.assets[].name')
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mapfile -t ASSETS < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             for asset in "${ASSETS[@]}"; do
-              [ -n "$asset" ] && gh release delete-asset nightly "$asset" --yes
+              [ -n "$asset" ] && gh release delete-asset "$TAG" "$asset" --yes
             done
           fi
 
-          BODY="Automated manual nightly build of RiddleNote \`${VERSION}\` from commit \`${SHORT_SHA}\` (${BUILD_DATE} UTC)."
+          BODY="Automated manual nightly build of RiddleNote \`${VERSION}\` from branch \`${BRANCH}\` commit \`${SHORT_SHA}\` (${BUILD_DATE} UTC)."
           if [ -n "$CUSTOM_NOTE" ]; then
             BODY="${BODY}"$'\n\n'"${CUSTOM_NOTE}"
           fi
           BODY="${BODY}"$'\n\n'"Includes: Windows (x86_64), Android (arm64), and Linux (x86_64: \`.deb\`, \`.rpm\`, \`.AppImage\`, \`.pkg.tar.zst\`)."
 
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release edit nightly \
-              --title "RiddleNote Nightly (${BUILD_DATE} · ${SHORT_SHA})" \
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "${TITLE_PREFIX} (${BUILD_DATE} · ${SHORT_SHA})" \
               --notes "$BODY" \
               --prerelease \
               --latest=false \
               --target "$GITHUB_SHA"
           else
-            gh release create nightly \
-              --title "RiddleNote Nightly (${BUILD_DATE} · ${SHORT_SHA})" \
+            gh release create "$TAG" \
+              --title "${TITLE_PREFIX} (${BUILD_DATE} · ${SHORT_SHA})" \
               --notes "$BODY" \
               --prerelease \
               --latest=false \
@@ -83,7 +99,7 @@ jobs:
         run: bun run tauri build --target x86_64-pc-windows-msvc --bundles msi,nsis
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: nightly
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
           overwrite_files: true
           fail_on_unmatched_files: true
           files: |
@@ -196,7 +212,7 @@ jobs:
           ls -lh dist-linux/
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: nightly
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
           overwrite_files: true
           fail_on_unmatched_files: true
           files: |
@@ -244,7 +260,7 @@ jobs:
         run: bun run tauri android build --apk --target aarch64
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: nightly
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
           overwrite_files: true
           fail_on_unmatched_files: true
           files: |

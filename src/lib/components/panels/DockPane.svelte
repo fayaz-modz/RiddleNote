@@ -247,7 +247,8 @@
     } else if (existing) {
       ctx.layout.moveTabToSide(existing.id, pane.id, zone);
     } else {
-      ctx.layout.splitPane(pane.id, zone, makeNoteTab(relPath));
+      const newPaneId = ctx.layout.splitPane(pane.id, zone, makeNoteTab(relPath));
+      if (newPaneId) ctx.openNote(relPath, newPaneId);
     }
     return true;
   }
@@ -325,14 +326,8 @@
       if (existing) {
         ctx.layout.moveTab(existing.id, pane.id, index);
       } else {
-        const before = new Set(pane.tabs.map((t) => t.id));
+        ctx.layout.addTab(pane.id, makeNoteTab(relPath), index);
         ctx.openNote(relPath, pane.id);
-        const added = ctx.layout
-          .pane(pane.id)
-          ?.tabs.find((t) => !before.has(t.id));
-        if (added && index < pane.tabs.length) {
-          ctx.layout.moveTab(added.id, pane.id, index);
-        }
       }
       return;
     }
@@ -905,15 +900,16 @@
       </button>
       <span class="rn-note-path">{activeDocRelPath}</span>
       {#if !activeDocRelPath.toLowerCase().endsWith(".rdb")}
+        {@const paneMode = ctx.getViewMode(pane.id)}
         <button
           type="button"
           class="rn-icon-btn"
-          aria-label={ctx.viewMode === "edit" ? "Preview" : "Edit"}
-          title={ctx.viewMode === "edit" ? "Preview" : "Edit"}
+          aria-label={paneMode === "edit" ? "Preview" : "Edit"}
+          title={paneMode === "edit" ? "Preview" : "Edit"}
           onclick={() =>
-            ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
+            ctx.setViewMode(paneMode === "edit" ? "preview" : "edit", pane.id)}
         >
-          {#if ctx.viewMode === "edit"}
+          {#if paneMode === "edit"}
             <Eye size="1em" />
           {:else}
             <PencilSimple size="1em" />
@@ -1088,7 +1084,7 @@
           relPath={docPath}
           content={activeDocument.content}
           externalVersion={activeDocument.externalVersion ?? 0}
-          viewMode={ctx.viewMode}
+          viewMode={ctx.getViewMode(pane.id)}
           colorScheme={ctx.colorScheme}
           showProperties={ctx.settings.showProperties}
           attachmentsFolder={ctx.settings.attachmentsFolder}
@@ -1107,8 +1103,10 @@
           onClose={() => closeTab(activeTab)}
           onOpenWikilink={(target) => ctx.openWikilink(target, pane.id)}
           onRename={docHandlers.onRename}
-          onToggleViewMode={() =>
-            ctx.setViewMode(ctx.viewMode === "edit" ? "preview" : "edit")}
+          onToggleViewMode={() => {
+            const cur = ctx.getViewMode(pane.id);
+            ctx.setViewMode(cur === "edit" ? "preview" : "edit", pane.id);
+          }}
         />
       {/key}
       {:else}

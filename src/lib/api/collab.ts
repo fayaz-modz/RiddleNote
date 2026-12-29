@@ -237,3 +237,15 @@ export async function collabRestoreRejectedDelete(
     relPath,
   });
 }
+
+export async function collabDismissRejectedDelete(
+  vaultPath: string,
+  shareId: string,
+  relPath: string
+) {
+  return invoke<CollabStateResponse>("collab_dismiss_rejected_delete", {
+    vaultPath,
+    shareId,
+    relPath,
+  });
+}

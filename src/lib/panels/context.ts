@@ -18,7 +18,8 @@ export interface DockContext {
   entries: VaultEntry[];
   documents: OpenTab[];
   viewMode: EditorViewMode;
-  setViewMode: (mode: EditorViewMode) => void;
+  getViewMode: (paneId: string) => EditorViewMode;
+  setViewMode: (mode: EditorViewMode, paneId?: string) => void;
   colorScheme: "light" | "dark";
   settings: VaultSettings;
   isMobile: boolean;

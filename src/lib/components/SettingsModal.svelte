@@ -11,6 +11,21 @@
   } from "@ui-sdk/svelte/dialog";
   import { Input } from "@ui-sdk/svelte/input";
   import {
+    Select,
+    SelectContent,
+    SelectItem,
+    SelectTrigger,
+    SelectValue,
+  } from "@ui-sdk/svelte/select";
+  import { TimeInput } from "@ui-sdk/svelte/time-input";
+  import {
+    NumberInput,
+    NumberInputControl,
+    NumberInputDecrement,
+    NumberInputGroup,
+    NumberInputIncrement,
+  } from "@ui-sdk/svelte/number-input";
+  import {
     ColorPicker,
     ColorPickerArea,
     ColorPickerAreaThumb,
@@ -37,6 +52,7 @@
     FolderPlus,
     Keyboard,
     MagnifyingGlass,
+    Minus,
     Palette,
     PencilSimple,
     Plus,
@@ -47,7 +63,7 @@
     UploadSimple,
     X,
   } from "phosphor-svelte";
-  import { configureSyncOnboarding } from "$lib/api/vault";
+  import { configureSyncOnboarding, getBackgroundSync, getDeveloperStatus, openBgNotificationSettings, requestBgNotificationPermission, setBackgroundSync, setDeveloperApi, type BackgroundSyncStatus, type DeveloperStatus } from "$lib/api/vault";
   import { AVATARS, avatarDataUrl, resolveAvatar } from "$lib/collab/avatars";
   import { collabStore, refreshCollabState } from "$lib/collab/collab.svelte";
   import { deleteVaultFontFile, uploadVaultFontFiles } from "$lib/styles/vaultFonts";
@@ -241,6 +257,168 @@
   let themeError = $state("");
   let templateCopied = $state(false);
 
+  // Developer options: embedded daemon API server (Settings > Developer).
+  let devStatus = $state<DeveloperStatus | null>(null);
+  let devBind = $state("0.0.0.0:7432");
+  let devBusy = $state(false);
+
+  async function refreshDevStatus() {
+    try {
+      devStatus = await getDeveloperStatus();
+      devBind = devStatus.bind;
+    } catch {
+      // Keep previous state; the section still renders defaults.
+    }
+    if (isAndroid) await refreshBgStatus();
+  }
+
+  async function toggleDevApi(checked: boolean) {
+    if (devBusy) return;
+    devBusy = true;
+    try {
+      devStatus = await setDeveloperApi(checked, devBind.trim() || null);
+      devBind = devStatus.bind;
+    } catch {
+      await refreshDevStatus();
+    } finally {
+      devBusy = false;
+    }
+  }
+
+  function devDashboardUrl(): string {
+    const actual = devStatus?.actualBind ?? devStatus?.bind ?? "";
+    return "http://" + actual.replace(/^0\.0\.0\.0/, "127.0.0.1") + "/dashboard";
+  }
+
+  // Android background sync (foreground service + schedule).
+  const isAndroid =
+    typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  let bgStatus = $state<BackgroundSyncStatus | null>(null);
+  let bgMode = $state("always");
+  let bgTimeLocal = $state<string | null>("22:00");
+  let bgWindowDur = $state<number | null>(6);
+  let bgPeriodMins = $state<number | null>(60);
+  let bgPeriodWindow = $state<number | null>(1);
+  let bgServiceEnabled = $state(false);
+  let bgBusy = $state(false);
+  let bgNotifPromptOpen = $state(false);
+  let bgNotifDeniedOpen = $state(false);
+  let bgPendingEnable = $state(false);
+  const BG_MODES = [
+    { value: "always", label: "Always" },
+    { value: "scheduled", label: "Daily window" },
+    { value: "periodic", label: "Periodic" },
+  ];
+
+  $effect(() => {
+    if (!open || !isAndroid) return;
+    const onFocus = () => void refreshBgStatus();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refreshBgStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  });
+
+  async function handleToggleBgService(checked: boolean) {
+    if (!checked) {
+      bgServiceEnabled = false;
+      return;
+    }
+    await refreshBgStatus();
+    if (!bgStatus || bgStatus.notificationPermission) {
+      bgServiceEnabled = true;
+      return;
+    }
+    bgPendingEnable = true;
+    if (bgStatus.notificationPermissionStatus === "denied") {
+      bgNotifDeniedOpen = true;
+    } else {
+      bgNotifPromptOpen = true;
+    }
+  }
+
+  function openBgNotificationPrompt(forEnable = false) {
+    bgPendingEnable = forEnable;
+    if (bgStatus?.notificationPermissionStatus === "denied") {
+      bgNotifDeniedOpen = true;
+    } else {
+      bgNotifPromptOpen = true;
+    }
+  }
+
+  async function confirmBgNotificationPrompt() {
+    bgNotifPromptOpen = false;
+    const shouldEnable = bgPendingEnable;
+    bgPendingEnable = false;
+    try {
+      const res = await requestBgNotificationPermission();
+      await refreshBgStatus();
+      if (res.granted) {
+        if (shouldEnable) bgServiceEnabled = true;
+      } else if (res.status === "denied") {
+        bgNotifDeniedOpen = true;
+      }
+    } catch {
+      await refreshBgStatus();
+    }
+  }
+
+  async function handleOpenBgNotificationSettings() {
+    bgNotifDeniedOpen = false;
+    bgPendingEnable = false;
+    await openBgNotificationSettings();
+  }
+
+  function utcMinsToLocalTime(utcMins: number): string {
+    const offset = new Date().getTimezoneOffset();
+    const local = ((utcMins - offset) % 1440 + 1440) % 1440;
+    const hh = String(Math.floor(local / 60)).padStart(2, "0");
+    const mm = String(local % 60).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  async function refreshBgStatus() {
+    try {
+      bgStatus = await getBackgroundSync();
+      bgMode = bgStatus.mode;
+      bgTimeLocal = utcMinsToLocalTime(bgStatus.windowStartUtcMins);
+      bgWindowDur = bgStatus.windowDurationMins;
+      bgPeriodMins = bgStatus.periodicIntervalMins;
+      bgPeriodWindow = bgStatus.periodicWindowMins;
+      bgServiceEnabled = bgStatus.serviceEnabled;
+    } catch {
+      // Keep previous values.
+    }
+  }
+
+  async function saveBgSync() {
+    if (bgBusy) return;
+    bgBusy = true;
+    try {
+      const [h, m] = (bgTimeLocal ?? "22:00").split(":").map(Number);
+      const localMins = (h || 0) * 60 + (m || 0);
+      const utcMins =
+        ((localMins + new Date().getTimezoneOffset()) % 1440 + 1440) % 1440;
+      bgStatus = await setBackgroundSync({
+        mode: bgMode,
+        windowStartUtcMins: utcMins,
+        windowDurationMins: Math.max(1, bgWindowDur ?? 1),
+        periodicIntervalMins: Math.max(1, bgPeriodMins ?? 60),
+        periodicWindowMins: Math.max(1, bgPeriodWindow ?? 1),
+        serviceEnabled: bgServiceEnabled,
+      });
+    } catch {
+      await refreshBgStatus();
+    } finally {
+      bgBusy = false;
+    }
+  }
+
   let snippetFileInputEl = $state<HTMLInputElement | null>(null);
   let snippetDragOver = $state(false);
   let snippetStatus = $state("");
@@ -311,7 +489,7 @@
     {
       id: "developer",
       label: "Developer options",
-      keywords: "developer devtools console inspect debug quick menu",
+      keywords: "developer devtools console inspect debug quick menu api mcp daemon server dashboard token bind",
     },
     {
       id: "sync",
@@ -357,6 +535,12 @@
 
   // Changing section resets the subpage — unless a search jump just
   // requested one (pendingPage), applied when the section flips.
+  $effect(() => {
+    if (open && displaySection === "developer") {
+      void refreshDevStatus();
+    }
+  });
+
   let lastDisplaySection: SectionId | null = null;
   $effect(() => {
     const sec = displaySection;
@@ -1929,6 +2113,213 @@
                 </Switch>
               </div>
             </div>
+              <div data-setting-id="daemon-api" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Daemon API server</div>
+                  <div class="rn-setting-desc">
+                    Serve the HTTP API, MCP endpoint and monitoring dashboard from this app
+                    (same engine as <span>riddlenote serve</span>). Works on any vault —
+                    each request names its vault. Auth uses the same password/tokens as the CLI.
+                  </div>
+                  {#if devStatus?.running}
+                    <div class="rn-setting-desc">
+                      Running at {devStatus.actualBind ?? devStatus.bind}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onclick={() => window.open(devDashboardUrl(), "_blank")}
+                      >
+                        Open dashboard
+                      </Button>
+                    </div>
+                  {/if}
+                  {#if devStatus?.error}
+                    <div class="rn-setting-desc rn-plugin-error" role="alert">
+                      {devStatus.error}
+                    </div>
+                  {/if}
+                  {#if devStatus && !devStatus.hasPassword}
+                    <div class="rn-setting-desc">
+                      No login password set yet — set one with
+                      <span>riddlenote password set</span> or create tokens with
+                      <span>riddlenote token create</span> (same data directory).
+                    </div>
+                  {/if}
+                </div>
+                <Switch
+                  aria-label="Daemon API server"
+                  checked={devStatus?.enabled ?? false}
+                  onCheckedChange={(checked) => void toggleDevApi(checked)}
+                >
+                  <SwitchThumb />
+                </Switch>
+              </div>
+              <div data-setting-id="daemon-api-bind" class="rn-setting-row">
+                <div>
+                  <div class="rn-setting-title">Bind address</div>
+                  <div class="rn-setting-desc">
+                    Applies when the server is toggled on. Use 127.0.0.1:7432 to keep it local-only.
+                  </div>
+                </div>
+                <Input bind:value={devBind} aria-label="API server bind address" />
+              </div>
+              {#if isAndroid}
+                <div data-setting-id="android-bg-sync" class="rn-setting-row">
+                  <div>
+                    <div class="rn-setting-title">Background sync service</div>
+                    <div class="rn-setting-desc">
+                      Keeps RiddleNote alive in the background with a persistent notification.
+                      Outside sync windows nothing is polled and nothing network-related
+                      runs: the event-driven file watcher just queues changed shares,
+                      and at the next window the engine bursts (one peer ping + syncing
+                      queued shares) then suspends gossip until the following window.
+                      Very light on battery.
+                    </div>
+                    <div class="rn-setting-desc">
+                      {bgStatus?.serviceRunning
+                        ? "Service running in background."
+                        : bgStatus?.serviceEnabled
+                          ? "Enabled — starts when the app moves to the background (no notification while open)."
+                          : "Service stopped."}
+                    </div>
+                  </div>
+                  <Switch
+                    aria-label="Background sync service"
+                    checked={bgServiceEnabled}
+                    onCheckedChange={(checked) => void handleToggleBgService(checked)}
+                  >
+                    <SwitchThumb />
+                  </Switch>
+                </div>
+                {#if bgStatus && !bgStatus.notificationPermission}
+                  <div data-setting-id="android-bg-notification-permission" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Notification permission</div>
+                      <div class="rn-setting-desc">
+                        {#if bgStatus.notificationPermissionStatus === "denied"}
+                          Notifications are disabled for RiddleNote in Android Settings. Open Settings to enable them for background sync.
+                        {:else}
+                          Android requires notification permission to keep background sync alive when the app is closed.
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="rn-row" style="display:flex;gap:8px">
+                      {#if bgStatus.notificationPermissionStatus !== "denied"}
+                        <Button size="sm" variant="outline" onclick={() => openBgNotificationPrompt(false)}>
+                          Allow
+                        </Button>
+                      {/if}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onclick={() => void handleOpenBgNotificationSettings()}
+                      >
+                        Open Settings
+                      </Button>
+                    </div>
+                  </div>
+                {/if}
+                <div data-setting-id="android-bg-mode" class="rn-setting-row">
+                  <div>
+                    <div class="rn-setting-title">Sync schedule</div>
+                    <div class="rn-setting-desc">
+                      Always: continuous sync while the service runs. Daily window:
+                      one burst window per day (e.g. 22:00 for 6 minutes). Periodic:
+                      wake briefly at an interval (e.g. every 60 min for 1 min) and
+                      wait for the other device.
+                    </div>
+                  </div>
+                  <Select bind:value={bgMode} items={BG_MODES}>
+                    <SelectTrigger aria-label="Background sync schedule">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {#each BG_MODES as m (m.value)}
+                        <SelectItem value={m.value}>{m.label}</SelectItem>
+                      {/each}
+                    </SelectContent>
+                  </Select>
+                </div>
+                {#if bgMode === "scheduled"}
+                  <div data-setting-id="android-bg-window-start" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Window start</div>
+                      <div class="rn-setting-desc">Local time the daily sync window begins.</div>
+                    </div>
+                    <TimeInput
+                      value={bgTimeLocal}
+                      onValueChange={(v) => (bgTimeLocal = v)}
+                      aria-label="Daily window start"
+                    />
+                  </div>
+                  <div data-setting-id="android-bg-window-duration" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Window length (minutes)</div>
+                      <div class="rn-setting-desc">How long to stay awake syncing in the daily window.</div>
+                    </div>
+                    <NumberInput bind:value={bgWindowDur} min={1} aria-label="Window length in minutes">
+                      <NumberInputGroup>
+                        <NumberInputDecrement aria-label="Decrease">
+                          <Minus size={14} weight="regular" />
+                        </NumberInputDecrement>
+                        <NumberInputControl />
+                        <NumberInputIncrement aria-label="Increase">
+                          <Plus size={14} weight="regular" />
+                        </NumberInputIncrement>
+                      </NumberInputGroup>
+                    </NumberInput>
+                  </div>
+                {/if}
+                {#if bgMode === "periodic"}
+                  <div data-setting-id="android-bg-period-interval" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Check every (minutes)</div>
+                      <div class="rn-setting-desc">
+                        Counted from 00:00 UTC each day so all devices wake at the same time regardless of when it was enabled.
+                      </div>
+                    </div>
+                    <NumberInput bind:value={bgPeriodMins} min={1} aria-label="Periodic interval in minutes">
+                      <NumberInputGroup>
+                        <NumberInputDecrement aria-label="Decrease">
+                          <Minus size={14} weight="regular" />
+                        </NumberInputDecrement>
+                        <NumberInputControl />
+                        <NumberInputIncrement aria-label="Increase">
+                          <Plus size={14} weight="regular" />
+                        </NumberInputIncrement>
+                      </NumberInputGroup>
+                    </NumberInput>
+                  </div>
+                  <div data-setting-id="android-bg-period-window" class="rn-setting-row">
+                    <div>
+                      <div class="rn-setting-title">Wait window (minutes)</div>
+                      <div class="rn-setting-desc">How long to stay awake per check waiting for the other device.</div>
+                    </div>
+                    <NumberInput bind:value={bgPeriodWindow} min={1} aria-label="Periodic window in minutes">
+                      <NumberInputGroup>
+                        <NumberInputDecrement aria-label="Decrease">
+                          <Minus size={14} weight="regular" />
+                        </NumberInputDecrement>
+                        <NumberInputControl />
+                        <NumberInputIncrement aria-label="Increase">
+                          <Plus size={14} weight="regular" />
+                        </NumberInputIncrement>
+                      </NumberInputGroup>
+                    </NumberInput>
+                  </div>
+                {/if}
+                <div data-setting-id="android-bg-save" class="rn-setting-row">
+                  <div>
+                    <div class="rn-setting-title">Apply background sync</div>
+                    <div class="rn-setting-desc">
+                      Saves the schedule and starts/stops the foreground service immediately.
+                    </div>
+                  </div>
+                  <Button size="sm" variant="outline" onclick={() => void saveBgSync()}>
+                    {bgBusy ? "Applying…" : "Apply"}
+                  </Button>
+                </div>
+              {/if}
           {:else if displaySection === "core-plugins"}
             {#if activePage?.startsWith("plugin:")}
               {@render pluginSettingsPage(activePage!.slice("plugin:".length))}
@@ -2107,6 +2498,60 @@
       </div>
     </div>
     {/if}
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={bgNotifPromptOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-vim-guard">
+    <DialogTitle>Allow notification permission?</DialogTitle>
+    <p class="rn-setting-desc">
+      Android requires a notification permission to run background sync when RiddleNote is in the background. You will see a system permission prompt next.
+    </p>
+    <p class="rn-setting-desc">
+      The sync notification is only shown while the app is closed or in the background — never while you are actively using RiddleNote.
+    </p>
+    <div class="rn-vim-guard-actions">
+      <Button
+        variant="outline"
+        onclick={() => {
+          bgNotifPromptOpen = false;
+          bgPendingEnable = false;
+        }}
+      >
+        Cancel
+      </Button>
+      <Button onclick={() => void confirmBgNotificationPrompt()}>
+        Continue
+      </Button>
+    </div>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={bgNotifDeniedOpen}>
+  <DialogBackdrop />
+  <DialogContent class="rn-vim-guard">
+    <DialogTitle>Notifications are disabled</DialogTitle>
+    <p class="rn-setting-desc">
+      Notification permission is currently turned off for RiddleNote in Android Settings, so Android will not show the permission prompt again.
+    </p>
+    <p class="rn-setting-desc">
+      Open Settings to enable notifications, then return here to turn on background sync.
+    </p>
+    <div class="rn-vim-guard-actions">
+      <Button
+        variant="outline"
+        onclick={() => {
+          bgNotifDeniedOpen = false;
+          bgPendingEnable = false;
+        }}
+      >
+        Cancel
+      </Button>
+      <Button onclick={() => void handleOpenBgNotificationSettings()}>
+        Open notification settings
+      </Button>
+    </div>
   </DialogContent>
 </Dialog>
 

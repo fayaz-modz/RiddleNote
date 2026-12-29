@@ -29,6 +29,8 @@ import {
   dbUpdateCells,
   formatDbValue,
   plainDbCellValue,
+  ensureDbEventBridge,
+  subscribeDbChanges,
   vaultQuery,
   type DbQueryResult,
   type VaultTempTable,
@@ -44,6 +46,7 @@ import {
   typstRenderSvg,
 } from "$lib/api/typst";
 import { setRiddleBridgeHandler, type IframeContext } from "./htmlUtils";
+import { riddleEventBus, type RiddleSubSpec } from "./riddleEvents";
 import { renderMarkdownToHtml } from "./renderer";
 import type { VaultEntry } from "$lib/types";
 
@@ -433,7 +436,7 @@ export function buildRiddlenoteShimScript(
     "if (window.riddlenote) return;",
     `const __frameId = ${frameIdJson} || window.__rnFrameId || "";`,
     `const __notebookId = ${notebookIdJson} || window.__rnNotebookId || "";`,
-    "let __seq = 0; const __pending = new Map();",
+    "let __seq = 0; const __pending = new Map(); const __subs = new Map();",
     "const __nbExports = new Map(); const __nbPending = new Map();",
     "function __safe(v, seen) {",
     "  if (!seen) seen = new Set();",
@@ -467,6 +470,8 @@ export function buildRiddlenoteShimScript(
     "  if (d.type === 'rn-riddle-response' && __pending.has(d.id)) {",
     "    const p = __pending.get(d.id); __pending.delete(d.id);",
     "    if (d.error) p.reject(new Error(d.error)); else p.resolve(d.result); return; }",
+    "  if (d.type === 'rn-riddle-event' && __subs.has(d.subId)) {",
+    "    const fn = __subs.get(d.subId); try { fn(d.payload); } catch (_) {} return; }",
     "  if (__notebookId && d.notebookId === __notebookId) {",
     "    if (d.type === 'rn-notebook-export-notice' && typeof d.name === 'string' && !__nbExports.has(d.name) && !(d.name in globalThis)) {",
     "      globalThis[d.name] = (...args) => __nbCall(d.name, args);",
@@ -515,10 +520,62 @@ export function buildRiddlenoteShimScript(
     "  deleteRow: (table, rowId) => __call('db.deleteRow', { db: name, table, rowId }),",
     "  rows: async (table, limit) => { const p = await __call('db.rows', { db: name, table, limit: limit || 1000, after: null });",
     "    return __wrap(p.rows); },",
-    "  table: (table) => ({ rows: async (limit) => {",
-    "    const p = await __call('db.rows', { db: name, table, limit: limit || 1000, after: null });",
-    "    return __wrap(p.rows); } }),",
+    "  onChange: (cb) => __sub({ kind: 'db', db: name }, cb),",
+    "  table: (table) => ({",
+    "    rows: async (limit) => {",
+    "      const p = await __call('db.rows', { db: name, table, limit: limit || 1000, after: null });",
+    "      return __wrap(p.rows); },",
+    "    onChange: (cb) => __sub({ kind: 'table', db: name, table }, cb),",
+    "    onColumn: (column, cb) => __sub({ kind: 'column', db: name, table, column }, cb),",
+    "  }),",
     "}; }",
+    "function __sub(spec, cb) {",
+    "  if (typeof cb !== 'function') return () => {};",
+    "  const subId = (__frameId || 'f') + ':s' + (++__seq);",
+    "  __subs.set(subId, cb);",
+    "  const msg = Object.assign({ type: 'rn-riddle-sub', subId, spec }, __frameId ? { frameId: __frameId } : {});",
+    "  try { parent.postMessage(__safe(msg), '*'); } catch (_) {}",
+    "  let done = false;",
+    "  return () => { if (done) return; done = true; __subs.delete(subId);",
+    "    try { parent.postMessage({ type: 'rn-riddle-unsub', subId, frameId: __frameId || undefined }, '*'); } catch (_) {} };",
+    "}",
+    "const __unsubAll = () => { if (__subs.size === 0) return; __subs.clear();",
+    "  try { parent.postMessage({ type: 'rn-riddle-unsub-all', frameId: __frameId || undefined }, '*'); } catch (_) {} };",
+    "window.addEventListener('pagehide', __unsubAll); window.addEventListener('beforeunload', __unsubAll);",
+    "function __onNote(filterOrCb, cb) {",
+    "  if (typeof filterOrCb === 'function') return __sub({ kind: 'note' }, filterOrCb);",
+    "  if (typeof filterOrCb === 'string') {",
+    "    const s = filterOrCb.trim();",
+    "    const isFile = /\.(md|markdown|txt)$/i.test(s);",
+    "    return __sub(isFile ? { kind: 'note', path: s } : { kind: 'note', folder: s }, cb);",
+    "  }",
+    "  const f = filterOrCb || {};",
+    "  return __sub({ kind: 'note', path: f.path, folder: f.folder }, cb);",
+    "}",
+    "function __onProperty(filterOrCb, cb) {",
+    "  if (typeof filterOrCb === 'function') return __sub({ kind: 'property' }, filterOrCb);",
+    "  if (typeof filterOrCb === 'string') return __sub({ kind: 'property', property: filterOrCb }, cb);",
+    "  const f = filterOrCb || {};",
+    "  return __sub({ kind: 'property', path: f.path, folder: f.folder, property: f.property || f.key }, cb);",
+    "}",
+    "function __onTag(tagOrFilter, cb) {",
+    "  if (typeof tagOrFilter === 'function') return __sub({ kind: 'tag' }, tagOrFilter);",
+    "  if (typeof tagOrFilter === 'string') return __sub({ kind: 'tag', tag: tagOrFilter }, cb);",
+    "  const f = tagOrFilter || {};",
+    "  return __sub({ kind: 'tag', tag: f.tag, includeNoteUpdates: f.includeNoteUpdates }, cb);",
+    "}",
+    "const __onDb = (db, cb) => __sub({ kind: 'db', db }, cb);",
+    "const __onTable = (db, table, cb) => __sub({ kind: 'table', db, table }, cb);",
+    "const __onColumn = (db, table, column, cb) => __sub({ kind: 'column', db, table, column }, cb);",
+    "function __on(kind, filterOrCb, cb) {",
+    "  if (kind === 'note') return __onNote(filterOrCb, cb);",
+    "  if (kind === 'property') return __onProperty(filterOrCb, cb);",
+    "  if (kind === 'tag') return __onTag(filterOrCb, cb);",
+    "  if (kind === 'db') return typeof filterOrCb === 'function' ? __sub({ kind: 'db' }, filterOrCb) : __onDb(filterOrCb, cb);",
+    "  if (kind === 'table') { const f = filterOrCb || {}; return __onTable(f.db, f.table, cb); }",
+    "  if (kind === 'column') { const f = filterOrCb || {}; return __onColumn(f.db, f.table, f.column, cb); }",
+    "  return () => {};",
+    "}",
     "__db.create = (path) => __call('db.create', { path });",
     "const __typstArgs = (sourceOrOpts, extra) => {",
     "  if (sourceOrOpts && typeof sourceOrOpts === 'object') return Object.assign({}, sourceOrOpts, extra || {});",
@@ -560,6 +617,13 @@ export function buildRiddlenoteShimScript(
     "  typst: __typst,",
     "  current: () => __call('note.current', {}),",
     `  currentNote: () => (${note}),`,
+    "  on: __on,",
+    "  onNote: __onNote,",
+    "  onProperty: __onProperty,",
+    "  onTag: __onTag,",
+    "  onDb: __onDb,",
+    "  onTable: __onTable,",
+    "  onColumn: __onColumn,",
     "  notebook: { define: __nbDefine, export: __nbDefine, call: (name, ...args) => __nbCall(name, args) },",
     "};",
     "window.riddlenote = __api;",
@@ -620,7 +684,7 @@ export function riddleSrcdoc(
     "    } else if (Array.isArray(__r)) { __view('list', { items: __r }); }",
     "    else __view('text', { text: String(__r) });",
     "  }",
-    "} catch (e) { __view('error', { text: String((e && e.stack) || e) }); } })();",
+    "} catch (e) { const msg = e && typeof e === 'object' ? ((e.name ? e.name + ': ' : '') + (e.message || String(e))) : String(e); const st = e && e.stack ? String(e.stack) : ''; __view('error', { text: st && st.indexOf(e && e.message ? e.message : '__never__') === -1 ? msg + '\\n' + st : (st || msg) }); } })();",
   ].join("\n");
   void note;
   return `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;font:14px system-ui"><script>${shim}<\/script></body></html>`;
@@ -864,39 +928,81 @@ export interface RiddleHostOptions {
   vaultEntries: VaultEntry[];
 }
 
+/**
+ * Parse an optional leading `db(filename)` directive from an inline or fenced `sql:` body.
+ * Examples:
+ *   `db(timelog.rdb) SELECT * FROM entries`
+ *   `db("folder/tasks.rdb")\nSELECT * FROM tasks`
+ */
+export function parseSqlTarget(raw: string): { db: string | null; sql: string } {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^db\(\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\s*\)\s*([\s\S]*)$/i);
+  if (!m) {
+    return { db: null, sql: trimmed };
+  }
+  const db = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  const sql = (m[4] ?? "").trim();
+  return { db: db || null, sql };
+}
+
+/** Resolve a `.rdb` database reference (relative path, filename, or stem) to an absolute path. */
+export function resolveVaultDbAbsolutePath(
+  vaultPath: string,
+  vaultEntries: VaultEntry[],
+  ref: unknown
+): string {
+  const wanted = String(ref ?? "").trim();
+  const extra = Array.from(createdDbPaths.get(vaultPath) ?? []).map((relPath) => ({
+    relPath,
+    isDir: false,
+  }));
+  const seen = new Set<string>();
+  const dbs = [...vaultEntries, ...extra].filter((e) => {
+    if (e.isDir || !e.relPath.toLowerCase().endsWith(".rdb")) return false;
+    const key = e.relPath.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const found =
+    dbs.find((e) => e.relPath === wanted) ??
+    dbs.find((e) => e.relPath.toLowerCase() === wanted.toLowerCase()) ??
+    dbs.find((e) => {
+      const base = e.relPath.split("/").pop() ?? "";
+      return (
+        base.toLowerCase() === wanted.toLowerCase() ||
+        base.replace(/\.rdb$/i, "").toLowerCase() === wanted.toLowerCase()
+      );
+    });
+  if (!found) {
+    const available = dbs.map((e) => e.relPath).join(", ") || "(none in vault)";
+    throw new Error(`database not found: ${wanted || "(empty)"} — available: ${available}`);
+  }
+  return dbAbsolutePath(vaultPath, found.relPath);
+}
+
+/** Execute a `sql:` block/inline query against either a targeted `.rdb` file or the vault index. */
+export async function executeSqlQuery(
+  vaultPath: string,
+  vaultEntries: VaultEntry[],
+  rawCode: string,
+  params: unknown[] = []
+): Promise<DbQueryResult> {
+  const { db, sql } = parseSqlTarget(rawCode);
+  if (!sql) {
+    throw new Error("SQL query is empty");
+  }
+  if (db) {
+    const absPath = resolveVaultDbAbsolutePath(vaultPath, vaultEntries, db);
+    return dbQuery(absPath, sql, params);
+  }
+  return vaultQuery(buildVaultTables(getActiveVaultIndex()), sql, params);
+}
+
 export function createRiddleHost(opts: RiddleHostOptions) {
   const index = () => getActiveVaultIndex();
-
-  function resolveDbPath(ref: unknown): string {
-    const wanted = String(ref ?? "").trim();
-    const extra = Array.from(createdDbPaths.get(opts.vaultPath) ?? []).map((relPath) => ({
-      relPath,
-      isDir: false,
-    }));
-    const seen = new Set<string>();
-    const dbs = [...opts.vaultEntries, ...extra].filter((e) => {
-      if (e.isDir || !e.relPath.toLowerCase().endsWith(".rdb")) return false;
-      const key = e.relPath.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-    const found =
-      dbs.find((e) => e.relPath === wanted) ??
-      dbs.find((e) => e.relPath.toLowerCase() === wanted.toLowerCase()) ??
-      dbs.find((e) => {
-        const base = e.relPath.split("/").pop() ?? "";
-        return (
-          base.toLowerCase() === wanted.toLowerCase() ||
-          base.replace(/\.rdb$/i, "").toLowerCase() === wanted.toLowerCase()
-        );
-      });
-    if (!found) {
-      const available = dbs.map((e) => e.relPath).join(", ") || "(none in vault)";
-      throw new Error(`database not found: ${wanted || "(empty)"} — available: ${available}`);
-    }
-    return dbAbsolutePath(opts.vaultPath, found.relPath);
-  }
+  const resolveDbPath = (ref: unknown) =>
+    resolveVaultDbAbsolutePath(opts.vaultPath, opts.vaultEntries, ref);
 
   async function handle(method: string, args: Record<string, unknown>): Promise<unknown> {
     const idx = index();
@@ -1081,6 +1187,69 @@ export function createRiddleHost(opts: RiddleHostOptions) {
   return { handle };
 }
 
+function resolveSubSpecForVault(
+  rawSpec: Record<string, unknown>,
+  vaultPath: string,
+  vaultEntries: VaultEntry[]
+): RiddleSubSpec | null {
+  const kind = String(rawSpec.kind ?? "") as RiddleSubSpec["kind"];
+  if (!["note", "property", "tag", "db", "table", "column"].includes(kind)) return null;
+  const spec: RiddleSubSpec = { kind };
+  if (typeof rawSpec.path === "string" && rawSpec.path.trim()) spec.path = rawSpec.path.trim();
+  if (typeof rawSpec.folder === "string" && rawSpec.folder.trim()) spec.folder = rawSpec.folder.trim();
+  if (typeof rawSpec.property === "string" && rawSpec.property.trim()) spec.property = rawSpec.property.trim();
+  if (typeof rawSpec.tag === "string" && rawSpec.tag.trim()) spec.tag = rawSpec.tag.trim();
+  if (typeof rawSpec.includeNoteUpdates === "boolean") spec.includeNoteUpdates = rawSpec.includeNoteUpdates;
+  if (typeof rawSpec.table === "string" && rawSpec.table.trim()) spec.table = rawSpec.table.trim();
+  if (typeof rawSpec.column === "string" && rawSpec.column.trim()) spec.column = rawSpec.column.trim();
+  if (typeof rawSpec.db === "string" && rawSpec.db.trim()) {
+    const raw = rawSpec.db.trim().replace(/^\/+/, "");
+    const lower = raw.toLowerCase();
+    const withExt = lower.endsWith(".rdb") ? raw : `${raw}.rdb`;
+    const match = vaultEntries.find(
+      (e) =>
+        !e.isDir &&
+        e.ext === "rdb" &&
+        (e.relPath.toLowerCase() === lower ||
+          e.relPath.toLowerCase() === withExt.toLowerCase() ||
+          e.name.toLowerCase() === lower ||
+          e.name.toLowerCase() === withExt.toLowerCase())
+    );
+    spec.dbPath = dbAbsolutePath(vaultPath, match ? match.relPath : withExt);
+  }
+  return spec;
+}
+
+function handleSubscriptionMessage(
+  ctx: IframeContext | undefined,
+  data: Record<string, unknown>,
+  source: Window | null
+): boolean {
+  if (!source) return false;
+  if (data.type === "rn-riddle-unsub-all") {
+    riddleEventBus.disposeWindow(source);
+    return true;
+  }
+  if (data.type === "rn-riddle-unsub" && typeof data.subId === "string") {
+    riddleEventBus.unsubscribeForWindow(source, data.subId);
+    return true;
+  }
+  if (data.type === "rn-riddle-sub" && typeof data.subId === "string" && data.spec && typeof data.spec === "object") {
+    if (!ctx) return false;
+    const spec = resolveSubSpecForVault(
+      data.spec as Record<string, unknown>,
+      ctx.vaultPath,
+      ctx.vaultEntries ?? []
+    );
+    if (spec) {
+      if (spec.kind === "db" || spec.kind === "table" || spec.kind === "column") ensureDbEventBridge();
+      riddleEventBus.subscribeForWindow(source, data.subId, spec);
+    }
+    return true;
+  }
+  return false;
+}
+
 setRiddleBridgeHandler({
   buildShim: buildRiddlenoteShimScript,
   handleCall: (ctx: IframeContext, method: string, args: Record<string, unknown>) =>
@@ -1090,6 +1259,7 @@ setRiddleBridgeHandler({
       vaultEntries: ctx.vaultEntries ?? [],
     }).handle(method, args),
   handleNotebookMessage,
+  handleSubscriptionMessage,
 });
 
 // ---------------------------------------------------------------------------
@@ -1126,7 +1296,7 @@ export function mountRiddleExec(
       target.textContent = "…";
       void (async () => {
         try {
-          const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), code);
+          const res = await executeSqlQuery(opts.vaultPath, opts.vaultEntries, code);
           if (cancelled) return;
           renderSqlQueryResult(target, res, true);
         } catch (e) {
@@ -1163,14 +1333,16 @@ export function mountRiddleExec(
   };
 
   render();
-  const unsub = subscribeVaultContentChanges(() => {
+  const scheduleRefresh = () => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       if (cancelled) return;
       render();
       onAfter?.();
-    }, 600);
-  });
+    }, 300);
+  };
+  const unsub = subscribeVaultContentChanges(scheduleRefresh);
+  const unsubDb = subscribeDbChanges(scheduleRefresh);
 
   return () => {
     cancelled = true;
@@ -1178,6 +1350,7 @@ export function mountRiddleExec(
     detachHost = null;
     if (refreshTimer) clearTimeout(refreshTimer);
     unsub();
+    unsubDb();
   };
 }
 
@@ -1215,12 +1388,21 @@ export function attachRiddleIframe(
           );
         }
       })();
+    } else if (d.type === "rn-riddle-sub" || d.type === "rn-riddle-unsub" || d.type === "rn-riddle-unsub-all") {
+      handleSubscriptionMessage(
+        { vaultPath: opts.vaultPath, baseRelPath: opts.relPath, vaultEntries: opts.vaultEntries },
+        d,
+        iframe.contentWindow
+      );
     } else if (d.type === "rn-riddle-view") {
       onView(d);
     }
   };
   window.addEventListener("message", handler);
-  return () => window.removeEventListener("message", handler);
+  return () => {
+    window.removeEventListener("message", handler);
+    riddleEventBus.disposeWindow(iframe.contentWindow);
+  };
 }
 
 /**
@@ -1267,17 +1449,22 @@ export function hydrateRiddleBlocks(
 ): () => void {
   const detachFns: Array<() => void> = [];
 
-  void (async () => {
-    const blocks = el.querySelectorAll<HTMLElement>(
-      "[data-rn-sql]:not([data-rn-done]), [data-rn-sql-inline]:not([data-rn-done])"
-    );
-    for (const block of blocks) {
-      block.dataset.rnDone = "true";
-      const inline = block.hasAttribute("data-rn-sql-inline");
-      const src =
-        block.querySelector(".rn-sql-src-inline, .rn-sql-src")?.textContent ?? "";
+  const sqlTargets: Array<{ block: HTMLElement; inline: boolean; src: string }> = [];
+  const sqlBlocks = el.querySelectorAll<HTMLElement>(
+    "[data-rn-sql]:not([data-rn-done]), [data-rn-sql-inline]:not([data-rn-done])"
+  );
+  for (const block of sqlBlocks) {
+    block.dataset.rnDone = "true";
+    const inline = block.hasAttribute("data-rn-sql-inline");
+    const src =
+      block.querySelector(".rn-sql-src-inline, .rn-sql-src")?.textContent ?? "";
+    sqlTargets.push({ block, inline, src });
+  }
+  const runAllSql = async () => {
+    for (const { block, inline, src } of sqlTargets) {
+      if (!block.isConnected) continue;
       try {
-        const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), src);
+        const res = await executeSqlQuery(opts.vaultPath, opts.vaultEntries, src);
         if (!block.isConnected) continue;
         renderSqlQueryResult(block, res, inline);
       } catch (e) {
@@ -1291,7 +1478,24 @@ export function hydrateRiddleBlocks(
         block.replaceChildren(errBox, pre);
       }
     }
-  })();
+  };
+  void runAllSql();
+  if (sqlTargets.length > 0) {
+    let sqlTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSqlRefresh = () => {
+      if (sqlTimer) clearTimeout(sqlTimer);
+      sqlTimer = setTimeout(() => {
+        void runAllSql();
+      }, 300);
+    };
+    const unsubVault = subscribeVaultContentChanges(scheduleSqlRefresh);
+    const unsubDb = subscribeDbChanges(scheduleSqlRefresh);
+    detachFns.push(() => {
+      if (sqlTimer) clearTimeout(sqlTimer);
+      unsubVault();
+      unsubDb();
+    });
+  }
 
   const blocks = el.querySelectorAll<HTMLElement>(
     "[data-rn-js]:not([data-rn-done]), [data-rn-js-inline]:not([data-rn-done])"

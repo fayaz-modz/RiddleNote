@@ -79,6 +79,7 @@ export interface RiddleBridgeHandler {
   ) => Promise<unknown>;
   registerNotebookFrame?: (notebookId: string, win: Window) => void;
   handleNotebookMessage?: (notebookId: string, data: Record<string, unknown>, source: Window | null) => boolean;
+  handleSubscriptionMessage?: (ctx: IframeContext | undefined, data: Record<string, unknown>, source: Window | null) => boolean;
 }
 
 let heightListenerInstalled = false;
@@ -302,6 +303,18 @@ export function installIframeHeightListener(): void {
         .then((result) => reply({ result }))
         .catch((err) => reply({ error: String(err) }));
       return;
+    }
+
+    if (
+      (data.type === "rn-riddle-sub" ||
+        data.type === "rn-riddle-unsub" ||
+        data.type === "rn-riddle-unsub-all") &&
+      riddleBridge?.handleSubscriptionMessage
+    ) {
+      const ctx = typeof data.frameId === "string" ? iframeContexts.get(data.frameId) : undefined;
+      if (riddleBridge.handleSubscriptionMessage(ctx, data as Record<string, unknown>, event.source as Window | null)) {
+        return;
+      }
     }
 
     if (

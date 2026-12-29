@@ -1916,15 +1916,17 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    background: #ffffff;
+    background: var(--rn-surface-elevated);
   }
 
   .rn-html-frame {
+    flex: 1;
+    min-height: 0;
     width: 100%;
     height: 100%;
     border: none;
     display: block;
-    background: #ffffff;
+    background: transparent;
   }
 
   /* PDF viewer (PdfViewer.svelte): hayro-rendered pages, lopdf search and

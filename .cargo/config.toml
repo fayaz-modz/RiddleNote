@@ -1,0 +1,4 @@
+[build]
+# Share one target directory with the Tauri app crate (src-tauri/target)
+# instead of growing a second multi-GB tree at the workspace root.
+target-dir = "src-tauri/target"

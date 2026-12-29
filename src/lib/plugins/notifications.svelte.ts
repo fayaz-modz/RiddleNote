@@ -1,3 +1,5 @@
+import { isPermissionGranted, sendNotification } from "@tauri-apps/plugin-notification";
+
 export type PluginNotificationKind = "info" | "success" | "warning" | "error";
 
 export interface PluginNotificationOptions {
@@ -6,6 +8,7 @@ export interface PluginNotificationOptions {
   durationMs?: number;
   actionLabel?: string;
   onAction?: () => void;
+  native?: boolean;
 }
 
 export interface PluginNotificationItem {
@@ -21,6 +24,16 @@ export interface PluginNotificationItem {
 let seq = 0;
 export const pluginNotifications = $state<PluginNotificationItem[]>([]);
 const dismissTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+async function maybeSendNativeNotification(title: string, body: string): Promise<void> {
+  try {
+    const granted = await isPermissionGranted();
+    if (!granted) return;
+    sendNotification({ title, body });
+  } catch {
+    // Ignore outside Tauri or when notifications are unavailable.
+  }
+}
 
 export function dismissPluginNotification(id: string): void {
   const timer = dismissTimers.get(id);
@@ -55,6 +68,12 @@ export function pushPluginNotification(
       id,
       setTimeout(() => dismissPluginNotification(id), duration)
     );
+  }
+  const appHidden =
+    typeof document !== "undefined" &&
+    (document.visibilityState === "hidden" || !document.hasFocus());
+  if (opts.native || appHidden) {
+    void maybeSendNativeNotification(opts.title || "RiddleNote", message);
   }
   return id;
 }

@@ -1,24 +1,26 @@
 import { EditorView, WidgetType } from "@codemirror/view";
-import { vaultQuery } from "$lib/api/database";
+import { subscribeDbChanges } from "$lib/api/database";
 import { pluginManager } from "$lib/plugins/manager.svelte";
 import {
   attachRiddleIframe,
-  buildVaultTables,
+  executeSqlQuery,
   renderRiddleViewInto,
   renderSqlQueryResult,
   riddleSrcdoc,
 } from "$lib/markdown/riddle";
-import { getActiveVaultIndex, subscribeVaultContentChanges } from "$lib/markdown/vaultIndex.svelte";
+import { subscribeVaultContentChanges } from "$lib/markdown/vaultIndex.svelte";
 import type { VaultEntry } from "$lib/types";
 
 async function runSqlInto(
   container: HTMLElement,
   code: string,
   view: EditorView,
-  asTable: boolean
+  asTable: boolean,
+  vaultPath: string,
+  vaultEntries: VaultEntry[]
 ) {
   try {
-    const res = await vaultQuery(buildVaultTables(getActiveVaultIndex()), code);
+    const res = await executeSqlQuery(vaultPath, vaultEntries, code);
     if (!container.isConnected) return;
     renderSqlQueryResult(container, res, !asTable);
   } catch (e) {
@@ -150,7 +152,7 @@ export class ExecBlockWidget extends WidgetType {
     }
     if (this.kind === "sql") {
       result.textContent = "Running…";
-      void runSqlInto(result, this.code, view, true);
+      void runSqlInto(result, this.code, view, true, this.vaultPath, this.vaultEntries);
     } else if (!this.allowJs) {
       result.className = "rn-sql-error";
       result.textContent =
@@ -176,20 +178,25 @@ export class ExecBlockWidget extends WidgetType {
       );
     }
 
-    // Re-run when any note in the vault changes (index updates are debounced
-    // by callers; we debounce again before hitting the query engine).
-    this.unsubVault = subscribeVaultContentChanges(() => {
+    // Re-run when any note or .rdb in the vault changes (debounced).
+    const scheduleRefresh = () => {
       if (this.refreshTimer) clearTimeout(this.refreshTimer);
       this.refreshTimer = setTimeout(() => {
         if (!wrap.isConnected) return;
         if (this.kind === "sql") {
-          void runSqlInto(result, this.code, view, true);
+          void runSqlInto(result, this.code, view, true, this.vaultPath, this.vaultEntries);
         } else if (this.allowJs) {
           const fr = wrap.querySelector("iframe");
           if (fr) fr.srcdoc = riddleSrcdoc(this.code, this.relPath, false);
         }
-      }, 600);
-    });
+      }, 300);
+    };
+    const u1 = subscribeVaultContentChanges(scheduleRefresh);
+    const u2 = subscribeDbChanges(scheduleRefresh);
+    this.unsubVault = () => {
+      u1();
+      u2();
+    };
 
     wrap.addEventListener("mousedown", (e) => {
       if (view.state.readOnly) return;
@@ -267,7 +274,7 @@ export class ExecInlineWidget extends WidgetType {
     }
     if (this.kind === "sql") {
       span.textContent = "…";
-      void runSqlInto(span, this.code, view, false);
+      void runSqlInto(span, this.code, view, false, this.vaultPath, this.vaultEntries);
     } else if (!this.allowJs) {
       span.className += " rn-sql-error";
       span.textContent = "(js disabled)";
@@ -296,7 +303,7 @@ export class ExecInlineWidget extends WidgetType {
       this.refreshTimer = setTimeout(() => {
         if (!span.isConnected) return;
         if (this.kind === "sql") {
-          void runSqlInto(span, this.code, view, false);
+          void runSqlInto(span, this.code, view, false, this.vaultPath, this.vaultEntries);
         } else if (this.allowJs) {
           const fr = span.querySelector("iframe");
           if (fr) fr.srcdoc = riddleSrcdoc(this.code, this.relPath, true);
