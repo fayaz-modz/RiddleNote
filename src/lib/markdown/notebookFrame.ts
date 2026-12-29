@@ -469,21 +469,33 @@ export function buildNotebookSrcdoc(opts: BuildNotebookSrcdocOptions): string {
   // Hydrate sql: blocks and scan assets once DOM is ready.
   async function hydrateSqlBlocks() {
     if (!window.riddlenote || !window.riddlenote.vault) return;
-    for (const block of document.querySelectorAll('.rn-sql-block[data-rn-sql="true"]')) {
-      const src = block.querySelector("pre.rn-sql-src");
+    const nodes = document.querySelectorAll('.rn-sql-block[data-rn-sql="true"], .rn-sql-inline[data-rn-sql-inline="true"]');
+    for (const block of nodes) {
+      const isInline = block.hasAttribute("data-rn-sql-inline");
+      const src = block.querySelector(isInline ? "code.rn-sql-src-inline" : "pre.rn-sql-src");
       const sql = (src ? src.textContent : "").trim();
       if (!sql) continue;
-      const box = document.createElement("div");
-      box.className = "rn-sql-result";
+      const box = document.createElement(isInline ? "span" : "div");
+      box.className = isInline ? "rn-sql-result-inline" : "rn-sql-result";
       block.appendChild(box);
       try {
-        const dbMatch = sql.match(/^db\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)\s*([\s\S]*)$/i);
+        const dbMatch = sql.match(/^db\\(\\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\\s*\\)\\s*([\\s\\S]*)$/i);
         const res = dbMatch
           ? await window.riddlenote
               .db(String(dbMatch[1] || dbMatch[2] || dbMatch[3] || "").trim())
               .query(String(dbMatch[4] || "").trim())
           : await window.riddlenote.vault.query(sql);
-        box.replaceChildren(__buildTable(res.columns || [], res.rows || []));
+        if (isInline) {
+          const rows = res.rows || [];
+          if (rows.length === 1 && rows[0].length === 1) {
+            box.textContent = String(rows[0][0] ?? "");
+          } else {
+            box.replaceChildren(__buildTable(res.columns || [], rows));
+          }
+          if (src) src.style.display = "none";
+        } else {
+          box.replaceChildren(__buildTable(res.columns || [], res.rows || []));
+        }
       } catch (err) {
         __renderError(box, err);
       }

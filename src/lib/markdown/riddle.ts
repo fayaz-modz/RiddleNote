@@ -936,7 +936,7 @@ export interface RiddleHostOptions {
  */
 export function parseSqlTarget(raw: string): { db: string | null; sql: string } {
   const trimmed = raw.trim();
-  const m = trimmed.match(/^db\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)\s*([\s\S]*)$/i);
+  const m = trimmed.match(/^db\(\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\s*\)\s*([\s\S]*)$/i);
   if (!m) {
     return { db: null, sql: trimmed };
   }

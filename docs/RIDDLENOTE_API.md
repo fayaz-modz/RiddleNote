@@ -99,7 +99,7 @@ const { path, id } = await riddlenote.db.create("Work/tracker.rdb");
 | `db.insertRow(table, values)` | Insert a row (`values` maps column name to value). |
 | `db.updateRow(table, rowId, values)` | Update cells on a row. |
 | `db.deleteRow(table, rowId)` | Delete a row. |
-| `db.query(sql, params?)` | Run a read query returning `{ columns, rows }`. |
+| `db.query(sql, params?)` | Async read query returning `{ columns, rows, truncated }` where `rows` is `unknown[][]` (e.g. `const res = await db.query(...); return res.rows[0]?.[0];`). |
 | `db.exec(sql, params?)` | Run a write/DDL SQL statement. |
 | `db.onChange(cb)` | Subscribe to any change on this `.rdb` file (see [Events API](#events-api-riddlenoteon)). |
 | `db.table(table).onChange(cb)` | Subscribe to changes on a specific table in this `.rdb` file. |
@@ -121,6 +121,22 @@ await db.insertRow("logs", { habit: "Read 20 pages", done: true, date: "2026-12-
 const rows = await db.rows("logs");
 return rows;
 ```
+
+### Direct `sql:` blocks targeting a `.rdb` database
+
+Inline and fenced `sql:` blocks query the virtual vault index by default (`pages`, `tasks`, `headings`, etc.). Prefix the query with `db(filename)` to query a `.rdb` database directly:
+
+```markdown
+`sql: db(timelog.rdb) SELECT COUNT(*) FROM entries`
+```
+
+````markdown
+```sql: db(timelog.rdb)
+SELECT * FROM entries ORDER BY created_at DESC LIMIT 20
+```
+````
+
+You can also put `db(...)` on the first line inside the fenced block. Relative paths, stems, quotes, and spaces are supported (for example `db(timelog)`, `db("Trackers/my timelog.rdb")`, or `db(my timelog.rdb)`). Works in reading preview, Live Preview, and notebook iframes.
 
 ## Events API (`riddlenote.on*`)
 
